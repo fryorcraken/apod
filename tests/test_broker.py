@@ -2517,6 +2517,9 @@ class ProfileLoaderTest(unittest.TestCase):
                          HERE / "apod", HERE.parent):
                 for mode in ("ro", "rw"):
                     err = self.mount_error(mode, path, **how)
+                    if mode == "ro" and path in (HERE, HERE / "broker", HERE / "apod", HERE.parent):
+                        self.assertIsNone(err, f"ro {path} {how}")  # the checkout is only read
+                        continue
                     self.assertIn(f"{mode} mount {path}", err or f"allowed {mode} {path} {how}")
                     self.assertIn("is refused", err)
             # Allowed: read-only, the worklog and what's in it, the history, the broker's log, a
@@ -2638,10 +2641,11 @@ class ProfileLoaderTest(unittest.TestCase):
                                (d / "h/.agent-pod/broker/grants.json", "is inside apod's legacy folder"),
                                (d, "contains apod's config folder"), ("/", "contains apod's config folder"),
                                (HERE, "is the apod checkout")):
-                for mode in ("ro", "rw"):
+                for mode in (("rw",) if path == HERE else ("ro", "rw")):
                     e = err(mode, path, cli)
                     self.assertIn(f"{mode} mount {path}", e or f"allowed {mode} {path} cli={cli}")
                     self.assertIn(f"is refused: it {what}", e)
+            self.assertIsNone(err("ro", HERE, cli), "ro mount of the checkout")
             # Read-only, the work logs, the history, the broker's log and a profile's transcripts are
             # fine; not read-write. The old apod's too, for a pod that reviews both while the two run.
             for path in (d / "d/worklog", d / "d/worklog/s1", d / "d/worklog/s1/worklog.md", d / "s/history.jsonl",

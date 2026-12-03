@@ -62,7 +62,7 @@ do and leaves a record of what it did.
   mount that is, contains or is inside one of apod's folders (config `~/.config/apod`, data
   `~/.local/share/apod`, state `~/.local/state/apod`, runtime `$XDG_RUNTIME_DIR/apod`, wherever
   the `APOD_*_DIR` and `XDG_*` variables put them, and `~/.agent-pod`, which an older apod may
-  still read; `~/.agent-pod` or `APOD_ROOT` in the legacy layout) or the apod checkout, whether it comes from the profile, a preset or `--ro`/`--rw`, and a
+  still read; `~/.agent-pod` or `APOD_ROOT` in the legacy layout) or, read-write, the apod checkout, whether it comes from the profile, a preset or `--ro`/`--rw`, and a
   read-write mount of your home folder. A pod that could write its `profiles/<profile>.toml` could
   give itself a role, scope and extensions on its next launch (and one that could write a
   `presets/NAME.toml`, a role, scope and mounts); one that could write the checkout
@@ -316,7 +316,7 @@ The broker turns each request into actions and targets, and checks them before a
 - Use a separate key for pods' commit signatures, and a separate Radicle identity if pods
   shouldn't publish as you.
 - Keep apod's folders (`~/.config/apod`, with your extensions, `~/.local/share/apod`,
-  `~/.local/state/apod`; `~/.agent-pod` in the legacy layout) and the apod checkout out of every pod's
+  `~/.local/state/apod`; `~/.agent-pod` in the legacy layout) and the apod checkout (read-write) out of every pod's
   mounts.
 - Review `~/.local/state/apod/broker/grants.json` from time to time, and look at the log
   (`apod broker log`) after long unattended runs.

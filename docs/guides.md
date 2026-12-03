@@ -880,7 +880,7 @@ For one run, `--ro PATH` (`-m`) and `--rw PATH`. A command-line entry overrides 
 for the same path; a missing command-line path is an error, a missing profile path a warning.
 apod refuses mounts that would expose its own files: its config, data, state and runtime folders
 ([where they are](reference.md#where-apod-keeps-its-files); `~/.agent-pod` in the legacy layout),
-the apod checkout, anything that contains them, and a read-write mount of your home folder. A
+the apod checkout (read-write), anything that contains them, and a read-write mount of your home folder. A
 read-only `~/.local/share/apod/worklog` (or a folder in it), `~/.local/state/apod/history.jsonl`,
 `~/.local/state/apod/broker/log.jsonl` and a profile's transcripts,
 `~/.local/share/apod/profiles/<profile>/home/.claude/projects` (or a folder in it), are fine, for

@@ -357,7 +357,7 @@ def symlinks(path):
 def check_mount(mode, path, where, lay=None):
     """Refuse a mount that would let a pod read or change apod's own configuration: one that is,
     contains or is inside one of apod's folders (paths.py: the profiles' settings and logins, the
-    broker's keys, state and sockets) or this checkout (the code the host runs), one whose path
+    broker's keys, state and sockets) or, read-write, this checkout (the code the host runs), one whose path
     goes through a symlink in them (a pod's, maybe: it writes its home and work log), and a
     read-write mount of your home folder. A read-only mount of the work logs (or one of them), the
     history, the broker's request log or a profile's Claude transcripts (or what's in them) is
@@ -380,6 +380,8 @@ def check_mount(mode, path, where, lay=None):
         return
     readable += [f"{x}/<profile>/{'/'.join(TRANSCRIPTS)}" for x in homes]
     for label, x in guarded:
+        if mode == "ro" and label == "the apod checkout":
+            continue  # the code is only read, in a read-only mount
         rel = "is" if p == x else "is inside" if inside(p, x) else "contains" if inside(x, p) else None
         if rel:
             raise ProfileError(f"{where}: {mode} mount {path}{'' if p == expand(path) else f' ({p})'} is refused: it "
