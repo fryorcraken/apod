@@ -185,7 +185,7 @@ class Layout:
         self.roles = self.config / "roles.toml"
         self.log = self.broker / "log.jsonl"              # every request the broker decided
         self.daemon_log = self.broker / "broker.log"       # the broker's own output
-        self.grants = self.broker / "grants.json"          # approvals saved for roles
+        self.grants = self.broker / "grants.json"          # approvals saved for profiles
         self.sessions_state = self.broker / "sessions"     # <id>.json: each session's saved state
         self.sessions_run = self.runtime / "sessions"      # <id>/: each session's folder, mounted in its pod
         self.admin_sock = self.runtime / "admin.sock"
