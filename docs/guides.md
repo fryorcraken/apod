@@ -199,7 +199,7 @@ account can do.
    says which are forks), at `write` unless you set another default. Another GitHub remote of the
    project gets a launch warning naming the entry to add. Add more with
    `scope = ["gh:ORG:read"]` or `--scope gh:ORG/REPO` ([Scope and levels](#scope-and-levels), which
-   has what each level allows). A fetch goes through at any level, `none` too. Outside the scope,
+   has what each level allows). A fetch goes through at any level. Outside the scope,
    a fetch of a public repository goes through (`github:fetch public`), one of a private
    repository the account can see waits for you, and one GitHub answers 404 for (a wrong name, or
    a repository the account can't see) fails at once.
@@ -305,13 +305,12 @@ the pod starts, and Radicle pushes fail. A loaded key stays for the key TTL (def
 
 | Level      | Radicle                                                                  |
 | ---------- | ------------------------------------------------------------------------ |
-| `none`     | `fetch`, as at every level                                               |
-| `read`     | the same: fetching is all there is to read                               |
+| `read`     | `fetch`, which every level allows                                        |
 | `write`    | also `push branch`, `push force`, `push patch`; signing commits and tags |
 | `maintain` | also `push default-branch`, `push tag`, `push delete`                    |
 
 A push of another ref (`push other-ref`) is in no level: it waits for you unless the profile's
-`allow` has it. The `reader` and `pm` roles set `rad` to `read`, `ops` to `none`, `maintainer` to
+`allow` has it. The `reader`, `pm` and `ops` roles set `rad` to `read`, `maintainer` to
 `maintain`.
 
 **Which key.** Pushes are signed with the host's Radicle identity, `~/.radicle` (or
@@ -605,15 +604,13 @@ repository of `acme`, and anything else waits for you.
 The scope is the project entries, the profile's `scope`, the presets', `--scope`, and what you
 approved for the profile. Forks and repositories the session creates join it.
 
-**Levels.** Each kind lists its levels in order, each including the ones before it. Every kind
-with levels also has `none`, below the first: the target is in scope (a request may refer to it,
-and `allow` applies to it), but nothing goes through there beyond what `none` lists, fetches. The
+**Levels.** Each kind lists its levels in order, each including the ones before it, so every
+entry allows at least its kind's lowest level (for `gh:` and `rad:`, `read`, with fetches). The
 shipped kinds, with their defaults (`apod broker scopes KIND` lists every action of each level, as
 does the [reference](reference.md#scope-kinds)):
 
 - **`gh:`**, a repository; default `write`:
-  - `none`: fetch;
-  - `read`: view PRs, issues, CI runs, releases and labels; API and GraphQL reads;
+  - `read`: fetch; view PRs, issues, CI runs, releases and labels; API and GraphQL reads;
   - `triage`: create, comment on, edit and close issues; comment on PRs; labels;
   - `write`: create and edit PRs, review comments; push branches, force pushes too; sign commits
     and tags;
@@ -625,7 +622,7 @@ does the [reference](reference.md#scope-kinds)):
   adds, edits, archives and creates items, and adds issues and PRs to boards; `admin` creates
   fields, templates, copies and links.
 - **`gh-search:`** has no levels: in scope, searching there goes through.
-- **`rad:`**, a Radicle repository; default `write`: `none` and `read` fetch; `write` pushes
+- **`rad:`**, a Radicle repository; default `write`: `read` fetches; `write` pushes
   branches and patches (force too) and signs; `maintain` pushes the default branch and tags, and
   deletes refs ([Radicle](#radicle)).
 - **`ssh:`**, a host; default `connect`: `connect` connects to it through the host; `login` logs
@@ -652,8 +649,9 @@ Some kinds lend their levels:
   parentheses.
 - `gh project list --owner O`, and where `gh project copy` copies to, take the level of
   `gh-project:O` (every board of O), or `read` with any one of O's boards in scope. `--add-project`
-  and `--remove-project` (on `gh issue edit` and `gh pr edit`) name boards by title, so they need
-  `gh-project:O` at `write`, O being the repository's owner.
+  and `--remove-project` (on `gh issue edit` and `gh pr edit`) name boards by title: the broker
+  looks the title up among the repository owner's boards and the account's, and needs that board
+  at `write` (a title it can't find waits for you).
 
 **Which entry counts.** When several entries cover a target: an exact name beats a pattern
 (`gh:OWNER`, `gh:OWNER/foo-*`); then an entry written (or approved) beats an implied project
@@ -663,7 +661,7 @@ read-only. Entries from the profile, the presets and the command line add up in 
 
 **How a request is checked.** An action is checked against each of the request's targets whose
 kind lists it, at any level: each one's level must include it. The other targets only have to be
-in scope, at any level (`none` too). `gh project item-add 18 --owner acme --url
+in scope, at any level. `gh project item-add 18 --owner acme --url
 https://github.com/acme/x/issues/5` needs `write` on `gh-project:acme/18`, and only scope on
 `gh:acme/x`, since `gh:`'s levels don't list `project item-add`. A request with no target (`gh api
 /rate_limit`) goes through when any entry's level holds the action. An action that no level holds
@@ -691,13 +689,13 @@ default_level = { gh = "maintain", gh-project = "write" }   # every gh entry wit
 
 **Roles** are named sets of default levels, for a kind of job:
 
-| Role         | For                            | Default levels                                                                                                             |
-| ------------ | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
-| `reader`     | Reviewing, answering questions | `gh` read, `rad` read, `git-local` none.                                                                                   |
-| `dev`        | Coding                         | `gh` write, `rad` write, `git-local` sign: the kinds' own defaults.                                                        |
-| `maintainer` | Landing work                   | `gh` maintain, `gh-owner` create, `rad` maintain, `git-local` sign.                                                        |
-| `pm`         | Project boards, triage         | `gh` triage, `gh-project` admin, `rad` read, `git-local` none.                                                             |
-| `ops`        | Hosts                          | `gh`, `gh-owner` and `rad` none (fetch only), `ssh` login, `git-local` sign; signs in every repository in scope (`allow`). |
+| Role         | For                            | Default levels                                                                                    |
+| ------------ | ------------------------------ | ------------------------------------------------------------------------------------------------- |
+| `reader`     | Reviewing, answering questions | `gh` read, `rad` read.                                                                            |
+| `dev`        | Coding                         | `gh` write, `rad` write, `git-local` sign: the kinds' own defaults.                               |
+| `maintainer` | Landing work                   | `gh` maintain, `gh-owner` create, `rad` maintain, `git-local` sign.                               |
+| `pm`         | Project boards, triage         | `gh` triage, `gh-project` admin, `rad` read.                                                      |
+| `ops`        | Hosts                          | `gh` and `rad` read, `ssh` login, `git-local` sign; signs in every repository in scope (`allow`). |
 
 A role sets only the kinds it names; the others keep their default (so `dev`'s `gh-project`
 entries are `read`). A profile names one with `role =`, and `--role` picks one for a launch
@@ -737,7 +735,7 @@ default_level = { gh-project = "write" }                    # dev pods move card
 
 [roles.triage]                                              # a new role
 description = "triage issues; read the rest"
-default_level = { gh = "triage", rad = "read", git-local = "none" }
+default_level = { gh = "triage", rad = "read" }
 deny = ["gh:issue close"]
 ```
 

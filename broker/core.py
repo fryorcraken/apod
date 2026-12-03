@@ -216,11 +216,12 @@ class ScopeKind:
                  levels_of=None, level=None):
         self.prefix, self.provider, self.entry, self.help, self.remote = prefix, provider, entry, help, remote
         self._parse, self._covers, self._grant, self._label = parse, covers, grant, label
-        self.levels = ["none"] + [lv[0] for lv in levels or []]
+        # A kind without levels has one, unnamed: in scope allows its actions.
+        self.leveled = bool(levels)
+        self.levels = [lv[0] for lv in levels] if levels else [""]
         self.level_help = {lv[0]: lv[1] for lv in levels or []}
-        self.acts = {"none": list(actions or [])}
-        self.acts.update({lv[0]: list(lv[2]) for lv in levels or []})
-        self.default = default or "none"
+        self.acts = {lv[0]: list(lv[2]) for lv in levels} if levels else {"": list(actions or [])}
+        self.default = default or self.levels[0]
         self.setting, self.project, self.implied = setting, project, implied
         self.levels_of, self.level = levels_of, level
 
@@ -267,9 +268,10 @@ def scope_kind(prefix, *, parse=None, covers=None, grant=None, label=None, entry
 
     levels: [(name, help, [actions])], in order, each including the ones before it; default: the
     level of an entry written without one (required with levels); setting=False: users can't
-    change it ([PROVIDER] default_level = {PREFIX = LEVEL} in profile.toml otherwise). Every kind
-    has the level "none" first (in scope, allowing only its actions=[...]: a kind without levels
-    lists its actions there, so being in scope allows them). project(cfg, reg) -> [values]: what
+    change it ([PROVIDER] default_level = {PREFIX = LEVEL} in profile.toml otherwise). A kind
+    without levels lists its actions=[...] instead: being in scope allows them. An action of a
+    kind's lowest level with no target at all (a fetch of a public repository) needs no entry.
+    project(cfg, reg) -> [values]: what
     the entry PREFIX alone (the project entry) covers for this launch; implied(cfg): whether
     every pod has it. levels_of: share another kind's levels (for entry=False kinds);
     level(sess, value) -> a level or None: a target's level besides what the entries give (the
@@ -288,8 +290,10 @@ def scope_kind(prefix, *, parse=None, covers=None, grant=None, label=None, entry
     names = [lv[0] for lv in levels or []]
     if levels and default not in names:
         raise BrokerError(f"scope kind {prefix}: default {default!r} isn't one of its levels ({', '.join(names)})")
-    if len(set(names)) != len(names) or "none" in names:
-        raise BrokerError(f"scope kind {prefix}: its levels' names must differ, and none is every kind's own")
+    if len(set(names)) != len(names) or not all(re.fullmatch(r"[a-z][a-z-]*", n) for n in names):
+        raise BrokerError(f"scope kind {prefix}: its levels' names must differ, and be words")
+    if levels and actions:
+        raise BrokerError(f"scope kind {prefix}: a kind with levels lists its actions in them")
     SCOPES[prefix] = k = ScopeKind(prefix, provider, parse, covers, grant, label, entry, help, remote, levels,
                                    actions, default, setting, project, implied, levels_of, level)
     for lv, acts in LEVEL_ADDS.pop(prefix, []):
@@ -485,10 +489,10 @@ def parse_scope(entry):
     level = None
     head, colon, tail = rest.rpartition(":")
     # A word after the last ":" is a level, unless what's before has a ":" too (an IPv6 address).
-    if colon and (tail.lower() in k.levels or re.fullmatch(r"[a-z][a-z-]*", tail.lower()) and ":" not in head):
+    if colon and tail and (tail.lower() in k.levels or re.fullmatch(r"[a-z][a-z-]*", tail.lower()) and ":" not in head):
         if tail.lower() not in k.levels:
             raise BrokerError(f"scope entry {e!r}: {k.prefix} has no level {tail}" +
-                              (f" (its levels: {', '.join(k.levels)})" if len(k.levels) > 1 else " (it has no levels)"))
+                              (f" (its levels: {', '.join(k.levels)})" if k.leveled else " (it has no levels)"))
         rest, level = head, tail.lower()
     if not rest.strip():
         if not k.project:
@@ -524,6 +528,11 @@ class Session:
         self.levels = {k: dict(v) for k, v in (self.levels or {}).items()}
         self.implied = list(self.implied or [])
         self.defaults = dict(self.defaults or {})
+        if d.get("defaults") is None and self.role:  # saved before levels: its role's, never more
+            try:
+                self.defaults = session_defaults({}, self.role, True, [])
+            except BrokerError:
+                pass
         self.grants = {k: list((self.grants or {}).get(k, [])) for k in ("actions", "unscoped")}
         self.cfg = self.cfg or {}
         self.identity = self.identity or {}
@@ -552,7 +561,7 @@ class Session:
     def default_of(self, prefix):
         """The level of this session's entries of a kind written without one."""
         k = SCOPES.get(prefix)
-        return self.defaults.get(prefix) or (k.default if k else "none")
+        return self.defaults.get(prefix) or (k.default if k else "")
 
     def entry_level(self, prefix, v):
         return self.levels.get(prefix, {}).get(v) or self.default_of(prefix)
@@ -566,7 +575,7 @@ class Session:
         k = SCOPES.get(kind)
         best = None
         if kind == "unscoped":
-            best = "none" if v in self.grants["unscoped"] else None
+            best = "" if v in self.grants["unscoped"] else None
         elif k:
             found = [(not any(c in p for c in "*?["), f"{kind}:{p}" not in self.implied,
                       k.rank(self.entry_level(kind, p)))
@@ -631,11 +640,11 @@ class Session:
         return self.scope.get(prefix, [])
 
     def scope_list(self, levels=False):
-        """The entries ("gh:o/r"); with levels, as written with them ("gh:o/r:write"; none for a
-        kind without levels)."""
+        """The entries ("gh:o/r"); with levels, as written with them ("gh:o/r:write"; no level for
+        a kind without levels)."""
         out = []
         for k, vs in self.scope.items():
-            leveled = levels and k in SCOPES and len(SCOPES[k].levels) > 1
+            leveled = levels and k in SCOPES and SCOPES[k].leveled
             out += [fmt_scope(k, v) + (f":{self.entry_level(k, v)}" if leveled else "") for v in vs]
         return out
 
@@ -649,13 +658,13 @@ class Session:
 
     def holds(self, action):
         """For a request with no target: whether an entry of a kind that lists the action is at a
-        level that has it. An action at the level none of a kind with levels (a fetch of a public
-        repository) needs no entry at all; one of a kind without levels, any entry of the kind."""
+        level that has it. An action of a kind's lowest level (a fetch of a public repository)
+        needs no entry at all; one of a kind without levels, any entry of the kind."""
         for k in SCOPES.values():
             need = k.need(action) if k.entry else None
             if need is None:
                 continue
-            if need == "none" and len(k.levels) > 1 or any(k.rank(self.entry_level(k.prefix, v)) >= k.rank(need)
+            if k.leveled and need == k.levels[0] or any(k.rank(self.entry_level(k.prefix, v)) >= k.rank(need)
                                                            for v in self.scope.get(k.prefix, [])):
                 return True
         return False
@@ -676,7 +685,7 @@ class Session:
         entries = []
         for kind, vs in self.scope.items():
             for v in vs:
-                lv = f" {self.entry_level(kind, v)}" if kind in SCOPES and len(SCOPES[kind].levels) > 1 else ""
+                lv = f" {self.entry_level(kind, v)}" if kind in SCOPES and SCOPES[kind].leveled else ""
                 entries.append(fmt_scope(kind, v) + lv + (" (implied)" if f"{kind}:{v}" in self.implied else ""))
         lines.append("Scope (the repositories, projects, hosts and identities it may touch), each entry at its level "
                      f"(what it allows without asking; a level includes the ones before it): {', '.join(entries) or 'none'}.")
@@ -687,7 +696,7 @@ class Session:
             top = max(k.rank(self.entry_level(k.prefix, v)) for v in self.scope[k.prefix])
             for lv in k.levels[:top + 1]:
                 if k.acts[lv]:
-                    lines.append(f"  {k.prefix} {lv}: {', '.join(k.acts[lv])}")
+                    lines.append(f"  {k.prefix}{' ' + lv if lv else ''}: {', '.join(k.acts[lv])}")
         if allow:
             lines.append(f"On anything in scope (allow): {', '.join(dict.fromkeys(allow))}")
         if deny:
@@ -815,7 +824,9 @@ def judge(sess, req):
         bound = [(t, SCOPES[t[0]].need(a)) for t in mine if t[0] in SCOPES]
         bound = [(t, lv) for t, lv in bound if lv is not None]
         if not bound:
-            if mine or not sess.holds(a):
+            # Only targets the broker can't place (unscoped): approving them is enough, not the
+            # action everywhere.
+            if any(t[0] in SCOPES for t in mine) or not mine and not sess.holds(a):
                 missing.append(a)
             continue
         for t, lv in bound:
@@ -833,7 +844,12 @@ def judge(sess, req):
         reasons.append(f"out of this session's scope: {', '.join(fmt_target(t) for t in out)}")
     raised = list(dict.fromkeys(out + [t for _, t, _, _ in short]))
     return {"verdict": "ask" if reasons else "allow", "missing": missing, "out": [list(t) for t in out],
-            "raise": [[t[0], t[1], need.get(t, "none")] for t in raised], "reason": "; ".join(reasons)}
+            "raise": [[t[0], t[1], need.get(t) or lowest(t[0])] for t in raised], "reason": "; ".join(reasons)}
+
+
+def lowest(kind):
+    """A kind's lowest level ("" for a kind without levels, or core's unscoped)."""
+    return SCOPES[kind].table.levels[0] if kind in SCOPES else ""
 
 
 def evaluate(sess, req):
@@ -960,7 +976,7 @@ def decide(eid, how):
         if not p and how in ("once", "deny"):
             raise BrokerError(f"request {eid} is no longer waiting; use --session or --profile to allow a retry")
         sess = SESSIONS.get(ev["session"])
-        raised = ev.get("raise", [[t[0], t[1], "none"] for t in ev.get("out", [])])
+        raised = ev.get("raise", [[t[0], t[1], lowest(t[0])] for t in ev.get("out", [])])
         if how in ("session", "profile"):
             if how == "profile":
                 g = load_grants()
@@ -969,7 +985,7 @@ def decide(eid, how):
                 for kind, v, lv in raised:
                     if kind != "unscoped" and kind in SCOPES:
                         gk, gv = SCOPES[kind].grant(v)
-                        e = f"{gk}:{gv}" + (f":{lv}" if len(SCOPES[gk].levels) > 1 else "")
+                        e = f"{gk}:{gv}" + (f":{lv}" if SCOPES[gk].leveled else "")
                         if e not in saved["scope"]:
                             saved["scope"].append(e)
                 save_grants(g)
@@ -1274,7 +1290,7 @@ def session_defaults(cfg, role, launched, warnings):
     bundle = role_of(role).get("default_level", {}) if role else {}
     out = {}
     for k in SCOPES.values():
-        if not k.entry or len(k.levels) == 1:
+        if not k.entry or not k.leveled:
             continue
         setting = (cfg.get(k.provider) or {}).get("default_level") if k.setting else None
         setting = setting if isinstance(setting, dict) else {}
@@ -1894,10 +1910,8 @@ def levels_lines(k, indent="  ", upto=None):
     and extensions NAME."""
     lines = []
     for lv in k.levels[:k.rank(upto) + 1 if upto else None]:
-        if lv == "none" and not k.acts[lv] and len(k.levels) > 1:
-            continue
-        name = "in scope" if len(k.levels) == 1 else lv
-        tag = " (default)" if lv == k.default and len(k.levels) > 1 else ""
+        name = lv or "in scope"
+        tag = " (default)" if lv == k.default and k.leveled else ""
         lines.append(wrap(f"{k.prefix} {name}{tag}: " + (", ".join(k.acts[lv]) or "-"), indent))
     return lines
 
@@ -1905,7 +1919,7 @@ def levels_lines(k, indent="  ", upto=None):
 def kind_summary(k):
     """A kind's levels and default, in a line."""
     bits = []
-    if len(k.levels) > 1:
+    if k.leveled:
         bits.append(f"levels {', '.join(k.levels)}; default {k.default}"
                     + (f" ([{k.provider}] default_level changes it)" if k.setting else ""))
     else:
@@ -1952,8 +1966,8 @@ def roles_text(only=None, width=None):
         if only:
             out.append(dim("  what its levels allow (apod broker scopes KIND):"))
             for k in SCOPES.values():
-                if k.entry and len(k.levels) > 1:
-                    out += levels_lines(k, "    ", lv.get(k.prefix, k.default))
+                if k.entry and k.leveled:
+                    out += levels_lines(k, "    ", lv[k.prefix] if lv.get(k.prefix) in k.levels else k.default)
         out.append("")
     if not only:
         out.append(dim("A kind a role doesn't name takes its own default: apod broker scopes lists them."))

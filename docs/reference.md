@@ -284,13 +284,11 @@ Values take shell-style patterns, case-insensitive. Forks and repositories the s
 join the scope. `apod broker scopes` lists every kind, your extensions' included. Entries of a
 kind whose extension is off for the pod are dropped from its scope.
 
-**Levels.** Each includes the ones before it. `none`, every kind's first, keeps the target in
-scope with only what it lists. `apod broker scopes KIND` prints the same, from the extensions
+**Levels.** Each includes the ones before it. `apod broker scopes KIND` prints the same, from the extensions
 loaded.
 
 - **`gh`**, default `write` (`[gh] default_level`):
-  - `none`: github `fetch`, `fetch public`;
-  - `read`: gh `pr list`, `pr view`, `pr diff`, `pr checks`, `pr status`, `issue list`,
+  - `read`: github `fetch`, `fetch public`; gh `pr list`, `pr view`, `pr diff`, `pr checks`, `pr status`, `issue list`,
     `issue view`, `issue status`, `run list`, `run view`, `run watch`, `workflow list`,
     `workflow view`, `repo view`, `label list`, `release list`, `release view`, `cache list`,
     `ruleset list`, `ruleset view`, `repo gitignore *`, `repo license *`,
@@ -325,7 +323,7 @@ loaded.
 - **`gh-search`**, no levels: gh `search issues`, `search prs`, `search code`,
   `search commits`, `search repos`, where it's in scope. A `gh` entry at `read` or above also
   allows them where it reads.
-- **`rad`**, default `write` (`[rad] default_level`): `none`: rad `fetch`; `read`: nothing more;
+- **`rad`**, default `write` (`[rad] default_level`): `read`: rad `fetch`;
   `write`: rad `push branch`, `push patch`, `push force`, git-sign `commit`, `tag`;
   `maintain`: rad `push default-branch`, `push tag`, `push delete`.
 - **`ssh`**, default `connect` (`[ssh] default_level`): `connect`: `ssh:connect`; `login`:
@@ -353,8 +351,9 @@ extension binds it to); the other targets need only be in scope ([guide](guides.
   query or mutation that can't be scoped that way waits for approval. `repo list` and
   `repo create` target the owner (`gh-owner:OWNER`), `repo fork` the source repository and the
   owner it forks into, checked at the latter. `project list`, and where `project copy` copies
-  to, are checked against `gh-project:OWNER`, as are `issue edit` and `pr edit`'s
-  `--add-project` and `--remove-project`, OWNER being the repository's owner. `gh search`
+  to, are checked against `gh-project:OWNER`. `issue edit` and `pr edit`'s `--add-project` and
+  `--remove-project` target the boards with that title among the repository owner's and the
+  account's (looked up, cached five minutes); a title found in neither is `unscoped`. `gh search`
   targets its `--repo` and `--owner` values and its query's `repo:`, `org:` and `user:` terms,
   in scope with a `gh-search:` entry that covers them, or a `gh:` entry at `read` or above
   (`gh:OWNER` for an owner); without any, or with `OR`, `NOT` or parentheses in the query, it
@@ -366,7 +365,7 @@ extension binds it to); the other targets need only be in scope ([guide](guides.
 - **gh-api** (`gh:` actions, as for `gh api`): a request to `https://api.github.com` by method
   and path, or GraphQL by top-level field; shown as `METHOD https://api.github.com/... (direct)`.
   It never waits for approval: what the scope's levels don't allow is refused at once.
-- **github** and **rad** (git): `fetch` (at every level, `none` too), `fetch public` (a public
+- **github** and **rad** (git): `fetch` (at every level), `fetch public` (a public
   GitHub repository outside the scope; no target, always allowed), and pushes by ref:
   `push branch`, `push default-branch`, `push tag`, `push delete`, `push force` (a branch
   update that isn't a fast-forward, on top of the ref's own action), `push other-ref` (any other

@@ -262,8 +262,7 @@ def project_rids(cfg, reg):
 
 
 scope_kind("rad", provider="rad", remote=lambda u: (RAD_URL.match(u) or [None, None])[1],
-           actions=["rad:fetch"],  # at any level: it only reads into the pod's own clone
-           levels=[("read", "fetch", []),
+           levels=[("read", "fetch (any entry: it only reads into the pod's own clone)", ["rad:fetch"]),
                    ("write", "push branches and patches, force pushes, sign commits",
                     ["rad:push branch", "rad:push patch", "rad:push force"]),
                    ("maintain", "push the default branch and tags, delete refs",

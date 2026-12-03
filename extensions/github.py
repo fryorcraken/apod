@@ -195,8 +195,8 @@ class GithubProvider(Provider):
 
 
 provider(GithubProvider())
-# In gh's levels: a fetch at any level (none too: it only reads into the pod's own clone), a public
-# repository's fetch with no target at all; pushes like gh's write and maintain.
-level_actions("gh", "none", ["github:fetch", "github:fetch public"])
+# In gh's levels: a fetch at the lowest, so any entry allows it (it only reads into the pod's own
+# clone), and a public repository's, which has no target, always; pushes like gh's write and maintain.
+level_actions("gh", "read", ["github:fetch", "github:fetch public"])
 level_actions("gh", "write", ["github:push branch", "github:push force"])
 level_actions("gh", "maintain", ["github:push default-branch", "github:push tag", "github:push delete"])

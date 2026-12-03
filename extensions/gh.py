@@ -130,6 +130,36 @@ def gh_query(sess, args, timeout=30):
     return r.stdout if r is not None and r.returncode == 0 else None
 
 
+_project_titles = {}
+
+
+def project_numbers(sess, owner):
+    """{title, lowercase: number} of an owner's boards, as the account sees them; cached for five
+    minutes (a failed lookup isn't)."""
+    key = (gh_user(sess), owner)
+    ts, titles = _project_titles.get(key, (0, None))
+    if titles is None or now() - ts > 300:
+        out = gh_query(sess, ["project", "list", "--owner", owner, "--format", "json", "--limit", "1000"])
+        try:
+            titles = {p["title"].lower(): p["number"] for p in json.loads(out or "")["projects"]}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return {}
+        _project_titles[key] = (now(), titles)
+    return titles
+
+
+def titled_projects(sess, owner, login, names):
+    """The boards gh --add-project/--remove-project names by title, as targets: the repository
+    owner's or the account's, each that has the title (gh may take either); a title found in
+    neither is an unscoped target, so it asks."""
+    out = []
+    for n in names:
+        found = [("gh-project", f"{o}/{num}".lower()) for o in dict.fromkeys([owner, login]) if o
+                 for num in [project_numbers(sess, o).get(n.lower())] if num is not None]
+        out += found or [("unscoped", f"a project titled {n!r} (not found among {owner}'s or {login}'s)")]
+    return out
+
+
 # ---------------------------------------------------------------------------------------------
 # gh command lines
 
@@ -429,9 +459,10 @@ def classify_gh(sess, argv, ctx, files, stdin, work):
         if opt(flags, "head") is None and ctx.get("branch"):
             flags.append(("head", ctx.get("head") or ctx["branch"]))
     for f in ("add-project", "remove-project"):
-        # Projects named by title: checked as the repository owner's boards.
-        if cmd in ("issue edit", "pr edit") and has(flags, f) and base:
-            req.bind(f"{cmd} --{f}", [("gh-projects-of", base.split("/")[0])])
+        # Boards named by title: each checked as the board it is (looked up), at write.
+        names = [x.strip() for v in optall(flags, f) if v for x in v.split(",") if x.strip()]
+        if cmd in ("issue edit", "pr edit") and names and base:
+            req.bind(f"{cmd} --{f}", titled_projects(sess, base.split("/")[0], login, names))
     if cmd == "issue transfer" and len(pos) > 1:
         req.targets.append(("gh", norm_repo(pos[1])))
     if group == "repo":
@@ -1110,8 +1141,8 @@ def _search_in_level(sess, v):
     """A search limited to repository R or owner O: in scope with a gh-search entry that covers
     it, or where gh reads (gh:R, or for O, gh:O for all of O's repositories, at read or above)."""
     if any(_search_covers(p, v) for p in sess.entries("gh-search")):
-        return "none"
-    return "none" if sess.at_least(("gh", v if "/" in v else f"{v}/*"), "read") else None
+        return ""
+    return "" if sess.at_least(("gh", v if "/" in v else f"{v}/*"), "read") else None
 
 
 def _repo_value(v):
@@ -1123,6 +1154,9 @@ def _repo_value(v):
 def _project_value(v):
     v = v.strip().lower()
     return v if "/" in v else f"{v}/*"
+
+
+_networks = {}  # (account, repo) -> (time, the root of its fork network); an hour
 
 
 def project_repos(cfg, reg):
@@ -1139,13 +1173,19 @@ def project_repos(cfg, reg):
         return [origin]
 
     def network(r):
+        ts, root = _networks.get((user, r), (0, None))
+        if root and now() - ts < 3600:
+            return root
         try:
             p = subprocess.run([gh_bin(), "api", f"repos/{r}", "--jq", ".source.full_name // .full_name"],
-                               capture_output=True, text=True, timeout=30, env=gh_env(token_for(user)),
+                               capture_output=True, text=True, timeout=10, env=gh_env(token_for(user)),
                                cwd=BDIR / "home", stdin=subprocess.DEVNULL)
         except (subprocess.TimeoutExpired, BrokerError, OSError):
             return None
-        return p.stdout.strip().lower() or None if p.returncode == 0 else None
+        root = p.stdout.strip().lower() or None if p.returncode == 0 else None
+        if root:
+            _networks[(user, r)] = (now(), root)
+        return root
 
     root = network(origin)
     return [origin] + [r for r in others if root and network(r) == root]

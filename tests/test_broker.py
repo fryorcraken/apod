@@ -82,6 +82,9 @@ FAKE_GH = textwrap.dedent(f"""\
         print({{"repos/octo/widget": "acme/widget", "repos/other/thing": "other/thing"}}.get(a[1], a[1][6:])); sys.exit()
     if a[:1] == ["api"] and a[1].startswith("repos/") and "--jq" in a:
         print(json.dumps({{"default_branch": "main", "private": a[1] != "repos/other/public"}})); sys.exit()
+    if a[:2] == ["project", "list"] and "--format" in a:  # the boards an owner has, for --add-project
+        boards = {{"acme": [{{"number": 18, "title": "Roadmap"}}, {{"number": 19, "title": "Ops"}}]}}
+        print(json.dumps({{"projects": boards.get(a[a.index("--owner") + 1], [])}})); sys.exit()
     if a[:2] == ["api", "graphql"] and any("nodes(ids:" in x for x in a):
         ids = [x.split("=", 1)[1] for x in a if x.startswith("ids[]=")]
         table = {{"PVT_kwDOAAA111": {{"__typename": "ProjectV2", "number": 5, "owner": {{"login": "acme"}}}},
@@ -624,10 +627,7 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(self.ran("search", "code", "x", "--owner", "bee", sess=sess)["argv"][:2], ["search", "code"])
         r = self.gh("search", "repos", "--owner", "acme", sess=sess, expect=1)  # only some of acme's
         self.assertIn("gh-search:acme (or gh:acme at read)", r.stderr)
-        # In scope at none: gh doesn't read there, so it doesn't search there either.
-        sess = self.register("reader", ["gh:acme:none"])
-        r = self.gh("search", "commits", "--owner", "acme", sess=sess, expect=1)
-        self.assertIn("gh-search:acme", r.stderr)
+
 
     def test_search_query_terms(self):
         # GitHub takes the query's repo:, org: and user: terms as well as --repo and --owner: each
@@ -1166,26 +1166,32 @@ class BrokerTest(unittest.TestCase):
         origin = "git@github.com:acme/widget.git"
         remotes = [origin, "https://github.com/octo/widget", "https://github.com/other/thing"]
         w = []
-        sess = self.register("dev", ["gh:acme:read", "gh:acme/secret:none", "gh-project:acme:write", "gh:x/y:wrte"],
+        sess = self.register("dev", ["gh:acme:read", "gh:acme/secret:triage", "gh-project:acme/18:write", "gh:x/y:wrte"],
                              remotes=remotes, extra=["--origin", origin], warnings=w)
         self.assertIn("gh has no level wrte", w[0])
         self.assertIn("github.com/other/thing isn't in scope", w[0])
         lv = self.levels(sess)
         self.assertEqual((lv["gh:acme/*"], lv["gh:acme/widget"], lv["gh:octo/widget"], lv["gh:acme/secret"]),
-                         ("read", "write", "write", "none"))
+                         ("read", "write", "write", "triage"))
         self.assertNotIn("gh:other/thing", lv)
         self.assertIn("gh:acme/widget write (implied)", sess["context"])
         self.ran("pr", "create", "--title", "t", "--body", "b", "-R", "acme/widget", sess=sess)  # exact over the pattern
         r = self.gh("pr", "create", "--title", "t", "--body", "b", "-R", "acme/rfp", sess=sess, expect=1)
         self.assertIn("gh:pr create needs write on gh:acme/rfp, which is read", r.stderr)
         self.ran("pr", "list", "-R", "acme/rfp", sess=sess)
-        r = self.gh("pr", "list", "-R", "acme/secret", sess=sess, expect=1)
-        self.assertIn("gh:pr list needs read on gh:acme/secret, which is none", r.stderr)
+        r = self.gh("pr", "create", "--title", "t", "--body", "b", "-R", "acme/secret", sess=sess, expect=1)
+        self.assertIn("gh:pr create needs write on gh:acme/secret, which is triage", r.stderr)  # exact, not the pattern
+        # --add-project names a board by title: looked up, and that board checked at write.
+        self.ran("issue", "edit", "5", "--add-project", "Roadmap", sess=sess)
+        r = self.gh("issue", "edit", "5", "--add-project", "Ops", sess=sess, expect=1)
+        self.assertIn("out of this session's scope: gh-project:acme/19", r.stderr)
+        r = self.gh("issue", "edit", "5", "--add-project", "Nope", sess=sess, expect=1)
+        self.assertIn("a project titled 'Nope'", r.stderr)
         self.ran("repo", "list", "acme", sess=sess)  # gh:acme at read: its repositories may be listed
         # A board at write; the issue it adds only needs to be in scope (gh doesn't list item-add).
         self.ran("project", "item-add", "18", "--owner", "acme", "--url", "https://github.com/acme/rfp/issues/5", sess=sess)
         r = self.gh("project", "field-create", "18", "--owner", "acme", "--name", "x", "--data-type", "TEXT",
-                    sess=sess, expect=1)
+                    sess=sess, expect=1)  # a board at write
         self.assertIn("gh:project field-create needs admin on gh-project:acme/18, which is write", r.stderr)
         # Written beats the project entry: the project read-only; and the project entry at a level.
         for scope in (["gh:acme/widget:read"], ["gh::read"]):
@@ -1214,10 +1220,10 @@ class BrokerTest(unittest.TestCase):
         self.register("", [], user="", toml='[gh]\nuser = "agentbot"\ndefault_level = { gh = "admin" }\n', new=True,
                       warnings=w)
         self.assertIn("[gh] default_level: gh = 'admin': no such level", w[0])
-        # ops: gh at none, in scope to fetch but nothing else.
+        # ops: GitHub read-only.
         sess = self.register("ops", ["gh:acme/widget"])
-        r = self.gh("pr", "list", "-R", "acme/widget", sess=sess, expect=1)
-        self.assertIn("gh:pr list needs read on gh:acme/widget, which is none", r.stderr)
+        r = self.gh("issue", "create", "--title", "t", "--body", "b", "-R", "acme/widget", sess=sess, expect=1)
+        self.assertIn("gh:issue create needs triage on gh:acme/widget, which is read", r.stderr)
 
     def test_approve_for_the_profile(self):
         """Approved for the profile: the target's entry at the level the request needs, saved in
@@ -1368,6 +1374,9 @@ class BrokerTest(unittest.TestCase):
             # Saved before entries had levels: the session's defaults.
             old = core.Session(dict(d, levels=None))
             assert old.level_of(("gh", "acme/widget")) == "write", old.defaults
+            # Saved before there were levels at all: its role's, never the kinds' own (write).
+            old = core.Session(dict(d, levels=None, defaults=None, role="reader"))
+            assert old.level_of(("gh", "acme/widget")) == "read", old.defaults
             """)
         p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                            env=dict(os.environ, **self.layout_env))
@@ -1392,6 +1401,10 @@ class BrokerTest(unittest.TestCase):
             assert core.evaluate(s, r)[0] == "allow", core.evaluate(s, r)
             assert core.allowed(s, "gh:api GET /rate_limit") and core.allowed(s, "github:fetch public")
             assert not core.allowed(s, "gh:pr create")
+            # Only a target the broker can't place: approving it approves that, not the action anywhere.
+            r = core.Request("gh", "t")
+            r.actions, r.targets = ["gh:graphql mutation addComment"], [("unscoped", "node x")]
+            assert core.evaluate(s, r)[1:3] == ([], [["unscoped", "node x"]]), core.evaluate(s, r)
             """)
         p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                            env=dict(os.environ, **self.layout_env))
@@ -1618,7 +1631,8 @@ class BrokerTest(unittest.TestCase):
     def test_sign_commits(self):
         # The profile holds the key, the role the actions, the scope the repositories.
         toml = f'[git-sign]\nkey = "{self.tmp}/signkey"\n'
-        reader = self.register("reader", ["gh:acme/widget"], toml=toml)
+        origin = "git@github.com:acme/widget.git"  # the project's own repository, at read for reader
+        reader = self.register("reader", ["gh:acme/widget"], toml=toml, remotes=[origin], extra=["--origin", origin])
         self.assertIn("git-sign", reader["providers"])  # git commit -S works, with approval
         # The old name of the table still works, with a warning.
         old = self.register("reader", ["gh:acme/widget"], toml=toml.replace("[git-sign]", "[sign]"))
@@ -1634,7 +1648,7 @@ class BrokerTest(unittest.TestCase):
         self.assertNotIn(["commit.gpgsign", "true"], reader["git_config"])
         self.assertIn("This project's level doesn't sign", reader["context"])
         # The project's own repository at a level that doesn't sign: its key isn't asked for either.
-        ro = self.register("dev", ["git-local::none"], toml=toml)
+        ro = self.register("dev", ["gh::read"], toml=toml, remotes=[origin], extra=["--origin", origin])
         self.assertFalse([k for k in ro["need_keys"] if k["path"].endswith("signkey")])
         self.assertNotIn(["commit.gpgsign", "true"], ro["git_config"])
         sess = self.register("dev", ["gh:acme/widget"], toml=toml)

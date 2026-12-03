@@ -15,7 +15,7 @@
 
 [roles.reader]
 description = "Read code, PRs, issues and CI; fetch"
-default_level = { gh = "read", rad = "read", git-local = "none" }
+default_level = { gh = "read", rad = "read" }
 
 [roles.dev]
 description = "reader + push branches (force pushes too), open patches, create and edit PRs, triage issues, sign commits"
@@ -27,9 +27,9 @@ default_level = { gh = "maintain", gh-owner = "create", rad = "maintain", git-lo
 
 [roles.pm]
 description = "Project boards: read, move and add items, add fields; triage issues"
-default_level = { gh = "triage", gh-project = "admin", rad = "read", git-local = "none" }
+default_level = { gh = "triage", gh-project = "admin", rad = "read" }
 
 [roles.ops]
-description = "ssh to the hosts in scope, sign commits; nothing on GitHub or Radicle beyond fetching"
-default_level = { gh = "none", gh-owner = "none", rad = "none", ssh = "login", git-local = "sign" }
+description = "ssh to the hosts in scope, sign commits; read GitHub and Radicle"
+default_level = { gh = "read", rad = "read", ssh = "login", git-local = "sign" }
 allow = ["git-sign:commit", "git-sign:tag"]
