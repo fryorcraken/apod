@@ -116,8 +116,9 @@ class SignProvider(Provider):
         own = remote_target(reg.get("origin") or "") or ("git-local", (reg.get("project") or "").rstrip("/"))
         signs = {a: allowed(sess, f"git-sign:{a}", own) for a in ("commit", "tag")}
         try:
+            # Asked for at launch only when the project's own repository signs: not to read.
             line, blob = need_key(sess, out, cfg["key"], cfg.get("confirm", False), "signing commits",
-                                  actions=["git-sign:commit", "git-sign:tag", "git-sign:other"])
+                                  actions=["git-sign:commit", "git-sign:tag"], target=own)
         except BrokerError as e:
             out["context"].append(f"Commit signing is unavailable: {e}.")
             return False

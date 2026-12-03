@@ -1633,6 +1633,10 @@ class BrokerTest(unittest.TestCase):
         self.assertFalse([k for k in reader["need_keys"] if k["path"].endswith("signkey")])
         self.assertNotIn(["commit.gpgsign", "true"], reader["git_config"])
         self.assertIn("This project's level doesn't sign", reader["context"])
+        # The project's own repository at a level that doesn't sign: its key isn't asked for either.
+        ro = self.register("dev", ["git-local::none"], toml=toml)
+        self.assertFalse([k for k in ro["need_keys"] if k["path"].endswith("signkey")])
+        self.assertNotIn(["commit.gpgsign", "true"], ro["git_config"])
         sess = self.register("dev", ["gh:acme/widget"], toml=toml)
         self.assertIn(["commit.gpgsign", "true"], sess["git_config"])
         self.assertIn(["gpg.ssh.allowedSignersFile", "/run/apod-broker/allowed_signers"], sess["git_config"])

@@ -1153,17 +1153,18 @@ def pubkey_of(path):
     return line, line.split()[1]
 
 
-def need_key(sess, out, path, confirm=False, purpose="", actions=None):
+def need_key(sess, out, path, confirm=False, purpose="", actions=None, target=None):
     """Note a key the session uses, held in the broker's agent; apod loads it if it's missing
     (ssh-add asks for the passphrase on the user's terminal, after showing `purpose`). With
-    `actions` (the actions that use the key), only when the role allows one of them: otherwise
-    the launch doesn't ask, and apod broker keys loads it if you approve such a request."""
+    `actions` (the actions that use the key), only when the session allows one of them outright
+    (on `target`, else on anything in scope): otherwise the launch doesn't ask, and apod broker
+    keys loads it if you approve such a request."""
     line, blob = pubkey_of(path)
     k = {"path": str(expand(path)), "confirm": bool(confirm)}
     keys = sess.cfg.setdefault("_keys", [])
     if k not in keys:
         keys.append(k)
-    if actions and not any(allowed(sess, a) for a in actions):
+    if actions and not any(allowed(sess, a, target) for a in actions):
         return line, blob
     if blob not in agent_keys():
         e = next((e for e in out["need_keys"] if e["path"] == k["path"] and e["confirm"] == k["confirm"]), None)
