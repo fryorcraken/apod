@@ -15,8 +15,8 @@ import zlib
 from pathlib import Path
 
 import gitwire
-from api import (GIT_BODY_LIMIT, BrokerError, Provider, Request, check, evaluate, now, provider, read_body,
-                 recently_allowed, rejected_msg, send_text)
+from api import (GIT_BODY_LIMIT, BrokerError, Provider, Request, check, evaluate, level_actions, now, provider,
+                 read_body, recently_allowed, rejected_msg, send_text)
 from gh import gh_login_of, gh_query, gh_run, gh_user, token_for
 
 UPSTREAM = os.environ.get("APOD_GH_GIT_UPSTREAM", "https://github.com")
@@ -195,3 +195,8 @@ class GithubProvider(Provider):
 
 
 provider(GithubProvider())
+# In gh's levels: a fetch at any level (none too: it only reads into the pod's own clone), a public
+# repository's fetch with no target at all; pushes like gh's write and maintain.
+level_actions("gh", "none", ["github:fetch", "github:fetch public"])
+level_actions("gh", "write", ["github:push branch", "github:push force"])
+level_actions("gh", "maintain", ["github:push default-branch", "github:push tag", "github:push delete"])

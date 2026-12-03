@@ -266,10 +266,12 @@ class Launcher:
         self.assertEqual("\n".join(argv) + "\n", f.read_text(), f"podman arguments of {name} changed")
 
     def broker_note(self):
-        """The broker's role and scope lines in the agent's note."""
+        """The broker's role ("" for none) and its gh: scope entries, in the agent's note."""
         raw = self.log.read_text()
-        return (re.search(r"apod broker: role ([^\s,.]+)", raw).group(1),
-                re.search(r"Scope \(the repositories[^)]*\): (.*)\.\n", raw).group(1).split(", "))
+        role = re.search(r"apod broker: role ([^\s,.]+)", raw)
+        scope = re.search(r"Scope \(the repositories[^)]*\), each entry at its level \([^)]*\): (.*)\.\n", raw).group(1)
+        return (role.group(1) if role else "",
+                [e.split(" ")[0] for e in scope.split(", ") if e.startswith("gh:")])
 
     def test_profiles_listing(self):
         """apod profiles: the same answer whichever way a profile is written."""
@@ -281,7 +283,7 @@ class Launcher:
         self.assertEqual(rows, {
             "plain": "token: set google: no broker: -", "tokenother": "token: gh-other google: no broker: -",
             "notoken": "token: - google: no broker: -", "sshkey": "token: - google: no broker: -",
-            "brk": "token: - google: no broker: dev", "brkhost": "token: unused google: no broker: reader"})
+            "brk": "token: - google: no broker: dev", "brkhost": "token: unused google: no broker: -"})
         self.assertNotIn("no profile launches with", r.stdout)
 
     # (golden name, profile, apod options, extra env). Options with paths use @M@ for the mounts dir.
@@ -822,7 +824,7 @@ class NewLayoutTest(ProfileTomlTest):
 
 
 class PresetTest(Launcher, unittest.TestCase):
-    """Presets, presets/NAME.toml in the config folder: pod settings, a role and a scope any profile
+    """Presets, presets/NAME.toml in the config folder: pod settings and a scope any profile
     launches with (-p), over the profile's own and under the command line's."""
     LAYOUT = "xdg"
 
@@ -858,7 +860,7 @@ class PresetTest(Launcher, unittest.TestCase):
             APOD_TEST_FROM = "a value"
             """)
         cls.preset("second", '[pod]\nimage = "secondimage"\nenv_from = ["OVER"]\n[pod.env]\nB = "3"\n')
-        cls.preset("job", 'description = "a job"\nrole = "pm"\nscope = ["gh:acme/gadget"]\n')
+        cls.preset("job", 'description = "a job"\nscope = ["gh:acme/gadget:triage"]\n')
 
     @classmethod
     def preset(cls, name, text):
@@ -949,7 +951,7 @@ class PresetTest(Launcher, unittest.TestCase):
         """Two presets that set the same thing differently: an error naming both, no pod."""
         f = self.preset("rw-cli", f'[pod]\nrw = ["{self.m}/cli-ro"]\n')
         self.addCleanup(f.unlink)
-        f = self.preset("host-over", 'role = "reader"\n[pod]\nenv_from = ["B"]\n')
+        f = self.preset("host-over", '[pod]\nenv_from = ["B"]\n')
         self.addCleanup(f.unlink)
         f = self.preset("net", '[pod]\nnetwork = "none"\n')
         self.addCleanup(f.unlink)
@@ -964,7 +966,6 @@ class PresetTest(Launcher, unittest.TestCase):
                 ("second,tools", "presets second and tools collide on image: 'secondimage' and 'toolsimage'"),
                 ("tools,rw-cli", "presets tools and rw-cli collide on the mount of @TMP@/mounts/cli-ro: ro and rw"),
                 ("tools,host-over", "collide on the variable B: the value '2' and its host value"),
-                ("job,host-over", "presets job and host-over collide on role: 'pm' and 'reader'"),
                 ("tools,net", "presets tools and net collide on network: 'host' and 'none'"),
                 ("tools,nixname", "presets tools and nixname collide on the volume apod-tools-nix: at /nix and at /elsewhere"),
                 ("both", "preset both: @TMP@/mounts/more is both ro and rw"),
@@ -980,39 +981,30 @@ class PresetTest(Launcher, unittest.TestCase):
         self.assertIn("toolsimage", argv)
         self.assertTrue(any(a.endswith(":/run/apod-broker") for a in argv), argv)
 
-    def test_a_presets_role_and_scope(self):
-        """As --role and --scope: the role over the profile's, the scope added to the launch's."""
+    def test_a_presets_scope(self):
+        """As --scope: added to the launch's, each entry at its level."""
         self.launch("bot", "-p", "job")
         role, scope = self.broker_note()
-        self.assertEqual(role, "pm")
+        self.assertEqual(role, "")
         self.assertIn("gh:acme/gadget", scope)
-        self.assertIn("gh:acme/widget", scope)  # the project's remote, as ever
+        self.assertIn("gh:acme/widget", scope)  # the project's origin, as ever
+        self.assertIn("gh:acme/gadget triage", self.log.read_text())
         last = json.loads(self.P.history.read_text().splitlines()[-1])
         self.assertEqual(last["opts"], ["bot", "-p", "job"])  # resume reads the preset again
-        # The command line's role over the preset's; its scope with the preset's.
+        # The command line's role and scope with the preset's.
         self.launch("bot", "-p", "job", "--role", "dev", "--scope", "gh:acme/other")
         role, scope = self.broker_note()
         self.assertEqual(role, "dev")
         self.assertIn("gh:acme/gadget", scope)
         self.assertIn("gh:acme/other", scope)
-        # The same role in two presets is no collision; different ones are (the next test).
-        f = self.preset("pm2", 'role = "pm"\nscope = ["gh:acme/other"]\n')
-        self.addCleanup(f.unlink)
-        self.launch("bot", "-p", "job,pm2")
-        role, scope = self.broker_note()
-        self.assertEqual(role, "pm")
-        self.assertIn("gh:acme/gadget", scope)
-        self.assertIn("gh:acme/other", scope)
 
-    def test_a_presets_role_turns_the_broker_on(self):
-        """who has broker = false: a preset's role or scope turns the broker on, as --role does,
-        and --no-broker refuses it."""
+    def test_a_presets_scope_turns_the_broker_on(self):
+        """who has broker = false: a preset's scope turns the broker on, as --scope does, and
+        --no-broker refuses it."""
         argv, _ = self.launch("who", "-p", "job")
         self.assertTrue(any(a.endswith(":/run/apod-broker") for a in argv), argv)
-        self.assertEqual(self.broker_note()[0], "pm")
         err = self.refused("who", "-p", "tools,job", "--no-broker")
-        self.assertIn("apod: preset job sets a role or a scope, which need the broker, which --no-broker turns off",
-                      err)
+        self.assertIn("apod: preset job sets a scope, which needs the broker, which --no-broker turns off", err)
         argv, _ = self.launch("who", "-p", "tools", "--no-broker")  # pod settings alone: no broker needed
         self.assertFalse(any(a.endswith(":/run/apod-broker") for a in argv), argv)
 
@@ -1026,15 +1018,14 @@ class PresetTest(Launcher, unittest.TestCase):
         for text, msg in (
                 ('[pod]\nconnectors = ["gdoc"]\n', "[pod] connectors: a preset has none, since connectors act as the "
                                                     "profile's own Claude and Google logins"),
-                ('allow = ["gh:issue edit"]\n', "a preset has description, role, scope and [pod] only, not allow"),
-                ('broker = false\n', "a preset has description, role, scope and [pod] only, not broker"),
-                ('[gh]\nuser = "x"\n', "a preset has description, role, scope and [pod] only, not gh"),
-                ('[git]\nname = "x"\n', "a preset has description, role, scope and [pod] only, not git"),
-                ('role = "none"\n', 'role = "none": a preset doesn\'t turn the broker off (--no-broker does)'),
-                ('role = "a b"\n', "role is a string without spaces, not empty"),
+                ('allow = ["gh:issue edit"]\n', "a preset has description, scope and [pod] only, not allow"),
+                ('broker = false\n', "a preset has description, scope and [pod] only, not broker"),
+                ('[gh]\nuser = "x"\n', "a preset has description, scope and [pod] only, not gh"),
+                ('[git]\nname = "x"\n', "a preset has description, scope and [pod] only, not git"),
+                ('role = "pm"\n', "a preset has no role: give its scope entries levels instead"),
                 ('scope = "gh:acme/*"\n', "scope is a list of strings"),
                 ('[pod]\ndescription = "x"\n', "[pod] has description = ...: move it above [pod]"),
-                ('[pod]\nrole = "pm"\n', "[pod] has role = ...: move it above [pod]"),
+                ('[pod]\nrole = "pm"\n', "[pod] has no key role"),
                 ('[pod]\nscope = ["gh:acme/*"]\n', "[pod] has scope = ...: move it above [pod]"),
                 ('[pod]\nimages = "x"\n', "[pod] has no key images"),
                 ('[pod.env]\nGIT_AUTHOR_NAME = "x"\n', "[pod.env] GIT_AUTHOR_NAME: the git identity is [git] name and email"),
@@ -1064,7 +1055,7 @@ class PresetTest(Launcher, unittest.TestCase):
         lines = r.stdout.splitlines()
         self.assertEqual([l.split()[0] for l in lines], ["broken", "job", "second", "tools"])
         self.assertIn("invalid: ", lines[0])
-        self.assertEqual(lines[1].split(None, 1)[1], "role pm, scope gh:acme/gadget  (a job)")
+        self.assertEqual(lines[1].split(None, 1)[1], "scope gh:acme/gadget:triage  (a job)")
         self.assertEqual(lines[2].split(None, 1)[1], "image secondimage, 2 variables")
         self.assertEqual(lines[3].split(None, 1)[1], "image toolsimage, network host, 2 mounts, 1 volume, 3 variables  "
                                                      "(the tools)")
@@ -1121,7 +1112,7 @@ class ResumeTest(Launcher, unittest.TestCase):
         --role replaces. The relaunch records them, and the next resume keeps them."""
         ro1, rw = str(self.m / "ro1"), str(self.m / "cli-rw")
         self.launched("--ro", ro1, "--scope", "gh:acme/gadget", pane="p1")
-        self.assertEqual(self.broker_note()[0], "reader")
+        self.assertEqual(self.broker_note()[0], "")
         # In the tab that launched it: no question, with the options before or after the folder.
         for opts in (["--scope", "gh:acme/other", "--rw", ro1, "--rw", rw, "--role", "dev", str(self.proj)],
                      [str(self.proj), "--scope", "gh:acme/other", "--rw", ro1, "--rw", rw, "--role", "dev"]):

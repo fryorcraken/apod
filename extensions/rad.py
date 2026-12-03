@@ -6,11 +6,11 @@ updates are checked, and the broker then pushes them on with the host's git-remo
 host's Radicle identity (its key loaded in the broker's agent). Push options (-o patch.message=...)
 are passed on.
 
-Off unless profile.toml (or the global broker.toml) turns it on: [rad] enabled = true, for the
-Radicle repositories in the scope (rad:RID entries); [rad] autodetect = true, also for the
-project's rad:// remotes. Then on for a pod with a Radicle repository in its scope. The
-identity's key is asked for at launch only when the role may push. Setup, roles, keys: the
-Radicle section of docs/guides.md.
+Off unless profile.toml (or the global config.toml) turns it on: [rad] enabled = true, for the
+Radicle repositories in the scope (rad:RID entries, and `rad` alone for the project's rad://
+remotes); [rad] autodetect = true, also the project's rad:// remotes in every pod. Then on for a
+pod with a Radicle repository in its scope. The identity's key is asked for at launch only when
+the pod may push. Setup, levels, keys: the Radicle section of docs/guides.md.
 
 Actions: rad:fetch, rad:push branch|default-branch|tag|delete|patch|other-ref, rad:push force
 (a branch update that isn't a fast-forward). Targets: ("rad", RID)."""
@@ -226,12 +226,6 @@ class RadProvider(Provider):
         key = cfg.get("key") or (str(home / "keys/radicle") if (home / "keys/radicle.pub").exists() else None)
         return [(key, cfg.get("confirm", False))] if key else []
 
-    def targets(self, cfg, reg):
-        """With [rad] autodetect = true, the project's rad:// remotes join the scope."""
-        if not cfg.get("autodetect"):
-            return []
-        return [("rad", m.group(1)) for m in (RAD_URL.match(u) for u in reg.get("remotes", [])) if m]
-
     def configure(self, sess, cfg, reg, out):
         # Opt-in ([rad] enabled or autodetect); the core already checked a Radicle repository is in scope.
         if not (cfg.get("enabled") or cfg.get("autodetect")):
@@ -262,4 +256,18 @@ class RadProvider(Provider):
 
 
 provider(RadProvider())
-scope_kind("rad", provider="rad", remote=lambda u: (RAD_URL.match(u) or [None, None])[1], help="rad:RID (a Radicle repository; with [rad] autodetect, the project's rad remotes join the scope)")
+def project_rids(cfg, reg):
+    """rad alone: the project's rad:// remotes."""
+    return list(dict.fromkeys(m.group(1) for m in (RAD_URL.match(u) for u in reg.get("remotes", [])) if m))
+
+
+scope_kind("rad", provider="rad", remote=lambda u: (RAD_URL.match(u) or [None, None])[1],
+           actions=["rad:fetch"],  # at any level: it only reads into the pod's own clone
+           levels=[("read", "fetch", []),
+                   ("write", "push branches and patches, force pushes, sign commits",
+                    ["rad:push branch", "rad:push patch", "rad:push force"]),
+                   ("maintain", "push the default branch and tags, delete refs",
+                    ["rad:push default-branch", "rad:push tag", "rad:push delete"])],
+           default="write", project=project_rids, implied=lambda cfg: bool(cfg.get("autodetect")),
+           help="rad:RID (a Radicle repository); rad alone: the project's rad:// remotes "
+                "(in every pod with [rad] autodetect)")

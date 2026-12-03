@@ -140,9 +140,11 @@ def tui_rows(view, st):
     elif view == "sessions":
         for s in st["sessions"]:
             login = ", ".join((s.get("accounts") or {}).values())
-            rows.append((("s", s["id"]), (f"{s['name']}  ·  " if s.get("name") else "") + f"{s['profile']}  ·  {s['role']}" + (f" as {login}" if login else "")
+            rows.append((("s", s["id"]), (f"{s['name']}  ·  " if s.get("name") else "") + f"{s['profile']}" + (f"  ·  {s['role']}" if s.get("role") else "") + (f" as {login}" if login else "")
                          + f"  ·  {s['project']}  ·  {s['id']}", "head", s))
-            entries = [(k, fmt_scope(k, v), v) for k, vs in s["scope"].items() for v in vs] + \
+            lv = s.get("levels") or {}
+            entries = [(k, fmt_scope(k, v) + (f"  {lv[k][v]}" if v in lv.get(k, {}) else ""), v)
+                       for k, vs in s["scope"].items() for v in vs] + \
                 [("granted", v, v) for v in s["grants"]["actions"] + s["grants"]["unscoped"]]
             for kind, label, value in entries:
                 rows.append((("e", s["id"], kind, value), f"    {'granted' if kind == 'granted' else 'scope':<8} {label}",
@@ -153,11 +155,13 @@ def tui_rows(view, st):
         if not st["sessions"]:
             rows.append((None, "No sessions (pods that use the broker show up here).", "dim", None))
     else:
-        for p, lst in st["grants"].items():
-            for a in lst:
-                rows.append((("g", p, a), f"{p:<12} {a}", "", {"role": p, "action": a}))
+        for p, saved in st["grants"].items():
+            for what in ("scope", "allow"):
+                for a in saved.get(what, []):
+                    rows.append((("g", p, a), f"{p:<14} {what:<6} {a}", "", {"profile": p, "entry": a}))
         if not rows:
-            rows.append((None, "No role grants (\"allow for role\" adds them here, on top of roles.toml).", "dim", None))
+            rows.append((None, "Nothing approved for a profile (\"for profile\" adds it here, for its later launches).",
+                         "dim", None))
     return rows
 
 
@@ -202,7 +206,7 @@ def tui_detail_lines(e, st):
         return []
     name = next((x.get("name") for x in st["sessions"] if x["id"] == e["session"]), None) or e.get("name")
     lines = [f"#{e['id']}  {e['request']}",
-             (f"{name} · " if name else "") + f"{e['profile']} · role {e['role']}" + (f" as {', '.join(e['accounts'].values())}" if e.get("accounts") else "") + f" · {e['project']}",
+             (f"{name} · " if name else "") + f"{e['profile']}" + (f" · role {e['role']}" if e.get("role") else "") + (f" as {', '.join(e['accounts'].values())}" if e.get("accounts") else "") + f" · {e['project']}",
              f"actions: {', '.join(e['actions']) or '-'}",
              f"targets: {', '.join(fmt_target(tuple(t)) for t in e['targets']) or '-'}"]
     if e.get("reason"):
@@ -212,14 +216,14 @@ def tui_detail_lines(e, st):
         lines.append(f"waiting, {left}s left")
     else:
         d = e["decision"] + (f", exit {e['exit']}" if e.get("exit") not in (None, 0) else "")
-        if d.startswith(("rejected", "timed out", "denied by")) and (e["missing"] or e["out"]):
+        if d.startswith(("rejected", "timed out", "denied by")) and (e["missing"] or e["out"] or e.get("raise")):
             d += " · granting it lets the agent retry"
         lines.append(d)
     return lines
 
 
 def can_grant(e):
-    return e["decision"].startswith(("rejected", "timed out", "denied by")) and bool(e["missing"] or e["out"])
+    return e["decision"].startswith(("rejected", "timed out", "denied by")) and bool(e["missing"] or e["out"] or e.get("raise"))
 
 
 def tui_buttons(view, item, mouse=True):
@@ -228,9 +232,9 @@ def tui_buttons(view, item, mouse=True):
     b = []
     if view == "requests" and item:
         if item["decision"] == "pending":
-            b = [("a", "Allow once"), ("s", "For session"), ("r", f"For role {item['role']}"), ("d", "Deny")]
+            b = [("a", "Allow once"), ("s", "For session"), ("p", f"For profile {item['profile']}"), ("d", "Deny")]
         elif can_grant(item):
-            b = [("s", "Grant for session"), ("r", f"Grant for role {item['role']}")]
+            b = [("s", "Grant for session"), ("p", f"Grant for profile {item['profile']}")]
         b.append(("y", "Copy"))
     elif view == "sessions" and item and "value" in item:
         b = [("x", "Remove")]
@@ -405,8 +409,8 @@ def run(scr):
             elif view == "requests" and item and ch == "y":
                 os.write(1, copy_seq("\n".join(tui_detail_lines(item, st)) + "\n").encode())
                 msg, msg_t = f"copied #{item['id']} to the clipboard (if the terminal allows OSC 52)", now()
-            elif view == "requests" and item and ch and ch in "asrd":
-                how = {"a": "once", "s": "session", "r": "role", "d": "deny"}[ch]
+            elif view == "requests" and item and ch and ch in "aspd":
+                how = {"a": "once", "s": "session", "p": "profile", "d": "deny"}[ch]
                 ev = client("/decide", {"id": item["id"], "how": how})
                 msg = f"{'denied' if how == 'deny' else 'allowed ' + how}: {ev['request']}"
                 msg_t = now()
@@ -415,6 +419,6 @@ def run(scr):
                 msg, msg_t = f"removed {item['value']} from session {item['session']}", now()
             elif view == "grants" and item and ch == "x":
                 client("/grants/remove", item)
-                msg, msg_t = f"removed {item['action']} from role {item['role']}", now()
+                msg, msg_t = f"removed {item['entry']} from profile {item['profile']}", now()
         except (OSError, BrokerError, ValueError) as e:
             msg, msg_t = str(e), now()

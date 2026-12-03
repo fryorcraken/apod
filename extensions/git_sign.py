@@ -2,8 +2,9 @@
 gpg.ssh.program (the pod's apod-sign) with the object to sign; the broker checks it and signs it
 with the key in the broker's agent.
 
-The profile holds the key ([git-sign] key) and the identity (its git author); the role holds the
-actions; the scope says where: the repository the commit is for.
+The profile holds the key ([git-sign] key) and the identity (its git author); the scope says
+where, and at which level: the repository the commit is for, at write (gh:, rad:) or sign
+(git-local:).
 
 Actions: git-sign:commit, git-sign:tag; git-sign:other (anything that isn't a commit or tag object); sign:as
 other (a commit or tag whose author, committer or tagger isn't the profile's git identity).
@@ -18,8 +19,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from api import (AGENT, BDIR, POD_DIR, SHIM, BrokerError, Provider, Request, allowed, check, need_key, provider,
-                 read_body, rejected_msg, remote_target, scope_kind)
+from api import (AGENT, BDIR, POD_DIR, SHIM, BrokerError, Provider, Request, allowed, check, level_actions,
+                 need_key, provider, read_body, rejected_msg, remote_target, scope_kind)
 
 
 def classify(payload, namespace, sess=None, remote="", toplevel=""):
@@ -105,21 +106,15 @@ class SignProvider(Provider):
     def keys(self, cfg):
         return [(cfg["key"], cfg.get("confirm", False))] if cfg.get("key") else []
 
-    def targets(self, cfg, reg):
-        """The project folder, when it's a git repository (a .git directory or worktree file):
-        where a repository without a GitHub or Radicle remote may be signed."""
-        proj = (reg.get("project") or "").rstrip("/")
-        if not proj or not (Path(proj) / ".git").exists():
-            return []
-        return [("git-local", proj), ("git-local", proj + "/*")]
-
     def configure(self, sess, cfg, reg, out):
         """[git-sign] key: git in the pod can sign. Commits and tags are signed by default
-        (commit.gpgsign, tag.gpgsign) when the role allows git-sign:commit / git-sign:tag; otherwise
-        git commit -S still works, and waits for approval."""
+        (commit.gpgsign, tag.gpgsign) when the project's own repository (its origin remote, else
+        its folder) allows git-sign:commit / git-sign:tag at its level; otherwise git commit -S
+        still works, and waits for approval."""
         if not cfg.get("key"):
             return False
-        signs = {a: allowed(sess, f"git-sign:{a}") for a in ("commit", "tag")}
+        own = remote_target(reg.get("origin") or "") or ("git-local", (reg.get("project") or "").rstrip("/"))
+        signs = {a: allowed(sess, f"git-sign:{a}", own) for a in ("commit", "tag")}
         try:
             line, blob = need_key(sess, out, cfg["key"], cfg.get("confirm", False), "signing commits",
                                   actions=["git-sign:commit", "git-sign:tag", "git-sign:other"])
@@ -139,8 +134,8 @@ class SignProvider(Provider):
             out["git_config"] += [[f"{a}.gpgsign", "true"] for a in ("commit", "tag") if signs[a]]
         on = " and ".join(f"{a}s" for a in ("commit", "tag") if signs[a])
         out["context"].append(
-            (f"git {on} are signed by the broker" if on else f"Role {sess.role} doesn't sign: git commit -S asks the "
-             f"user, through the broker") +
+            (f"git {on} are signed by the broker" if on else f"This project's level doesn't sign: git commit -S asks "
+             f"the user, through the broker") +
             " with an SSH key held on the host (gpg.format=ssh), in the repositories in scope (by the remote the "
             f"branch pushes to; a repository without a remote, by its folder: only under {sess.project}) and as "
             "the profile's git identity; anything else needs approval. To test signing, commit in a repository "
@@ -149,6 +144,20 @@ class SignProvider(Provider):
 
 
 provider(SignProvider())
-scope_kind("git-local", provider="git-sign",
-           help="git-local:PATH (sign in a repository with no GitHub or Radicle remote; the project folder is in "
-                "scope)")
+def project_folder(cfg, reg):
+    """git-local alone: the project folder, when it's a git repository (a .git directory or
+    worktree file): where a repository without a GitHub or Radicle remote may be signed."""
+    proj = (reg.get("project") or "").rstrip("/")
+    if not proj or not (Path(proj) / ".git").exists():
+        return []
+    return [proj, proj + "/*"]
+
+
+scope_kind("git-local", provider="git-sign", levels=[("sign", "sign commits and tags",
+                                                      ["git-sign:commit", "git-sign:tag"])],
+           default="sign", project=project_folder, implied=lambda cfg: True,
+           help="git-local:PATH (sign in a repository with no GitHub or Radicle remote); git-local alone: the "
+                "project folder, in every pod")
+# A repository on GitHub or Radicle is signed for at write, like a push.
+level_actions("gh", "write", ["git-sign:commit", "git-sign:tag"])
+level_actions("rad", "write", ["git-sign:commit", "git-sign:tag"])

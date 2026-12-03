@@ -107,14 +107,9 @@ def handle(h, sess, method):
 
 
 class Systemctl(Provider):
-    name = "systemctl"   # [systemctl] in profile.toml, systemctl = [...] in roles, systemctl:... actions
+    name = "systemctl"   # [systemctl] in profile.toml, systemctl:... actions
     description = "systemctl --user on the host, for the units in scope"   # apod broker extensions
     routes = [("POST", "/systemctl", handle)]
-
-    def targets(self, cfg, reg):
-        # The profile's own units are in scope for its pods. With none, the broker keeps the
-        # extension off: it has nothing to act on.
-        return [("unit", unit_name(u)) for u in cfg.get("units", [])]
 
     def configure(self, sess, cfg, reg, out):
         if not cfg.get("enabled"):   # opt-in: [systemctl] enabled = true
@@ -126,7 +121,12 @@ class Systemctl(Provider):
         return True
 
 
+# A unit at "status" may be checked on; at "control", also started, stopped and restarted. An entry
+# without a level (unit:web) is at the default, status.
 scope_kind("unit", provider="systemctl", parse=unit_name,
+           levels=[("status", "check on it", ["systemctl:status"]),
+                   ("control", "start, stop and restart it", ["systemctl:start", "systemctl:stop", "systemctl:restart"])],
+           default="status",
            help="unit:NAME (a systemd user service on the host, e.g. unit:web or unit:dev-*)")
 provider(Systemctl())
 ```
@@ -171,30 +171,22 @@ sys.exit(out["exit"])
 
 ### 3. Turn it on
 
-For a profile, and say which services its pods may touch:
+For a profile, and say which services its pods may touch, and at which level:
 
 ```toml
 # ~/.config/apod/profiles/work.toml
+scope = ["unit:web:control"]   # web: status, start, stop, restart; --scope unit:db adds db, at status
 [systemctl]
 enabled = true
-units = ["web"]          # in scope for every pod of this profile; --scope unit:db adds one for a launch
-```
-
-And let a role use it. The built-in roles know nothing about `systemctl`, so add its actions:
-
-```toml
-# ~/.config/apod/roles.toml: adds to the built-in dev role
-[roles.dev]
-systemctl = ["status", "start", "stop", "restart"]
 ```
 
 ### 4. Try it
 
-`apod broker restart` (it loads extensions when it starts), launch a pod of that profile with
-the `dev` role, and in the pod:
+`apod broker restart` (it loads extensions when it starts), launch a pod of that profile, and in
+the pod:
 
 ```sh
-systemctl --user status web    # runs: in scope, and dev may
+systemctl --user restart web   # runs: web is in scope at control
 systemctl --user restart db    # waits for you in apod broker: db isn't in scope
 systemctl --user daemon-reload # refused: not one of the four commands
 apod broker log -n 5           # on the host: the requests, with their actions and targets

@@ -1,12 +1,14 @@
-"""apod broker core: sessions, roles, scope, approvals, the audit log and the servers.
+"""apod broker core: sessions, scope and levels, approvals, the audit log and the servers.
 
 The broker runs on the host and does things for apod pods that would otherwise need credentials
-in the pod. Each pod gets a session (a profile, a role and a scope) and a socket directory
-mounted at /run/apod-broker. Providers (gh, github, rad, git-sign, ssh, notify: all extensions) turn what a pod asks for into
-actions ("gh:pr create", "github:push branch", "git-sign:commit", "ssh:login") and targets (a
-repository, a project, a host, a git identity). A request goes ahead when the role allows every
-action and every target is in the session's scope; anything else waits for the user's approval
-(apod broker ui, apod broker allow) until it times out.
+in the pod. Each pod gets a session (a profile, a scope whose entries each have a level, and the
+profile's allow and deny) and a socket directory mounted at /run/apod-broker. Providers (gh,
+github, rad, git-sign, ssh, notify: all extensions) turn what a pod asks for into actions
+("gh:pr create", "github:push branch", "git-sign:commit", "ssh:login") and targets (a repository,
+a project, a host, a git identity). A request goes ahead when every target is in the session's
+scope and each action is allowed by the level of the targets whose kind lists it (or by allow);
+anything else waits for the user's approval (apod broker ui, apod broker allow) until it times
+out. A role is a named set of default levels.
 """
 import collections
 import fnmatch
@@ -51,7 +53,6 @@ LOGF = PATHS.log
 HERE = Path(__file__).resolve().parent
 CHECKOUT = HERE.parent
 ROLE_FILES = [CHECKOUT / "roles.toml", PATHS.roles]  # built-in, then yours (added to them)
-OLD_ROLE_FILE = PATHS.old_roles  # before roles were called roles; read if roles.toml isn't there
 SHIM = HERE / "pod-shim"
 POD_DIR = "/run/apod-broker"
 ASK_TIMEOUT = float(os.environ.get("APOD_BROKER_ASK_TIMEOUT", "90"))
@@ -95,11 +96,11 @@ def now():
 class Provider:
     """What a provider is (subclass it, or give an object the same attributes). See EXTENSIONS.md.
 
-    name       the profile.toml table, the role list and the action prefix ("hello" -> hello:...)
+    name       the profile.toml table and the action prefix ("hello" -> hello:...)
     routes     [(method, path, handler(h, sess, method))]: requests from the pod's broker socket
                (GET, POST or CONNECT); path matches the request's path or a "/"-separated prefix
     requires   names of providers this one needs: configured after them, and only if they're on
-    renamed_from  its earlier names: their profile.toml tables, role lists and actions still work
+    renamed_from  its earlier names: their profile.toml tables and actions still work
     needs_target  False for a provider that's on without a target of its own kinds in scope (gh:
                it acts on what isn't known up front, and asks for what's out of scope)
     description  one line for apod broker extensions: what it gives pods
@@ -112,11 +113,6 @@ class Provider:
     needs_target = True
     description = ""
     guide = ""
-
-    def targets(self, cfg, reg):
-        """[(kind, value)]: scope entries the provider's profile.toml table or the launch adds, of
-        its own kinds (ssh's hosts, git-sign's folder). Called before the on-rules are applied."""
-        return []
 
     def configure(self, sess, cfg, reg, out):
         """At each pod's registration, once the core's rules let the provider on (see
@@ -141,7 +137,7 @@ class Provider:
 
 
 # roles.toml keys, core's targets, and the tables of a profile.toml that aren't an extension's
-RESERVED_NAMES = {"allow", "deny", "extends", "description", "unscoped", "keys", *profiles.OWN_TABLES}
+RESERVED_NAMES = {"allow", "deny", "default_level", "description", "unscoped", "keys", *profiles.OWN_TABLES}
 
 
 def provider(p):
@@ -215,21 +211,41 @@ def configure_order():
 class ScopeKind:
     """A scope kind an extension declares (see scope_kind)."""
 
-    def __init__(self, prefix, provider="", parse=None, match=None, grant=None, label=None, entry=True, help="",
-                 remote=None, old=(), bare=False):
+    def __init__(self, prefix, provider="", parse=None, covers=None, grant=None, label=None, entry=True, help="",
+                 remote=None, levels=None, actions=None, default=None, setting=True, project=None, implied=None,
+                 levels_of=None, level=None):
         self.prefix, self.provider, self.entry, self.help, self.remote = prefix, provider, entry, help, remote
-        self.old, self.bare = tuple(old), bare
-        self._parse, self._match, self._grant, self._label = parse, match, grant, label
+        self._parse, self._covers, self._grant, self._label = parse, covers, grant, label
+        self.levels = ["none"] + [lv[0] for lv in levels or []]
+        self.level_help = {lv[0]: lv[1] for lv in levels or []}
+        self.acts = {"none": list(actions or [])}
+        self.acts.update({lv[0]: list(lv[2]) for lv in levels or []})
+        self.default = default or "none"
+        self.setting, self.project, self.implied = setting, project, implied
+        self.levels_of, self.level = levels_of, level
+
+    @property
+    def table(self):
+        """The kind whose levels this one has: itself, or the kind it shares them with (levels_of)."""
+        return SCOPES.get(self.levels_of, self) if self.levels_of else self
+
+    def rank(self, level):
+        return self.table.levels.index(level)
+
+    def need(self, action):
+        """The lowest level that allows the action, or None when no level of the kind lists it."""
+        t = self.table
+        return next((lv for lv in t.levels if matches(action, t.acts[lv])), None)
 
     def parse(self, v):
         """An entry's value as the user wrote it -> as stored."""
         return self._parse(v) if self._parse else v.strip()
 
-    def match(self, sess, v):
-        """Is the target value V in the session's scope?"""
-        if self._match:
-            return bool(self._match(sess, v))
-        return any(fnmatch.fnmatchcase(v.lower(), p.lower()) for p in sess.scope.get(self.prefix, []))
+    def covers(self, entry, v):
+        """Does the entry (a value or a pattern) cover the target value V?"""
+        if self._covers:
+            return bool(self._covers(entry, v))
+        return fnmatch.fnmatchcase(v.lower(), entry.lower())
 
     def grant(self, v):
         """The entry (prefix, value) that approving target value V for the session adds."""
@@ -239,32 +255,58 @@ class ScopeKind:
         return self._label(v) if self._label else f"{self.prefix}:{v}"
 
 
-def scope_kind(prefix, *, parse=None, match=None, grant=None, label=None, entry=True, help="", provider="",
-               remote=None, old=(), bare=False):
-    """Declare a scope kind, written PREFIX:VALUE in a profile's scope list and --scope. A
-    request's target (PREFIX, value) is in scope when match(sess, value) says so; by default,
-    when it matches one of the session's PREFIX entries (shell-style patterns, case-insensitive).
+LEVEL_ADDS = collections.defaultdict(list)  # prefix -> [(level, actions)], added before the kind was declared
+
+
+def scope_kind(prefix, *, parse=None, covers=None, grant=None, label=None, entry=True, help="", provider="",
+               remote=None, levels=None, actions=None, default=None, setting=True, project=None, implied=None,
+               levels_of=None, level=None):
+    """Declare a scope kind, written PREFIX:VALUE[:LEVEL] in a profile's scope list and --scope. A
+    request's target (PREFIX, value) is in scope when an entry covers it: covers(entry, value),
+    by default a shell-style pattern match, case-insensitive.
+
+    levels: [(name, help, [actions])], in order, each including the ones before it; default: the
+    level of an entry written without one (required with levels); setting=False: users can't
+    change it ([PROVIDER] default_level = {PREFIX = LEVEL} in profile.toml otherwise). Every kind
+    has the level "none" first (in scope, allowing only its actions=[...]: a kind without levels
+    lists its actions there, so being in scope allows them). project(cfg, reg) -> [values]: what
+    the entry PREFIX alone (the project entry) covers for this launch; implied(cfg): whether
+    every pod has it. levels_of: share another kind's levels (for entry=False kinds);
+    level(sess, value) -> a level or None: a target's level besides what the entries give (the
+    only one for entry=False kinds, which aren't written in the scope).
 
     parse(value) normalizes an entry as written; grant(value) -> (prefix, value) is the entry
     that approving a target for the session adds (default: the target itself); label(value) is
-    how the target is shown (default PREFIX:value); entry=False for a target kind that isn't
-    written in the scope (its match looks at other kinds' entries); help is shown in apod
-    broker scopes; remote(url) -> value or None says which repository a git remote URL names, for
-    kinds that are repositories (see remote_target). old: the kind's earlier names (in saved
-    sessions and logs, and entries written PREFIX:VALUE with them); bare=True: an entry written
-    without a prefix is of this kind (an older form). A prefix declared twice is an error, like a
-    provider name."""
+    how the target is shown (default PREFIX:value); help is shown in apod broker scopes;
+    remote(url) -> value or None says which repository a git remote URL names, for kinds that
+    are repositories (see remote_target). A prefix declared twice is an error, like a provider
+    name."""
     if not re.fullmatch(r"[a-z][a-z0-9-]*", prefix) or prefix == "unscoped":
         raise BrokerError(f"bad scope prefix {prefix!r}: lowercase letters, digits and -")
     if prefix in SCOPES:
         raise BrokerError(f"scope kind {prefix}: is already declared (by {SCOPES[prefix].provider or 'another extension'})")
-    SCOPES[prefix] = k = ScopeKind(prefix, provider, parse, match, grant, label, entry, help, remote, old, bare)
+    names = [lv[0] for lv in levels or []]
+    if levels and default not in names:
+        raise BrokerError(f"scope kind {prefix}: default {default!r} isn't one of its levels ({', '.join(names)})")
+    if len(set(names)) != len(names) or "none" in names:
+        raise BrokerError(f"scope kind {prefix}: its levels' names must differ, and none is every kind's own")
+    SCOPES[prefix] = k = ScopeKind(prefix, provider, parse, covers, grant, label, entry, help, remote, levels,
+                                   actions, default, setting, project, implied, levels_of, level)
+    for lv, acts in LEVEL_ADDS.pop(prefix, []):
+        level_actions(prefix, lv, acts)
     return k
 
 
-def current_kind(kind):
-    """A kind's name now, for one saved under an earlier name (a kind's old=)."""
-    return next((k.prefix for k in SCOPES.values() if kind in k.old), kind)
+def level_actions(prefix, level, actions):
+    """Add actions (another extension's own, "github:push branch") to a level of a scope kind, so
+    that a target of that kind at that level allows them. The kind may be declared later."""
+    k = SCOPES.get(prefix)
+    if k is None:
+        LEVEL_ADDS[prefix].append((level, list(actions)))
+    elif level not in k.acts:
+        print(f"apod-broker: level_actions: {prefix}: has no level {level}", file=sys.stderr, flush=True)
+    else:
+        k.acts[level] += [a for a in actions if a not in k.acts[level]]
 
 
 def remote_target(url):
@@ -354,46 +396,68 @@ def run_quiet(cmd, **kw):
 # ---------------------------------------------------------------------------------------------
 # Roles, grants, scope
 
+ROLE_KEYS = ("description", "default_level", "allow", "deny")
+
+
 def merge_role(base, more):
-    """A role from your roles.toml over the built-in one of the same name: its lists (per
-    provider, allow, deny, extends) are added; its description replaces the built-in one."""
+    """A role from your roles.toml over the built-in one of the same name: its allow and deny are
+    added, its default_level is over the built-in one's, kind by kind, and its description
+    replaces the built-in one."""
     out = dict(base)
     for k, v in more.items():
-        if isinstance(v, (list, str)) and k != "description" and k in out:
-            old = [out[k]] if isinstance(out[k], str) else list(out[k])
-            out[k] = old + [x for x in ([v] if isinstance(v, str) else v) if x not in old]
+        if k in ("allow", "deny"):
+            out[k] = list(out.get(k, [])) + [x for x in v if x not in out.get(k, [])]
+        elif k == "default_level":
+            out[k] = {**out.get(k, {}), **v}
         else:
             out[k] = v
     return out
 
 
 def load_roles():
+    """name -> {description, default_level, allow, deny}: roles.toml's, yours added to them."""
     raw = {}
-    files = ROLE_FILES + ([OLD_ROLE_FILE] if OLD_ROLE_FILE and OLD_ROLE_FILE.exists() and not ROLE_FILES[1].exists() else [])
-    for f in files:
-        if f.exists():
+    for f in ROLE_FILES:
+        if not f.exists():
+            continue
+        try:
             data = tomllib.loads(f.read_text())
-            for name, role in {**data.get("personas", {}), **data.get("roles", {})}.items():
-                for old, new in renamed().items():  # an old extension name's list: sign = [...]
-                    if old in role and isinstance(role[old], list):
-                        role = dict(role)
-                        role[new] = list(role.get(new, [])) + role.pop(old)
-                raw[name] = merge_role(raw[name], role) if name in raw else role
+        except tomllib.TOMLDecodeError as e:
+            raise BrokerError(f"{f}: {e}")
+        for name, role in data.get("roles", {}).items():
+            # A role that isn't right is an error where it's used, not for every launch.
+            bad = [k for k in role if k not in ROLE_KEYS]
+            if bad:
+                role = {"error": f"{f}: role {name}: {', '.join(bad)}: a role has {', '.join(ROLE_KEYS)} only "
+                                 f"(default levels for the scope's kinds, and actions on anything in scope)"}
+            elif not isinstance(role.get("default_level", {}), dict) or \
+                    not all(isinstance(role.get(k, []), list) for k in ("allow", "deny")):
+                role = {"error": f"{f}: role {name}: default_level is a table (gh = \"write\"), allow and deny lists"}
+            raw[name] = role if "error" in role or "error" in raw.get(name, {}) or name not in raw \
+                else merge_role(raw[name], role)
     return raw
 
 
+def role_of(name, raw=None):
+    raw = load_roles() if raw is None else raw
+    if name not in raw:
+        raise BrokerError(f"no role {name} (known: {', '.join(sorted(raw)) or 'none'})")
+    if "error" in raw[name]:
+        raise BrokerError(raw[name]["error"])
+    return raw[name]
+
+
 def load_grants():
+    """grants.json: what the user approved for a profile, {"profiles": {NAME: {"allow": [actions],
+    "scope": [entries]}}}."""
     try:
         g = json.loads(GRANTS.read_text())
     except (OSError, ValueError):
-        return {"roles": {}}
-    if "personas" in g:  # grants saved before roles were called roles
-        g.setdefault("roles", {})
-        for name, lst in g.pop("personas").items():
-            g["roles"].setdefault(name, []).extend(a for a in lst if a not in g["roles"].get(name, []))
-    g.setdefault("roles", {})
-    for name, lst in g["roles"].items():  # approvals saved under an extension's old name
-        g["roles"][name] = list(dict.fromkeys(renamed_action(a) for a in lst))
+        g = {}
+    g = {"profiles": g.get("profiles") if isinstance(g.get("profiles"), dict) else {}}
+    for p in g["profiles"].values():
+        p.setdefault("allow", [])
+        p.setdefault("scope", [])
     return g
 
 
@@ -403,57 +467,33 @@ def save_grants(g):
     tmp.replace(GRANTS)
 
 
-def role_rules(name, raw=None, seen=None):
-    """(allow, deny) patterns of a role, as "provider:action": its own (one list per provider),
-    its grants, and those of the roles it extends."""
-    raw = load_roles() if raw is None else raw
-    seen = set() if seen is None else seen
-    if name not in raw:
-        raise BrokerError(f"no role {name} (known: {', '.join(sorted(raw)) or 'none'})")
-    if name in seen:
-        return [], []
-    seen.add(name)
-    p = raw[name]
-    allow = [renamed_action(a) for a in p.get("allow", [])] + list(load_grants()["roles"].get(name, []))
-    deny = [renamed_action(a) for a in p.get("deny", [])]
-    for pname, rules in p.items():
-        if pname in PROVIDERS and isinstance(rules, list):
-            allow += [f"{pname}:{a}" for a in rules]
-    ext = p.get("extends", [])
-    for e in [ext] if isinstance(ext, str) else ext:
-        a, d = role_rules(e, raw, seen)
-        allow += a
-        deny += d
-    return allow, deny
-
-
 def matches(action, patterns):
     return any(fnmatch.fnmatchcase(action, p) for p in patterns)
 
 
 def parse_scope(entry):
-    """A scope entry as the user wrote it -> (prefix, value). Raises BrokerError for a prefix
-    no extension declares."""
-    e = old_scope(entry) or entry.strip()
-    prefix, colon, v = e.partition(":")
-    k = SCOPES.get(prefix.lower()) if colon else None
+    """A scope entry as the user wrote it, KIND[:VALUE][:LEVEL] -> (prefix, value, level or None);
+    value "" is the kind's project entry. The text after the last ":" is the level when it's a
+    word: one of the kind's levels, else an error. Raises BrokerError."""
+    e = entry.strip()
+    prefix, _, rest = e.partition(":")
+    k = SCOPES.get(prefix.lower())
     if not k or not k.entry:
         known = ", ".join(f"{p}:" for p, x in SCOPES.items() if x.entry)
-        raise BrokerError(f"scope entry {entry.strip()!r}: no extension provides {prefix + ':' if colon else 'a kind'} "
+        raise BrokerError(f"scope entry {e!r}: no extension provides {prefix + ':' if prefix else 'a kind'} "
                           f"(known: {known})")
-    return k.prefix, k.parse(v)
-
-
-def old_scope(entry):
-    """An entry written in an older form -> as it's written now, else None: with a kind's earlier
-    name (its old=), or without a prefix (the kind declared bare=True)."""
-    e = entry.strip()
-    prefix, colon, v = e.partition(":")
-    if not colon:
-        k = next((k for k in SCOPES.values() if k.bare), None)
-        return f"{k.prefix}:{e}" if k else None
-    new = current_kind(prefix.lower())
-    return f"{new}:{v.strip()}" if new != prefix.lower() else None
+    level = None
+    head, colon, tail = rest.rpartition(":")
+    if colon and re.fullmatch(r"[a-z][a-z-]*", tail.lower()):
+        if tail.lower() not in k.levels:
+            raise BrokerError(f"scope entry {e!r}: {k.prefix} has no level {tail}" +
+                              (f" (its levels: {', '.join(k.levels)})" if len(k.levels) > 1 else " (it has no levels)"))
+        rest, level = head, tail.lower()
+    if not rest.strip():
+        if not k.project:
+            raise BrokerError(f"scope entry {e!r}: {k.prefix} needs a value ({k.help or k.prefix + ':VALUE'})")
+        return k.prefix, "", level
+    return k.prefix, k.parse(rest), level
 
 
 def fmt_target(t):
@@ -461,7 +501,6 @@ def fmt_target(t):
     kind, v = t[0], t[1]
     if kind == "unscoped":
         return f"unscoped: {v}"
-    kind = current_kind(kind)  # in log entries from before a kind was renamed
     return SCOPES[kind].label(v) if kind in SCOPES else f"{kind}:{v}"
 
 
@@ -470,22 +509,26 @@ def fmt_scope(kind, v):
 
 
 class Session:
-    FIELDS = ("id", "profile", "role", "project", "scope", "grants", "cfg", "identity", "created", "extra")
+    FIELDS = ("id", "profile", "role", "project", "scope", "levels", "implied", "defaults", "grants", "cfg",
+              "identity", "created", "extra")
 
     def __init__(self, d):
         for k in self.FIELDS:
             setattr(self, k, d.get(k))
-        self.role = self.role or d.get("persona") or "reader"  # sessions saved before the rename
-        self.scope = {}
-        for k, vs in (d.get("scope") or {}).items():  # sessions saved before kinds were prefixes: repo, host, ...
-            lst = self.scope.setdefault(current_kind(k), [])
-            lst += [v for v in vs if v not in lst]
+        self.role = self.role or ""
+        self.scope = {k: list(vs) for k, vs in (self.scope or {}).items()}
+        # Each entry's level ({prefix: {value: level}}; one without, the session's default for its
+        # kind), the project entries the pod got without asking for them ("prefix:value"), and the
+        # session's default level per kind.
+        self.levels = {k: dict(v) for k, v in (self.levels or {}).items()}
+        self.implied = list(self.implied or [])
+        self.defaults = dict(self.defaults or {})
         self.grants = {k: list((self.grants or {}).get(k, [])) for k in ("actions", "unscoped")}
         self.cfg = self.cfg or {}
         self.identity = self.identity or {}
         # The profile's additions to its role (profile.toml allow, deny).
         self.extra = {k: list((self.extra or {}).get(k, [])) for k in ("allow", "deny")}
-        self.temp = {}  # (kind, value) -> expiry, from a one-off approval that spans two requests
+        self.temp = {}  # (kind, value) -> (expiry, level), from a one-off approval that spans two requests
 
     def data(self):
         return {k: getattr(self, k) for k in self.FIELDS}
@@ -505,38 +548,114 @@ class Session:
         tmp.write_text(json.dumps(self.data(), indent=2) + "\n")
         tmp.replace(self.state)
 
-    def in_scope(self, t):
-        kind, v = t[0], t[1]
-        if self.temp.get((kind, v), 0) > now():
-            return True
-        if kind == "unscoped":
-            return v in self.grants["unscoped"]
-        k = SCOPES.get(kind)
-        return bool(k and k.match(self, v))
+    def default_of(self, prefix):
+        """The level of this session's entries of a kind written without one."""
+        k = SCOPES.get(prefix)
+        return self.defaults.get(prefix) or (k.default if k else "none")
 
-    def add_scope(self, t):
-        """Add a scope entry (prefix, value), or what approving target t for the session adds."""
+    def entry_level(self, prefix, v):
+        return self.levels.get(prefix, {}).get(v) or self.default_of(prefix)
+
+    def level_of(self, t):
+        """Target t's level in this session, None when it's out of scope. Of the entries that
+        cover it, an exact name wins over a pattern, then an entry written (or approved) over a
+        project entry the pod got without asking, then the highest level. A kind's level hook
+        and a one-off approval can raise it."""
+        kind, v = t[0], t[1]
+        k = SCOPES.get(kind)
+        best = None
+        if kind == "unscoped":
+            best = "none" if v in self.grants["unscoped"] else None
+        elif k:
+            found = [(not any(c in p for c in "*?["), f"{kind}:{p}" not in self.implied,
+                      k.rank(self.entry_level(kind, p)))
+                     for p in (self.scope.get(kind, []) if k.entry else []) if k.covers(p, v)]
+            if found:
+                best = k.table.levels[max(found)[2]]
+            more = k.level(self, v) if k.level else None
+            if more is not None and (best is None or k.rank(more) > k.rank(best)):
+                best = more
+        exp, lv = self.temp.get((kind, v), (0, None))
+        if exp > now() and (best is None or (k and k.rank(lv) > k.rank(best))):
+            best = lv
+        return best
+
+    def in_scope(self, t):
+        return self.level_of(t) is not None
+
+    def at_least(self, t, level):
+        """Whether target t is in scope at LEVEL (a level of its kind) or above."""
+        have = self.level_of(t)
+        return have is not None and SCOPES[t[0]].rank(have) >= SCOPES[t[0]].rank(level)
+
+    def set_entry(self, prefix, v, level=None, implied=False):
+        """Add a scope entry at a level (None: the session's default for its kind). An entry
+        written (or approved) replaces a project entry the pod got without asking for it;
+        otherwise the higher level stays."""
+        level = level or self.default_of(prefix)
+        k = SCOPES.get(prefix)
+        lst, key = self.scope.setdefault(prefix, []), f"{prefix}:{v}"
+        if v in lst:
+            was = key in self.implied
+            if (implied and not was) or (was == implied and k and k.rank(self.entry_level(prefix, v)) >= k.rank(level)):
+                return
+        else:
+            lst.append(v)
+        self.levels.setdefault(prefix, {})[v] = level
+        if implied and key not in self.implied:
+            self.implied.append(key)
+        elif not implied and key in self.implied:
+            self.implied.remove(key)
+
+    def add_scope(self, t, level=None):
+        """What approving target t for the session adds: its entry (the kind's grant), at a level."""
         kind, v = t[0], t[1]
         if kind == "unscoped":
-            lst = self.grants["unscoped"]
-        else:
-            if kind in SCOPES:
-                kind, v = SCOPES[kind].grant(v)
-            lst = self.scope.setdefault(kind, [])
-        if v not in lst:
-            lst.append(v)
+            if v not in self.grants["unscoped"]:
+                self.grants["unscoped"].append(v)
+            return
+        if kind in SCOPES:
+            kind, v = SCOPES[kind].grant(v)
+        self.set_entry(kind, v, level)
+
+    def remove_entry(self, prefix, v):
+        if v in self.scope.get(prefix, []):
+            self.scope[prefix].remove(v)
+        self.levels.get(prefix, {}).pop(v, None)
+        if f"{prefix}:{v}" in self.implied:
+            self.implied.remove(f"{prefix}:{v}")
 
     def entries(self, prefix):
         """The session's scope entries of one kind."""
         return self.scope.get(prefix, [])
 
-    def scope_list(self):
-        return [fmt_scope(k, v) for k in self.scope for v in self.scope[k]]
+    def scope_list(self, levels=False):
+        """The entries ("gh:o/r"); with levels, as written with them ("gh:o/r:write"; none for a
+        kind without levels)."""
+        out = []
+        for k, vs in self.scope.items():
+            leveled = levels and k in SCOPES and len(SCOPES[k].levels) > 1
+            out += [fmt_scope(k, v) + (f":{self.entry_level(k, v)}" if leveled else "") for v in vs]
+        return out
 
     def rules(self):
-        """(allow, deny): the role's, then the profile's own (profile.toml allow and deny)."""
-        allow, deny = role_rules(self.role)
-        return allow + self.extra["allow"], deny + self.extra["deny"]
+        """(allow, deny): the role's, the profile's own (profile.toml allow and deny), and what the
+        user approved for the profile."""
+        role = role_of(self.role) if self.role else {}
+        saved = load_grants()["profiles"].get(self.profile, {}).get("allow", [])
+        return (list(role.get("allow", [])) + self.extra["allow"] + list(saved),
+                list(role.get("deny", [])) + self.extra["deny"])
+
+    def holds(self, action):
+        """For a request with no target: whether an entry of a kind that lists the action is at a
+        level that has it. An action at a kind's level none (a fetch of a public repository) needs
+        no entry at all."""
+        for k in SCOPES.values():
+            need = k.need(action) if k.entry else None
+            if need == "none" or need and any(k.rank(self.entry_level(k.prefix, v)) >= k.rank(need)
+                                              for v in self.scope.get(k.prefix, [])):
+                return True
+        return False
 
     def summary(self):
         allow, _ = self.rules()
@@ -547,19 +666,29 @@ class Session:
     def describe(self):
         """What this pod may do, for the agent: its system prompt at launch, gh auth status later
         (which also shows what the user approved since)."""
-        allow, _ = self.rules()
-        active = self.cfg.get("_providers") or []
-        by = collections.defaultdict(list)
-        for a in sorted(set(allow)):
-            prov, _, act = a.partition(":")
-            by[prov].append(act)
+        allow, deny = self.rules()
         acc = ", ".join(f"{a} ({n})" for n, a in self.accounts().items())
-        plus = "".join(f"; this profile {k}s {', '.join(v)}" for k, v in self.extra.items() if v)
-        lines = [f"apod broker: role {self.role}{plus}" + (f", acting as {acc}" if acc else "") + ".",
-                 f"Scope (the repositories, projects, hosts and identities it may touch): "
-                 f"{', '.join(self.scope_list()) or 'none'}.",
-                 "Allowed without asking, on what's in scope:"]
-        lines += [f"  {p}: {', '.join(by[p])}" for p in active if by.get(p)]
+        lines = [f"apod broker:" + (f" role {self.role}," if self.role else "") +
+                 (f" acting as {acc}." if acc else " no account.")]
+        entries = []
+        for kind, vs in self.scope.items():
+            for v in vs:
+                lv = f" {self.entry_level(kind, v)}" if kind in SCOPES and len(SCOPES[kind].levels) > 1 else ""
+                entries.append(fmt_scope(kind, v) + lv + (" (implied)" if f"{kind}:{v}" in self.implied else ""))
+        lines.append("Scope (the repositories, projects, hosts and identities it may touch), each entry at its level "
+                     f"(what it allows without asking; a level includes the ones before it): {', '.join(entries) or 'none'}.")
+        used = [k for k in SCOPES.values() if k.entry and self.scope.get(k.prefix)]
+        if used:
+            lines.append("What each level allows:")
+        for k in used:
+            top = max(k.rank(self.entry_level(k.prefix, v)) for v in self.scope[k.prefix])
+            for lv in k.levels[:top + 1]:
+                if k.acts[lv]:
+                    lines.append(f"  {k.prefix} {lv}: {', '.join(k.acts[lv])}")
+        if allow:
+            lines.append(f"On anything in scope (allow): {', '.join(dict.fromkeys(allow))}")
+        if deny:
+            lines.append(f"Never, whatever the level (deny): {', '.join(dict.fromkeys(deny))}")
         granted = self.grants["actions"] + [f"unscoped: {u}" for u in self.grants["unscoped"]]
         if granted:
             lines.append(f"Approved by the user for this session: {', '.join(granted)}.")
@@ -624,13 +753,22 @@ class Request:
         self.actions, self.targets = [], []
         self.argv, self.repo, self.created, self.notes, self.stdin = None, None, None, [], None
         self.help = False
+        self.bound = {}  # action -> the targets it's checked against (bind)
+
+    def bind(self, action, targets):
+        """Check ACTION against these targets only, not every target of the request whose kind
+        lists it; they're added to the request's targets, so they're in its scope check too."""
+        targets = [tuple(t) for t in targets]
+        self.bound.setdefault(action, [])
+        self.bound[action] += [t for t in targets if t not in self.bound[action]]
+        self.targets += [t for t in targets if t not in [tuple(x) for x in self.targets]]
 
 
 def new_event(sess, req):
     ev = {"id": next(COUNTER), "ts": now(), "session": sess.id, "name": sess.title(), "profile": sess.profile,
           "role": sess.role, "accounts": sess.accounts(), "project": sess.project, "kind": req.kind,
           "request": req.display, "actions": req.actions, "targets": [list(t) for t in req.targets],
-          "missing": [], "out": [], "decision": "pending", "reason": "", "exit": None}
+          "missing": [], "out": [], "raise": [], "decision": "pending", "reason": "", "exit": None}
     with LOCK:
         EVENTS.append(ev)
     return ev
@@ -652,27 +790,62 @@ class Pending:
 HARD_DENY = []  # extended by providers: never allowed, whatever the role or grants say
 
 
-def evaluate(sess, req):
+def judge(sess, req):
+    """What the session's scope, levels and rules say of a request: {verdict: allow, ask or deny;
+    missing: actions no level of its targets holds (approving adds them to the session's allow);
+    out: targets out of scope; raise: [kind, value, level], the levels approving gives the
+    targets; reason}. An action is checked against each target (or each it's bound to) whose
+    kind lists it, at the level the kind lists it at; the other targets need only be in scope. A
+    request without targets takes the levels of any entry (Session.holds)."""
     allow, deny = sess.rules()
     allow = allow + sess.grants["actions"]
     hard = [a for a in req.actions if matches(a, HARD_DENY + deny)]
     if hard:
-        return "deny", [], [], f"never allowed: {', '.join(hard)}"
-    missing = [a for a in req.actions if not matches(a, allow)]
-    out = [list(t) for t in req.targets if not sess.in_scope(t)]
-    reasons = []
+        return {"verdict": "deny", "missing": [], "out": [], "raise": [], "reason": f"never allowed: {', '.join(hard)}"}
+    targets = [tuple(t) for t in req.targets]
+    out = [t for t in targets if not sess.in_scope(t)]
+    missing, short, need = [], [], {}
+    for a in req.actions:
+        if matches(a, allow):
+            continue
+        mine = req.bound.get(a, targets)  # bound to none: an action with no target (rateLimit)
+        bound = [(t, SCOPES[t[0]].need(a)) for t in mine if t[0] in SCOPES]
+        bound = [(t, lv) for t, lv in bound if lv is not None]
+        if not bound:
+            if mine or not sess.holds(a):
+                missing.append(a)
+            continue
+        for t, lv in bound:
+            k = SCOPES[t[0]]
+            if t not in need or k.rank(lv) > k.rank(need[t]):
+                need[t] = lv
+            have = sess.level_of(t)
+            if have is not None and k.rank(have) < k.rank(lv):
+                short.append((a, t, lv, have))
+    reasons = [f"{a} needs {lv} on {fmt_target(t)}, which is {have}" for a, t, lv, have in short]
     if missing:
-        reasons.append(f"not allowed for role {sess.role}: {', '.join(missing)}")
+        reasons.append(f"not allowed by any level of what it acts on: {', '.join(missing)} "
+                       f"(allow = [...] in the profile allows it)")
     if out:
         reasons.append(f"out of this session's scope: {', '.join(fmt_target(t) for t in out)}")
-    return ("ask" if reasons else "allow"), missing, out, "; ".join(reasons)
+    raised = list(dict.fromkeys(out + [t for _, t, _, _ in short]))
+    return {"verdict": "ask" if reasons else "allow", "missing": missing, "out": [list(t) for t in out],
+            "raise": [[t[0], t[1], need.get(t, "none")] for t in raised], "reason": "; ".join(reasons)}
 
 
-def allowed(sess, action):
-    """Whether the session's role (with its approvals) allows an action outright, e.g. to set
-    the pod up to use it. The request itself still goes through check()."""
+def evaluate(sess, req):
+    """(verdict, missing, out, reason): see judge."""
+    j = judge(sess, req)
+    return j["verdict"], j["missing"], j["out"], j["reason"]
+
+
+def allowed(sess, action, target=None):
+    """Whether the session allows an action outright, e.g. to set the pod up to use it: on the
+    target, at its level; without one, on anything in scope. The request itself still goes
+    through check()."""
     req = Request("", "")
     req.actions = [action]
+    req.targets = [tuple(target)] if target else []
     return evaluate(sess, req)[0] == "allow"
 
 
@@ -706,8 +879,9 @@ def desktop_notify(ev):
 def authorize(sess, req, ev, waiting=None, ask=True):
     """True if the request may go ahead: allowed outright, or approved while it waits (only
     when ask: otherwise what isn't allowed outright is rejected at once)."""
-    verdict, missing, out, reason = evaluate(sess, req)
-    ev.update(missing=missing, out=out, reason=reason)
+    j = judge(sess, req)
+    verdict = j.pop("verdict")
+    ev.update(j)
     if verdict == "allow":
         ev["decision"] = "allowed"
         return True
@@ -763,14 +937,17 @@ def rejected_msg(req, ev):
 
 def waiting_msg(req, ev):
     return (f"`{req.display}` needs your approval ({ev['reason']}). Waiting up to {ASK_TIMEOUT}s. "
-            f"On the host: apod broker allow {ev['id']} [--session|--role], apod broker deny {ev['id']}, "
+            f"On the host: apod broker allow {ev['id']} [--session|--profile], apod broker deny {ev['id']}, "
             f"or apod broker ui")
 
 
 def decide(eid, how):
-    """Approve (once, for the session, or for the role) or deny a request. Approving a past
-    request for the session or role adds its grants so that a retry goes through."""
-    if how not in ("once", "session", "role", "deny"):
+    """Approve (once, for the session, or for the profile) or deny a request. Approving for the
+    session raises the levels of the request's targets (adding each target's own entry, never
+    the pattern's) and adds the actions no level holds to the session's allow; for the profile,
+    the same, also saved in grants.json for the profile's later launches. Approving a past
+    request that way lets a retry through."""
+    if how not in ("once", "session", "profile", "deny"):
         raise BrokerError(f"unknown decision {how}")
     with LOCK:
         p = PENDING.get(eid)
@@ -778,25 +955,34 @@ def decide(eid, how):
         if ev is None:
             raise BrokerError(f"no request {eid}")
         if not p and how in ("once", "deny"):
-            raise BrokerError(f"request {eid} is no longer waiting; use --session or --role to allow a retry")
+            raise BrokerError(f"request {eid} is no longer waiting; use --session or --profile to allow a retry")
         sess = SESSIONS.get(ev["session"])
-        if how in ("session", "role"):
-            if how == "role":
+        raised = ev.get("raise", [[t[0], t[1], "none"] for t in ev.get("out", [])])
+        if how in ("session", "profile"):
+            if how == "profile":
                 g = load_grants()
-                lst = g["roles"].setdefault(ev["role"], [])
-                lst += [a for a in ev["missing"] if a not in lst]
+                saved = g["profiles"].setdefault(ev["profile"], {"allow": [], "scope": []})
+                saved["allow"] += [a for a in ev["missing"] if a not in saved["allow"]]
+                for kind, v, lv in raised:
+                    if kind != "unscoped" and kind in SCOPES:
+                        gk, gv = SCOPES[kind].grant(v)
+                        e = f"{gk}:{gv}" + (f":{lv}" if len(SCOPES[gk].levels) > 1 else "")
+                        if e not in saved["scope"]:
+                            saved["scope"].append(e)
                 save_grants(g)
-            elif sess:
-                sess.grants["actions"] += [a for a in ev["missing"] if a not in sess.grants["actions"]]
             if sess:
-                for t in ev["out"]:
-                    sess.add_scope(t)
+                sess.grants["actions"] += [a for a in ev["missing"] if a not in sess.grants["actions"]]
+                for kind, v, lv in raised:
+                    sess.add_scope((kind, v), lv)
                 sess.save()
         elif how == "once" and sess and ev.get("once_window"):
             # This approval also covers the request that follows (e.g. a push after its ref
-            # advertisement).
-            for t in ev["out"]:
-                sess.temp[(t[0], t[1])] = now() + ev["once_window"]
+            # advertisement), at the session's default level at least.
+            for kind, v, lv in raised:
+                k = SCOPES.get(kind)
+                if k and k.rank(sess.default_of(k.table.prefix)) > k.rank(lv):
+                    lv = sess.default_of(k.table.prefix)
+                sess.temp[(kind, v)] = (now() + ev["once_window"], lv)
         if p:
             p.decision = how
             p.done.set()
@@ -1077,6 +1263,29 @@ def load_config(spec, warnings=None, prof=None):
     return merge_config(glob, cfg)
 
 
+def session_defaults(cfg, role, launched, warnings):
+    """{prefix: level}: the level of a pod's entries of each kind written without one, kind by
+    kind: --role's (launched), else the extension's setting ([EXT] default_level = {KIND =
+    LEVEL}), else the profile's role's, else the kind's own default."""
+    bundle = role_of(role).get("default_level", {}) if role else {}
+    out = {}
+    for k in SCOPES.values():
+        if not k.entry or len(k.levels) == 1:
+            continue
+        setting = (cfg.get(k.provider) or {}).get("default_level") if k.setting else None
+        setting = setting if isinstance(setting, dict) else {}
+        for where, lv in ((f"role {role}", bundle.get(k.prefix) if launched else None),
+                          (f"[{k.provider}] default_level", setting.get(k.prefix)),
+                          (f"role {role}", bundle.get(k.prefix)), ("", k.default)):
+            if lv in k.levels:
+                out[k.prefix] = lv
+                break
+            msg = f"{where}: {k.prefix} = {lv!r}: no such level (its levels: {', '.join(k.levels)})"
+            if lv is not None and msg not in warnings:
+                warnings.append(msg)
+    return out
+
+
 def register(r):
     sid = r.get("id") or secrets.token_hex(6)
     if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", sid):
@@ -1090,12 +1299,14 @@ def register(r):
     cfg = load_config(None, warnings, prof)
     toml = profile_file(prof)
     r["profile_file"] = toml  # for the extensions' messages
-    role = r.get("role") or cfg.get("role") or "reader"
-    role_rules(role)  # fails on an unknown role
+    role = r.get("role") or cfg.get("role") or ""
+    if role:
+        role_of(role)  # fails on an unknown role
     identity = git_identity(prof)
     sess = Session({"id": sid, "profile": r.get("profile", ""), "role": role,
                     "project": r.get("project", ""), "created": now(), "identity": identity,
                     "cfg": {"_home": prof["home"]}})
+    sess.defaults = session_defaults(cfg, role, bool(r.get("role")), warnings)
     # Launched from a herdr pane: requests waiting for approval show that pane as blocked.
     hz = herdr.target(r.get("herdr_pane"), r.get("herdr_socket"), r.get("herdr_agent"))
     if hz:
@@ -1110,36 +1321,38 @@ def register(r):
         for prov in {a.split(":")[0] for a in sess.extra[k]}:
             if prov not in PROVIDERS and not any(c in prov for c in "*?["):
                 warnings.append(f"{toml}: {k}: no extension {prov} is loaded")
-    old, written = [], set()  # written: the kinds of the scope entries the user wrote
-    for e in list(cfg.get("scope", [])) + list(r.get("scope", [])):
+    # The scope: the profile's entries, the launch's, those approved for the profile, then the
+    # project entries (the kind alone: gh, rad), written or implied.
+    project = {}  # prefix -> the level of a project entry written (None: the default)
+    saved = load_grants()["profiles"].get(sess.profile, {}).get("scope", [])
+    for e in list(cfg.get("scope", [])) + list(r.get("scope", [])) + list(saved):
         if e.strip():
             try:
-                sess.add_scope(parse_scope(e))
-                written.add(parse_scope(e)[0])
+                prefix, v, lv = parse_scope(e)
             except BrokerError as ex:
                 warnings.append(f"{ex}; ignored")
                 continue
-            if old_scope(e):
-                old.append(f"{e.strip()} → {old_scope(e)}")
-    if old:
-        warnings.append(f"scope entries in the old form; write them as {', '.join(old)}")
+            if v == "":
+                project[prefix] = lv or project.get(prefix)
+            else:
+                sess.set_entry(prefix, v, lv)
+    for k in list(SCOPES.values()):
+        pcfg = cfg.get(k.provider) or {}
+        if not k.project or not isinstance(pcfg, dict) or pcfg.get("enabled") is False or \
+                (k.prefix not in project and not (k.implied and k.implied(pcfg))):
+            continue
+        try:
+            values = k.project(pcfg, r) or []
+        except Exception as e:  # one broken extension doesn't stop every pod
+            print(f"apod-broker: {k.prefix}: project entry: {e!r}", file=sys.stderr, flush=True)
+            continue
+        for v in values:
+            sess.set_entry(k.prefix, v, project.get(k.prefix), implied=k.prefix not in project)
     out = {"env": {"APOD_BROKER_SOCK": f"{POD_DIR}/broker.sock"}, "git_config": [], "mounts": [],
            "hosts": {}, "sysctls": {}, "start": [],
            "context": [], "need_keys": [], "providers": [], "warnings": warnings}
     start_agent()
-    # The scope first, so the rules below see all of it: the profile's and the launch's entries
-    # (above), then what each provider adds from its table and the launch (ssh hosts, the
-    # folder, the project's GitHub remotes; Radicle's with [rad] autodetect).
     order = configure_order()
-    for p in order:
-        pcfg = cfg.get(p.name) or {}
-        if isinstance(pcfg, dict) and pcfg.get("enabled") is False:
-            continue
-        try:
-            for t in getattr(p, "targets", lambda c, reg: [])(pcfg, r) or []:
-                sess.add_scope(t)
-        except Exception as e:
-            print(f"apod-broker: {p.name}.targets: {e!r}", file=sys.stderr, flush=True)
     off = {}
     for p in order:
         pcfg = cfg.get(p.name) or {}
@@ -1170,17 +1383,6 @@ def register(r):
     for name in off:  # the scope lists only what the pod can act on
         for k in own_kinds(name):
             sess.scope.pop(k, None)
-    # A scope entry you wrote that the role can't use: say so, rather than have every request wait.
-    allow = sess.rules()[0]
-    for kind in sorted(written):
-        owner = SCOPES[kind].provider if kind in SCOPES else ""
-        if owner in out["providers"] and sess.scope.get(kind) and \
-                not any(fnmatch.fnmatchcase(owner, a.split(":")[0]) for a in allow):
-            entries = ", ".join(fmt_scope(kind, v) for v in sess.scope[kind])
-            out["warnings"].append(
-                f"{entries} in scope, but role {role} allows nothing of {owner}: each request will wait for you. "
-                f'To allow it for this profile, add allow = ["{owner}:ACTION", ...] to {toml} '
-                f"(apod broker extensions {owner} lists its actions), or use a role that has them")
     if off:
         out["context"].append("Broker extensions off for this pod: "
                               + "; ".join(f"{n} ({why})" for n, why in off.items()) + ".")
@@ -1227,11 +1429,11 @@ def unregister(sid):
 
 def state():
     with LOCK:
-        return {"sessions": [dict(s.data(), scope_list=s.scope_list(), name=s.title(), accounts=s.accounts())
+        return {"sessions": [dict(s.data(), scope_list=s.scope_list(levels=True), name=s.title(), accounts=s.accounts())
                              for s in SESSIONS.values()],
                 "pending": [p.ev for p in PENDING.values()],
                 "events": list(EVENTS)[-200:],
-                "grants": load_grants()["roles"],
+                "grants": load_grants()["profiles"],
                 "ask_timeout": ASK_TIMEOUT}
 
 
@@ -1303,17 +1505,19 @@ def admin_call(path, body):
     if path == "/grants/remove":
         with LOCK:
             g = load_grants()
-            lst = g["roles"].get(body["role"], [])
-            if body["action"] in lst:
-                lst.remove(body["action"])
+            saved = g["profiles"].get(body["profile"], {})
+            for k in ("allow", "scope"):
+                if body["entry"] in saved.get(k, []):
+                    saved[k].remove(body["entry"])
+            if saved and not saved["allow"] and not saved["scope"]:
+                g["profiles"].pop(body["profile"])
             save_grants(g)
         return {"ok": True}
     if path == "/scope/remove":
         with LOCK:
             sess = SESSIONS[body["session"]]
             kind, v = body.get("kind"), body["value"]
-            if kind in sess.scope and v in sess.scope[kind]:
-                sess.scope[kind].remove(v)
+            sess.remove_entry(kind, v)
             for k in ("actions", "unscoped"):
                 if v in sess.grants[k]:
                     sess.grants[k].remove(v)
@@ -1616,14 +1820,20 @@ def extension_info(name):
     if not where:
         where = (getattr(sys.modules.get(type(p).__module__), "__doc__", None) or "").strip() + "\n"
     out += ["", where.rstrip(), ""]
-    raw, prefix = load_roles(), name + ":"
-    out.append("What each role allows (roles.toml, and approvals saved for roles):")
-    for r in raw:
-        base = list(raw[r].get("extends", []))
-        inherited = {a for b in base if b in raw for a in role_rules(b, raw)[0]}
-        acts = [a[len(prefix):] for a in role_rules(r, raw)[0] if a.startswith(prefix) and a not in inherited]
-        label = f"{r} ({' + '.join(base)}, and)" if base else r
-        out.append(wrap(f"{label}: {', '.join(acts) if acts else '-'}"))
+    prefix = name + ":"
+    mine = [k for k in SCOPES.values() if k.provider == name and k.entry]
+    if mine:
+        out.append("Levels (what a target at each level allows without asking; each includes the ones before it):")
+        for k in mine:
+            out += levels_lines(k)
+    other = [(k, lv, [a for a in k.acts[lv] if a.startswith(prefix)]) for k in SCOPES.values()
+             if k.provider != name and k.entry for lv in k.levels]
+    other = [x for x in other if x[2]]
+    if other:
+        out.append("Its actions in other kinds' levels:")
+        out += [wrap(f"{k.prefix} {lv}: {', '.join(acts)}") for k, lv, acts in other]
+    if not mine and not other:
+        out.append(f"No level holds its actions: allow = [\"{name}:ACTION\"] in a profile allows them.")
     never = [a[len(prefix):] for a in HARD_DENY if a.startswith(prefix)]
     if never:
         out.append(wrap(f"Never allowed: {', '.join(never)}", ""))
@@ -1636,7 +1846,7 @@ def extension_info(name):
     out.append(f"On for a pod when: it's set up in profile.toml (its guide says how)"
                + (f", {', '.join(req)} is on" if req else "")
                + (f", and the pod's scope has an entry of kind {' or '.join(k + ':' for k in own)}" if own else "")
-               + ". Its keys are asked for only when the role uses them.")
+               + ". Its keys are asked for only when the pod's levels or allow use them.")
     out.append(f"Off for a profile: [{name}] enabled = false in its profile.toml.")
     return "\n".join(out) + "\n"
 
@@ -1675,69 +1885,89 @@ def pack(items, first, rest, width):
     return lines + [cur]
 
 
+def levels_lines(k, indent="  ", upto=None):
+    """A kind's levels and their actions (up to a level), for apod broker scopes KIND, roles NAME
+    and extensions NAME."""
+    lines = []
+    for lv in k.levels[:k.rank(upto) + 1 if upto else None]:
+        if lv == "none" and not k.acts[lv] and len(k.levels) > 1:
+            continue
+        name = "in scope" if len(k.levels) == 1 else lv
+        tag = " (default)" if lv == k.default and len(k.levels) > 1 else ""
+        lines.append(wrap(f"{k.prefix} {name}{tag}: " + (", ".join(k.acts[lv]) or "-"), indent))
+    return lines
+
+
+def kind_summary(k):
+    """A kind's levels and default, in a line."""
+    bits = []
+    if len(k.levels) > 1:
+        bits.append(f"levels {', '.join(k.levels)}; default {k.default}"
+                    + (f" ([{k.provider}] default_level changes it)" if k.setting else ""))
+    else:
+        bits.append("no levels: in scope allows its actions")
+    return "; ".join(bits)
+
+
+def role_actions(name, raw=None):
+    """What a role allows on its project: the actions of the levels it gives each kind (the
+    kind's own default where it says nothing), and its allow. For apod new."""
+    r = role_of(name, raw)
+    acts = []
+    for k in SCOPES.values():
+        if k.entry:
+            lv = r.get("default_level", {}).get(k.prefix, k.default)
+            if lv in k.levels:
+                acts += [a for x in k.levels[:k.rank(lv) + 1] for a in k.acts[x]]
+    return list(dict.fromkeys(acts + list(r.get("allow", []))))
+
+
 def roles_text(only=None, width=None):
-    """apod broker roles: what each role adds to the roles it extends, by provider and command;
-    with only=NAME, everything that role allows, inherited included."""
+    """apod broker roles: each role's default levels, and what it allows on anything in scope."""
     import textwrap
     raw = load_roles()
-    if only is not None and only not in raw:
-        raise BrokerError(f"no role {only} (known: {', '.join(raw)})")
+    if only is not None:
+        role_of(only, raw)
     width = width or min(shutil.get_terminal_size((100, 24)).columns, 110)
     tty = sys.stdout.isatty()
     bold = (lambda t: f"\x1b[1m{t}\x1b[0m") if tty else (lambda t: t)
     dim = (lambda t: f"\x1b[2m{t}\x1b[0m") if tty else (lambda t: t)
-    grants = load_grants()["roles"]
-    pw = max([len(x) for x in PROVIDERS] + [6]) + 2
-
-    def block(actions):
-        lines = []
-        for prov, groups in group_actions(actions).items():
-            for n, (key, items) in enumerate(groups):
-                col = f"    {prov:<{pw}}" if n == 0 else " " * (4 + pw)
-                lead = col + (f"{key}: " if key else "")
-                lines += pack(items, lead, " " * len(lead), width)
-        return lines
-
     out = []
     for name in ([only] if only else raw):
         r = raw[name]
-        ext = r.get("extends", [])
-        ext = [ext] if isinstance(ext, str) else list(ext)
-        allow, deny = role_rules(name, raw)
-        saved = list(grants.get(name, []))
-        desc = r.get("description", "")
-        if ext and not only and not desc.startswith(ext[0]):
-            desc = f"{' + '.join(ext)} + " + desc
-        out += [bold(name)] + textwrap.wrap(desc, width, initial_indent="  ", subsequent_indent="  ")
+        if "error" in r:
+            out += [bold(name), f"  {r['error']}", ""]
+            continue
+        out += [bold(name)] + textwrap.wrap(r.get("description", ""), width, initial_indent="  ", subsequent_indent="  ")
+        lv = r.get("default_level", {})
+        out += pack([f"{k} {v}" for k, v in lv.items()], dim("  default levels: "), "    ", width) if lv else \
+            [dim("  default levels: each kind's own")]
+        for key, label in (("allow", "on anything in scope (allow): "), ("deny", "never (deny): ")):
+            if r.get(key):
+                out += pack(list(r[key]), dim(f"  {label}"), "    ", width)
         if only:
-            mine = [a for a in allow if a not in saved]
-        else:
-            inherited = {a for b in ext if b in raw for a in role_rules(b, raw)[0]}
-            mine = [a for a in allow if a not in inherited and a not in saved]
-            if ext:
-                out.append(dim(f"  on top of {', '.join(ext)}:"))
-        out += block(mine) or ["    (nothing of its own)"]
-        if saved:
-            out += [dim("  approved for the role in the TUI (apod broker grants rm ROLE ACTION):")] + block(saved)
-        if deny:
-            out += [dim("  never, even if allowed above (deny):")] + block(deny)
+            out.append(dim("  what its levels allow (apod broker scopes KIND):"))
+            for k in SCOPES.values():
+                if k.entry and len(k.levels) > 1:
+                    out += levels_lines(k, "    ", lv.get(k.prefix, k.default))
         out.append("")
     if not only:
-        out.append(dim("Everything one role allows, inherited included: apod broker roles NAME."))
+        out.append(dim("A kind a role doesn't name takes its own default: apod broker scopes lists them."))
     return "\n".join(out).rstrip() + "\n"
 
 
 def roles_plain():
-    """For scripts (apod's wizard and completion): NAME<TAB>description<TAB>allowed actions, comma-separated."""
+    """For scripts (apod's wizard and completion): NAME<TAB>description<TAB>what it allows on its
+    project (its levels' actions and its allow), comma-separated."""
     raw = load_roles()
-    return "".join(f"{n}\t{raw[n].get('description', '')}\t{','.join(dict.fromkeys(role_rules(n, raw)[0]))}\n"
-                   for n in raw)
+    return "".join(f"{n}\t{raw[n].get('description', '')}\t{','.join(role_actions(n, raw))}\n" for n in raw
+                   if "error" not in raw[n])
 
 
 USAGE = """usage: apod broker [ui]                      approve requests in a terminal UI
-       apod broker log [-f] [-n N] | pending | sessions | roles [NAME] | scopes | extensions [NAME]
-       apod broker allow ID [--session|--role] | deny ID
-       apod broker grants [rm ROLE ACTION] | keys | restart | stop"""
+       apod broker log [-f] [-n N] | pending | sessions | roles [NAME] | scopes [KIND] | extensions [NAME]
+       apod broker allow ID [--session|--profile] | deny ID
+       apod broker grants [rm PROFILE ENTRY] | keys | restart | stop"""
 
 
 def main(argv, script):
@@ -1793,9 +2023,10 @@ def main(argv, script):
             n = add_keys(todo, r["agent"], ttl)
             print(f"apod broker: loaded {n} of {len(todo)} key(s), for {ttl}", file=sys.stderr)
         elif cmd in ("allow", "deny"):
-            if not args:
-                sys.exit(f"usage: apod broker {cmd} ID" + (" [--session|--role]" if cmd == "allow" else ""))
-            how = ("deny" if cmd == "deny" else "role" if {"--role", "--persona"} & set(args) else
+            if not args or {"--role", "--persona"} & set(args):
+                sys.exit(f"usage: apod broker {cmd} ID" + (" [--session|--profile] (approvals are saved "
+                                                            "for the profile now, not the role)" if cmd == "allow" else ""))
+            how = ("deny" if cmd == "deny" else "profile" if "--profile" in args else
                    "session" if "--session" in args else "once")
             ev = client("/decide", {"id": int(args[0]), "how": how})
             print(f"apod broker: {'denied' if how == 'deny' else 'allowed (' + how + ')'}: {ev['request']}")
@@ -1822,15 +2053,17 @@ def main(argv, script):
         elif cmd == "sessions":
             for s in client("/state", {})["sessions"]:
                 granted = s["grants"]["actions"] + s["grants"]["unscoped"]
-                print(f"{s['id']}  {s['profile']:<14} {s['role']:<11} {s['project']}\n"
+                print(f"{s['id']}  {s['profile']:<14} {s['role'] or '-':<11} {s['project']}\n"
                       f"    scope: {', '.join(s['scope_list']) or '-'}"
                       + (f"\n    granted: {', '.join(granted)}" if granted else ""))
         elif cmd == "grants":
             if args[:1] == ["rm"]:
-                client("/grants/remove", {"role": args[1], "action": " ".join(args[2:])})
-            for p, lst in load_grants()["roles"].items():
-                for a in lst:
-                    print(f"{p:<12} {a}")
+                client("/grants/remove", {"profile": args[1], "entry": " ".join(args[2:])})
+            for p, saved in load_grants()["profiles"].items():
+                for a in saved["allow"]:
+                    print(f"{p:<14} allow  {a}")
+                for e in saved["scope"]:
+                    print(f"{p:<14} scope  {e}")
         elif cmd in ("roles", "personas"):
             if args[:1] == ["--plain"]:
                 print(roles_plain(), end="")
@@ -1840,9 +2073,17 @@ def main(argv, script):
                 print(roles_text(args[0] if args else None), end="")
         elif cmd == "scopes":
             # The scope kinds the extensions declare (this process loads the same ones as the broker).
+            if args:
+                k = SCOPES.get(args[0].rstrip(":"))
+                if not k or not k.entry:
+                    raise BrokerError(f"no scope kind {args[0]} (apod broker scopes lists them)")
+                print(f"{k.prefix}: {k.help or '(no description)'}  [{k.provider or '?'}]\n{kind_summary(k)}")
+                print("\n".join(levels_lines(k)))
+                return 0
             for p, k in SCOPES.items():
                 if k.entry:
-                    print(f"{p + ':':<12} {k.help or '(no description)'}  [{k.provider or '?'}]")
+                    print(f"{p + ':':<12} {k.help or '(no description)'}  [{k.provider or '?'}]\n"
+                          f"{'':<12} {kind_summary(k)}")
             for name, f in extension_files().items():
                 print(f"extension {name}: {f}", file=sys.stderr)
         elif cmd == "extensions":

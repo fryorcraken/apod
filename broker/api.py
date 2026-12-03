@@ -5,23 +5,23 @@ them changes in a way that breaks an extension. Anything else in core is the bro
 An extension can check what it gets:
 
     import api
-    if api.API_VERSION != 1:
-        raise RuntimeError("written for the broker's extension API 1")
+    if api.API_VERSION != 2:
+        raise RuntimeError("written for the broker's extension API 2")
 """
 from core import (  # noqa: F401 (re-exported)
     AGENT, ASK_TIMEOUT, BDIR, BODY_LIMIT, CONFIG_DIR, GIT_BODY_LIMIT, HARD_DENY, LOCK, POD_DIR, ROOT, SHIM,
     BrokerError, Provider, Request,
-    allowed, check, evaluate, expand, live_session, need_key, now, provider, pubkey_of, read_body,
+    allowed, check, evaluate, expand, level_actions, live_session, need_key, now, provider, pubkey_of, read_body,
     recently_allowed, rejected_msg, remote_target, run_quiet, scope_kind, send_text, unix_listen,
     waiting_msg,
 )
 
-API_VERSION = 1
+API_VERSION = 2  # 2: levels per scope entry (scope_kind's levels, level_actions); no roles' lists
 
 __all__ = [
     "API_VERSION",
     # registering
-    "Provider", "provider", "scope_kind", "remote_target", "HARD_DENY",
+    "Provider", "provider", "scope_kind", "level_actions", "remote_target", "HARD_DENY",
     # requests
     "Request", "check", "evaluate", "allowed", "recently_allowed", "rejected_msg", "waiting_msg",
     # the pod's HTTP requests

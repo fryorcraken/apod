@@ -9,9 +9,9 @@ destination before connecting.
 Actions: ssh:connect, ssh:login. Targets: ("ssh", "USER@NAME"), NAME as in the scope
 ("devbox", "root@nas", "key:SHA256:..."); "@NAME" for a connection (no user yet). A scope entry
 NAME covers logins as the user the host's ssh config gives NAME (its User, else yours) only;
-USER@NAME, as USER only. On for a pod with an [ssh] key and hosts in scope (scope = ["ssh:NAME"] or
---scope ssh:NAME); the key is asked for at launch only when the role allows ssh:login. [ssh] hosts,
-the old way to name them, still adds to the scope, with a warning."""
+USER@NAME, as USER only. Levels: connect (ssh:connect, the default) and login (ssh:login):
+scope = ["ssh:NAME:login"]. On for a pod with an [ssh] key and hosts in scope (scope = ["ssh:NAME"]
+or --scope ssh:NAME); the key is asked for at launch only when an entry's level allows ssh:login."""
 import base64
 import fnmatch
 import hashlib
@@ -301,10 +301,6 @@ class SSHProvider(Provider):
     def keys(self, cfg):
         return [(k, cfg.get("confirm", False)) for k in cfg.get("keys") or ([cfg["key"]] if cfg.get("key") else [])]
 
-    def targets(self, cfg, reg):
-        # [ssh] hosts: the old form of scope = ["ssh:NAME"], still read (configure warns).
-        return [("ssh", h) for h in cfg.get("hosts", [])]
-
     def configure(self, sess, cfg, reg, out):
         keys = cfg.get("keys") or ([cfg["key"]] if cfg.get("key") else [])
         if not keys:
@@ -319,9 +315,6 @@ class SSHProvider(Provider):
         if not blobs:
             return False
         sess.cfg["ssh"] = {"blobs": blobs}
-        if cfg.get("hosts"):
-            out["warnings"].append("[ssh] hosts is the old form: write them in the profile's scope instead, "
-                                   "scope = [" + ", ".join(f'"ssh:{h}"' for h in cfg["hosts"]) + "]")
         out["env"]["SSH_AUTH_SOCK"] = f"{POD_DIR}/agent.sock"
         hosts = ", ".join(sess.entries("ssh")) or "none yet"
         if cfg.get("proxy", True):
@@ -368,25 +361,23 @@ def config_user(name):
     return ssh_conf(name).get("user", "").lower()
 
 
-def _ssh_match(sess, v):
-    # v is USER@NAME (a login) or @NAME (a connection, no user yet). An entry USER@NAME allows
+def _ssh_covers(p, v):
+    # v is USER@NAME (a login) or @NAME (a connection, no user yet). An entry USER@NAME covers
     # that user only; an entry NAME only the user the host's ssh config gives NAME, so that
-    # `ssh root@NAME` isn't covered by it. A connection is allowed to any host with an entry.
-    v = v.lower()
+    # `ssh root@NAME` isn't covered by it. A connection is covered by any entry for the host.
+    v, p = v.lower(), p.lower()
     user, _, name = v.rpartition("@")
-    pats = [p.lower() for p in sess.entries("ssh")]
     if not user:
-        return any(fnmatch.fnmatchcase(name, p.rpartition("@")[2]) for p in pats)
-    for p in pats:
-        if "@" in p:
-            if fnmatch.fnmatchcase(v, p):
-                return True
-        elif fnmatch.fnmatchcase(name, p) and user == config_user(name):
-            return True
-    return False
+        return fnmatch.fnmatchcase(name, p.rpartition("@")[2])
+    if "@" in p:
+        return fnmatch.fnmatchcase(v, p)
+    return fnmatch.fnmatchcase(name, p) and user == config_user(name)
 
 
-scope_kind("ssh", provider="ssh", match=_ssh_match, old=("host",),
+scope_kind("ssh", provider="ssh", covers=_ssh_covers,
+           levels=[("connect", "connect to it (through the host)", ["ssh:connect"]),
+                   ("login", "log in: a shell on the host", ["ssh:login"])],
+           default="connect",
            grant=lambda v: ("ssh", v[1:] if v.startswith("@") else v),  # a connection: that host, as its configured user
            label=lambda v: f"ssh:{v[1:] if v.startswith('@') else v}",
            help="ssh:HOST (as the user the host's ssh config gives HOST) or ssh:USER@HOST (as USER), "

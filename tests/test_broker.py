@@ -78,6 +78,8 @@ FAKE_GH = textwrap.dedent(f"""\
     if a[:2] in (["api", "repos/other/missing"], ["api", "repos/other/down"]):  # as gh fails on an HTTP error
         code = "Not Found (HTTP 404)" if a[1].endswith("missing") else "Bad Gateway (HTTP 502)"
         print('{{"message": "' + code.split(" (")[0] + '"}}'); print("gh: " + code, file=sys.stderr); sys.exit(1)
+    if a[:1] == ["api"] and a[1].startswith("repos/") and ".source.full_name" in a[-1]:  # its fork network
+        print({{"repos/octo/widget": "acme/widget", "repos/other/thing": "other/thing"}}.get(a[1], a[1][6:])); sys.exit()
     if a[:1] == ["api"] and a[1].startswith("repos/") and "--jq" in a:
         print(json.dumps({{"default_branch": "main", "private": a[1] != "repos/other/public"}})); sys.exit()
     if a[:2] == ["api", "graphql"] and any("nodes(ids:" in x for x in a):
@@ -231,7 +233,8 @@ TAGGER_EXT = textwrap.dedent('''
     import json
     from core import Request, check, provider, read_body, rejected_msg, scope_kind
 
-    scope_kind("tag", provider="tagger", help="tag:NAME (a test kind)")
+    scope_kind("tag", provider="tagger", levels=[("tag", "tag it", ["tagger:tag"])], default="tag",
+               help="tag:NAME (a test kind)")
 
     def handle(h, sess, method):
         req = Request("tagger", "tag")
@@ -590,40 +593,46 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("out of this session's scope: gh:evil/repo", r.stderr)
 
     def test_search_across_github(self):
-        # A search without --repo or --owner is across GitHub: in scope only with gh-search:.
-        sess = self.register("reader", ["gh:acme/widget", "gh-search:prs"])
-        self.assertIn("searches across GitHub for prs", sess["context"])
+        # A search without --repo or --owner is across GitHub: in scope only with gh-search:*.
+        sess = self.register("reader", ["gh:acme/widget", "gh-search:*"])
+        self.assertIn("gh-search:*", sess["context"])
         out = self.ran("search", "prs", "--author", "someone", sess=sess)
         self.assertEqual(out["argv"][:2], ["search", "prs"])
-        r = self.gh("search", "issues", "--involves", "someone", sess=sess, expect=1)
-        self.assertIn("gh-search:issues (gh search issues across GitHub)", r.stderr)
-        sess = self.register("reader", ["gh-search:all"])  # all: every kind of search
         self.assertEqual(self.ran("search", "code", "x", sess=sess)["argv"][:2], ["search", "code"])
-        self.assertEqual(self.ran("search", "issues", "x", sess=sess)["argv"][:2], ["search", "issues"])
+        sess = self.register("reader", ["gh:acme/widget", "gh-search:acme"])
+        r = self.gh("search", "issues", "--involves", "someone", sess=sess, expect=1)
+        self.assertIn("gh-search:* (gh search across GitHub)", r.stderr)
+        r = self.gh("search", "issues", "--involves", "someone", sess=sess, expect=1)
+        # A level on a kind without levels: the entry is dropped, with a warning.
+        w = []
+        self.register("reader", ["gh-search:acme:read"], warnings=w)
+        self.assertIn("gh-search has no level read (it has no levels)", w[0])
 
     def test_search_with_repo_or_owner(self):
-        # --repo and --owner narrow a search across GitHub: a gh-search: entry for that kind covers
-        # them, whatever they name; other kinds still need the repository or owner in scope.
-        sess = self.register("reader", ["gh:acme/widget", "gh-search:prs"])
+        # --repo and --owner limit a search: in scope where a gh-search: entry says (an owner, a
+        # repository), or where gh reads.
+        sess = self.register("reader", ["gh:acme/widget", "gh-search:other"])
         self.assertEqual(self.ran("search", "prs", "--repo", "other/thing", sess=sess)["argv"][:2], ["search", "prs"])
         self.assertEqual(self.ran("search", "prs", "--owner", "Other", sess=sess)["argv"][:2], ["search", "prs"])
         self.assertEqual(self.ran("search", "issues", "--repo", "acme/widget", sess=sess)["argv"][:2],
                          ["search", "issues"])
-        r = self.gh("search", "issues", "--owner", "other", sess=sess, expect=1)
-        self.assertIn("gh:other (or gh-search:issues)", r.stderr)
-        # An owner whose every repository is in scope (gh:OWNER/*): a search finds only those.
-        sess = self.register("reader", ["gh:mclaw/*", "gh:acme/w*", "gh:b*/*"])
+        r = self.gh("search", "issues", "--owner", "elsewhere", sess=sess, expect=1)
+        self.assertIn("gh-search:elsewhere (or gh:elsewhere at read)", r.stderr)
+        # An owner whose every repository is in scope (gh:OWNER): a search finds only those.
+        sess = self.register("reader", ["gh:mclaw", "gh:acme/w*", "gh:b*"])
         self.assertEqual(self.ran("search", "repos", "--owner", "MClaw", sess=sess)["argv"][:2], ["search", "repos"])
         self.assertEqual(self.ran("search", "code", "x", "--owner", "bee", sess=sess)["argv"][:2], ["search", "code"])
         r = self.gh("search", "repos", "--owner", "acme", sess=sess, expect=1)  # only some of acme's
-        self.assertIn("gh:acme (or gh-search:repos)", r.stderr)
-        sess = self.register("reader", ["gh:acme"])  # the owner itself, as before
-        self.assertEqual(self.ran("search", "commits", "--owner", "acme", sess=sess)["argv"][:2], ["search", "commits"])
+        self.assertIn("gh-search:acme (or gh:acme at read)", r.stderr)
+        # In scope at none: gh doesn't read there, so it doesn't search there either.
+        sess = self.register("reader", ["gh:acme:none"])
+        r = self.gh("search", "commits", "--owner", "acme", sess=sess, expect=1)
+        self.assertIn("gh-search:acme", r.stderr)
 
     def test_search_query_terms(self):
         # GitHub takes the query's repo:, org: and user: terms as well as --repo and --owner: each
         # must be in scope. OR, NOT and parentheses could reach past them: across GitHub.
-        sess = self.register("reader", ["gh:acme/*", "gh:agentbot/*"])
+        sess = self.register("reader", ["gh:acme", "gh:agentbot"])
         ok = lambda *a: self.assertEqual(self.ran("search", *a, sess=sess)["argv"][0], "search")
         ok("issues", "repo:acme/widget", "crash")              # limited by the query alone
         ok("code", 'org:"acme"', "token")
@@ -632,11 +641,11 @@ class BrokerTest(unittest.TestCase):
         ok("repos", "--owner", "@me")                         # the account's login (agentbot)
         ok("issues", "user:@me", "bug")
         r = self.gh("search", "code", "org:secretcorp", "password", "--owner", "acme", sess=sess, expect=1)
-        self.assertIn("gh:secretcorp (or gh-search:code)", r.stderr)
+        self.assertIn("gh-search:secretcorp (or gh:secretcorp at read)", r.stderr)
         self.assertNotIn("gh:acme", r.stderr)
         r = self.gh("search", "issues", "bug", "OR", "crash", "--owner", "acme", sess=sess, expect=1)
-        self.assertIn("gh-search:issues (gh search issues across GitHub)", r.stderr)
-        sess = self.register("reader", ["gh-search:issues"])  # which a gh-search: entry allows
+        self.assertIn("gh-search:* (gh search across GitHub)", r.stderr)
+        sess = self.register("reader", ["gh-search:*"])  # which gh-search:* allows
         self.assertEqual(self.ran("search", "issues", "bug", "or", "crash", "--owner", "acme", sess=sess)["argv"][0],
                          "search")
 
@@ -647,7 +656,8 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("gh auth status", sess["context"])
         r = self.gh("auth", "status", sess=sess)
         self.assertIn("role pm", r.stdout)
-        self.assertIn("  gh: ", r.stdout)
+        self.assertIn("gh:acme/widget triage", r.stdout)
+        self.assertIn("  gh triage: gh:issue create", r.stdout)
         # Claude Code's /rename lands in the transcript, in the profile's home; the TUI shows it.
         d = sess["_pdir"] / "home/.claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", str(self.tmp / "proj"))
         d.mkdir(parents=True)
@@ -666,23 +676,23 @@ class BrokerTest(unittest.TestCase):
         return json.loads(data.split(b"\r\n\r\n", 1)[1])
 
     def test_extension(self):
-        self.P.roles.write_text('[roles.dev-notify]\nextends = ["dev"]\nnotify = ["send"]\n')
+        self.P.roles.write_text('[roles.dev-notify]\ndefault_level = { gh = "write" }\nallow = ["notify:send"]\n')
         self.addCleanup(self.P.roles.unlink)
         sess = self.register("dev-notify", ["gh:acme/widget"], toml=f'[notify]\nenabled = true\n'
                              f'command = ["{self.tmp}/bin/fake-notify"]\n')
         self.assertIn("notify", sess["providers"])
         self.assertIn(["%s" % (HERE / "extensions/apod-notify"), "/usr/local/bin/apod-notify", "ro"], sess["mounts"])
-        self.assertIn("  notify: send", sess["context"])
+        self.assertIn("On anything in scope (allow): notify:send", sess["context"])
         self.assertIn("(the user's own) notifies the user", sess["context"])  # the user's notify.py won
         e = dict(self.env, APOD_BROKER_SOCK=str(Path(sess["dir"]) / "broker.sock"))
         client = [sys.executable, HERE / "extensions/apod-notify"]
         r = subprocess.run([*client, "build", "done"], env=e, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.tmp / "notified").read_text(), "apod test|build done|")
-        # notify:urgent isn't in the role: it waits, then times out.
+        # notify:urgent isn't allowed: it waits, then times out.
         r = subprocess.run([*client, "--urgent", "help"], env=e, capture_output=True, text=True)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("not allowed for role dev-notify: notify:urgent", r.stderr)
+        self.assertIn("not allowed by any level of what it acts on: notify:urgent", r.stderr)
         # The broken extension was skipped, with a warning in the broker's log; so was json.py.
         log = (self.tmp / "broker.log").read_text()
         self.assertIn("broken.py not loaded", log)
@@ -691,10 +701,8 @@ class BrokerTest(unittest.TestCase):
     def test_extension_scope_kind(self):
         """A user extension declares its own scope kind (tag:); the broker checks its targets
         against the session's tag: entries, and an unknown kind is ignored with a warning."""
-        self.P.roles.write_text('[roles.tagger]\nextends = ["reader"]\ntagger = ["tag"]\n')
-        self.addCleanup(self.P.roles.unlink)
         w = []
-        sess = self.register("tagger", ["tag:alpha", "nope:x"], warnings=w)
+        sess = self.register("", ["tag:alpha", "nope:x"], warnings=w)
         self.assertIn("tag:alpha", sess["scope"])
         self.assertIn("no extension provides nope:", w[0])
         self.assertIn("tag:", self.admin("scopes").stdout)
@@ -706,9 +714,7 @@ class BrokerTest(unittest.TestCase):
 
     def test_extensions_md_tutorial(self):
         """The systemctl extension from EXTENSIONS.md works as the guide says."""
-        self.P.roles.write_text('[roles.unitdev]\nextends = ["reader"]\nsystemctl = ["status"]\n')
-        self.addCleanup(self.P.roles.unlink)
-        sess = self.register("unitdev", [], toml='[systemctl]\nenabled = true\nunits = ["web"]\n')
+        sess = self.register("", ["unit:db"], toml='scope = ["unit:web:control"]\n[systemctl]\nenabled = true\n')
         self.assertIn("systemctl", sess["providers"])
         self.assertIn("unit:web.service", sess["scope"])
         self.assertIn("systemctl reaches the host's user services", sess["context"])
@@ -717,17 +723,19 @@ class BrokerTest(unittest.TestCase):
         r = subprocess.run([*client, "--user", "status", "web"], env=e, capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stdout), (0, "active\n"), r.stderr)
         self.assertEqual((self.tmp / "systemctl").read_text(), "--user status --no-pager -- web.service ")
-        r = subprocess.run([*client, "restart", "web"], env=e, capture_output=True, text=True)
-        self.assertIn("not allowed for role unitdev: systemctl:restart", r.stderr)
-        r = subprocess.run([*client, "status", "db"], env=e, capture_output=True, text=True)
-        self.assertIn("out of this session's scope: unit:db.service", r.stderr)
+        r = subprocess.run([*client, "restart", "db"], env=e, capture_output=True, text=True)
+        self.assertIn("systemctl:restart needs control on unit:db.service, which is status", r.stderr)
+        r = subprocess.run([*client, "status", "other"], env=e, capture_output=True, text=True)
+        self.assertIn("out of this session's scope: unit:other.service", r.stderr)
         r = subprocess.run([*client, "status", "--now", "web"], env=e, capture_output=True, text=True)
         self.assertIn("--now isn't available", r.stderr)
         r = subprocess.run([*client, "--user", "daemon-reload"], env=e, capture_output=True, text=True)
         self.assertIn("only status, start, stop, restart", r.stderr)
-        r = subprocess.run([*client, "status", "web", "db"], env=e, capture_output=True, text=True)
-        self.assertIn("unit:db.service", r.stderr)
+        r = subprocess.run([*client, "status", "web", "other"], env=e, capture_output=True, text=True)
+        self.assertIn("unit:other.service", r.stderr)
         self.assertEqual((self.tmp / "systemctl").read_text(), "--user status --no-pager -- web.service ")
+        r = subprocess.run([*client, "restart", "web"], env=e, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_extensions_command(self):
         """apod broker extensions: the list, and one extension's guide, roles and scope kinds."""
@@ -737,7 +745,7 @@ class BrokerTest(unittest.TestCase):
         out = self.admin("extensions", "rad").stdout
         self.assertIn("## Radicle\n", out)                       # its section of docs/guides.md
         self.assertNotIn("## Signing commits", out)              # and only that
-        self.assertIn("dev (reader, and): push branch, push patch, push force", out)
+        self.assertIn("rad write (default): rad:push branch, rad:push patch, rad:push force", out)
         self.assertIn("rad:         rad:RID", out)
         out = self.admin("extensions", "systemctl").stdout     # yours: the module's docstring
         self.assertIn("systemctl: pods run the host's systemctl --user", out)
@@ -885,13 +893,14 @@ class BrokerTest(unittest.TestCase):
         r = self.gh("api", "user", expect=1)  # not in role: asks
         self.assertIn("api GET /user", r.stderr)
         r = self.gh("secret", "list", expect=1)
-        self.assertIn("not allowed for role dev: gh:secret list", r.stderr)
+        self.assertIn("not allowed by any level of what it acts on: gh:secret list", r.stderr)
         r = self.gh("extension", "list", expect=1)
         self.assertIn("never allowed", r.stderr)
 
     def test_approve_once_and_for_session(self):
+        sess = self.register("dev", ["gh:acme/widget"])  # its own: approving raises the repository's level
         p = subprocess.Popen([sys.executable, SHIM, "pr", "merge", "7", "--squash"], cwd=self.work,
-                             env=dict(self.env, APOD_BROKER_SOCK=str(Path(self.sess["dir"]) / "broker.sock")),
+                             env=dict(self.env, APOD_BROKER_SOCK=str(Path(sess["dir"]) / "broker.sock")),
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         eid = None
         for _ in range(40):
@@ -905,11 +914,16 @@ class BrokerTest(unittest.TestCase):
         o, e = p.communicate(timeout=10)
         self.assertEqual(p.returncode, 0, e)
         self.assertEqual(json.loads(o)["argv"], ["pr", "merge", "--squash", "7"])
-        # Not granted beyond once: rejected again; then granted for the session, it passes.
-        r = self.gh("pr", "merge", "8", expect=1)
+        # Not granted beyond once: rejected again; then granted for the session, it passes: the
+        # repository is at maintain for the session, not every repository.
+        r = self.gh("pr", "merge", "8", sess=sess, expect=1)
+        self.assertIn("gh:pr merge needs maintain on gh:acme/widget, which is write", r.stderr)
         eid = r.stderr.split("apod broker allow ")[1].split()[0]
         self.assertEqual(self.admin("allow", eid, "--session").returncode, 0)
-        self.gh("pr", "merge", "8")
+        self.gh("pr", "merge", "8", sess=sess)
+        self.assertIn("gh:acme/widget:maintain", self.admin("sessions").stdout)
+        r = self.gh("pr", "merge", "8", "-R", "acme/other", sess=sess, expect=1)
+        self.assertIn("out of this session's scope: gh:acme/other", r.stderr)
 
     def test_herdr_pane_blocked_while_waiting(self):
         """A pod launched from a herdr pane: the pane is reported blocked while a request waits for
@@ -1127,8 +1141,7 @@ class BrokerTest(unittest.TestCase):
 
     def test_projects_pm(self):
         w = []
-        pm = self.register("pm", ["acme/widget", "project:acme/5"], warnings=w)  # the old forms still work
-        self.assertIn("acme/widget → gh:acme/widget, project:acme/5 → gh-project:acme/5", w[0])
+        pm = self.register("pm", ["gh:acme/widget", "gh-project:acme/5"], warnings=w)
         self.assertEqual(pm["scope"][:2], ["gh:acme/widget", "gh-project:acme/5"])
         self.ran("project", "item-list", "5", "--owner", "acme", sess=pm)
         r = self.gh("project", "item-edit", "--project-id", "PVT_kwDOBBB222", "--id", "PVTI_lADOAAA444", sess=pm, expect=1)
@@ -1139,7 +1152,91 @@ class BrokerTest(unittest.TestCase):
         r = self.gh("project", "item-list", "6", "--owner", "acme", sess=pm, expect=1)
         self.assertIn("gh-project:acme/6", r.stderr)
         r = self.gh("pr", "create", "--title", "x", "--body", "y", sess=pm, expect=1)
-        self.assertIn("not allowed for role pm", r.stderr)
+        self.assertIn("gh:pr create needs write on gh:acme/widget, which is triage", r.stderr)
+
+    def levels(self, sess):
+        """{entry: level} of a session, as apod broker sessions shows them."""
+        st = next(x for x in self.state()["sessions"] if x["id"] == sess["id"])
+        return {e.rpartition(":")[0] if e.count(":") > 1 else e: e.rpartition(":")[2] for e in st["scope_list"]}
+
+    def test_levels(self):
+        """Each entry at its level (KIND:VALUE:LEVEL); gh alone, the project entry: origin and its
+        forks; an exact name over a pattern, an entry written over the project entry, then the
+        highest; an action checked only against the targets whose kind lists it."""
+        origin = "git@github.com:acme/widget.git"
+        remotes = [origin, "https://github.com/octo/widget", "https://github.com/other/thing"]
+        w = []
+        sess = self.register("dev", ["gh:acme:read", "gh:acme/secret:none", "gh-project:acme:write", "gh:x/y:wrte"],
+                             remotes=remotes, extra=["--origin", origin], warnings=w)
+        self.assertIn("gh has no level wrte", w[0])
+        self.assertIn("github.com/other/thing isn't in scope", w[0])
+        lv = self.levels(sess)
+        self.assertEqual((lv["gh:acme/*"], lv["gh:acme/widget"], lv["gh:octo/widget"], lv["gh:acme/secret"]),
+                         ("read", "write", "write", "none"))
+        self.assertNotIn("gh:other/thing", lv)
+        self.assertIn("gh:acme/widget write (implied)", sess["context"])
+        self.ran("pr", "create", "--title", "t", "--body", "b", "-R", "acme/widget", sess=sess)  # exact over the pattern
+        r = self.gh("pr", "create", "--title", "t", "--body", "b", "-R", "acme/rfp", sess=sess, expect=1)
+        self.assertIn("gh:pr create needs write on gh:acme/rfp, which is read", r.stderr)
+        self.ran("pr", "list", "-R", "acme/rfp", sess=sess)
+        r = self.gh("pr", "list", "-R", "acme/secret", sess=sess, expect=1)
+        self.assertIn("gh:pr list needs read on gh:acme/secret, which is none", r.stderr)
+        self.ran("repo", "list", "acme", sess=sess)  # gh:acme at read: its repositories may be listed
+        # A board at write; the issue it adds only needs to be in scope (gh doesn't list item-add).
+        self.ran("project", "item-add", "18", "--owner", "acme", "--url", "https://github.com/acme/rfp/issues/5", sess=sess)
+        r = self.gh("project", "field-create", "18", "--owner", "acme", "--name", "x", "--data-type", "TEXT",
+                    sess=sess, expect=1)
+        self.assertIn("gh:project field-create needs admin on gh-project:acme/18, which is write", r.stderr)
+        # Written beats the project entry: the project read-only; and the project entry at a level.
+        for scope in (["gh:acme/widget:read"], ["gh::read"]):
+            sess = self.register("dev", scope, remotes=remotes, extra=["--origin", origin])
+            r = self.gh("pr", "create", "--title", "t", "--body", "b", sess=sess, expect=1)
+            self.assertIn("gh:pr create needs write on gh:acme/widget, which is read", r.stderr)
+        # The launch from the design note: dev says nothing about boards, so they're at read.
+        sess = self.register("dev", ["gh:logos-co/*", "gh-project:logos-co/*"])
+        self.ran("project", "item-list", "18", "--owner", "logos-co", sess=sess)
+        # project copy needs admin where the copy goes; the source board only in scope.
+        sess = self.register("dev", ["gh-project:acme/5", "gh-project:other:admin"])
+        self.ran("project", "copy", "5", "--source-owner", "acme", "--target-owner", "other", "--title", "x", sess=sess)
+
+    def test_default_levels(self):
+        """An entry without a level: --role's, else the extension's setting, else the role's, else
+        the kind's own. maintain may be a default too."""
+        toml = '[gh]\nuser = "agentbot"\ndefault_level = { gh = "maintain" }\n'
+        sess = self.register("", ["gh:acme/widget"], user="", toml='role = "dev"\n' + toml, new=True)
+        self.ran("pr", "merge", "3", "-R", "acme/widget", sess=sess)
+        sess = self.register("reader", ["gh:acme/widget"], user="", toml='role = "dev"\n' + toml, new=True)
+        r = self.gh("pr", "create", "--title", "t", "--body", "b", "-R", "acme/widget", sess=sess, expect=1)
+        self.assertIn("which is read", r.stderr)
+        sess = self.register("", ["gh:acme/widget"])  # no role: the kinds' own defaults, gh write
+        self.ran("pr", "create", "--title", "t", "--body", "b", "-R", "acme/widget", sess=sess)
+        w = []
+        self.register("", [], user="", toml='[gh]\nuser = "agentbot"\ndefault_level = { gh = "admin" }\n', new=True,
+                      warnings=w)
+        self.assertIn("[gh] default_level: gh = 'admin': no such level", w[0])
+        # ops: gh at none, in scope to fetch but nothing else.
+        sess = self.register("ops", ["gh:acme/widget"])
+        r = self.gh("pr", "list", "-R", "acme/widget", sess=sess, expect=1)
+        self.assertIn("gh:pr list needs read on gh:acme/widget, which is none", r.stderr)
+
+    def test_approve_for_the_profile(self):
+        """Approved for the profile: the target's entry at the level the request needs, saved in
+        grants.json, applied to the profile's later launches."""
+        grants = self.P.grants
+        old = grants.read_text() if grants.exists() else None
+        self.addCleanup(lambda: grants.write_text(old) if old is not None else grants.unlink(missing_ok=True))
+        sess = self.register("reader", ["gh:acme/widget"])
+        r = self.gh("issue", "create", "--title", "t", "--body", "b", sess=sess, expect=1)
+        self.assertIn("gh:issue create needs triage on gh:acme/widget, which is read", r.stderr)
+        eid = r.stderr.split("apod broker allow ")[1].split()[0]
+        self.assertEqual(self.admin("allow", eid, "--profile").returncode, 0)
+        self.ran("issue", "create", "--title", "t", "--body", "b", sess=sess)
+        self.assertIn("test           scope  gh:acme/widget:triage", self.admin("grants").stdout)
+        later = self.register("reader", [])
+        self.ran("issue", "create", "--title", "t", "--body", "b", sess=later)
+        self.assertIn("for the profile now", self.admin("allow", eid, "--role").stderr)
+        self.admin("grants", "rm", "test", "gh:acme/widget:triage")
+        self.assertNotIn("gh:acme/widget", self.admin("grants").stdout)
 
     def test_fork_adds_scope(self):
         m = self.register("maintainer", ["gh:acme/widget"], user="octo")
@@ -1267,8 +1364,34 @@ class BrokerTest(unittest.TestCase):
             s = core.Session(d)
             assert s.scope == d["scope"], (s.scope, d["scope"])
             assert s.in_scope(("gh", "acme/widget")), s.scope
-            old = core.Session(dict(d, scope={{"repo": ["fryorcraken/x"], "host": ["devbox"]}}))
-            assert old.scope == {{"gh": ["fryorcraken/x"], "ssh": ["devbox"]}}, old.scope
+            assert s.level_of(("gh", "acme/widget")) == "write", s.levels
+            # Saved before entries had levels: the session's defaults.
+            old = core.Session(dict(d, levels=None))
+            assert old.level_of(("gh", "acme/widget")) == "write", old.defaults
+            """)
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                           env=dict(os.environ, **self.layout_env))
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_bind(self):
+        """An action bound to some of a request's targets (a GraphQL field's) is checked against
+        those only; a request without targets takes the level of any entry."""
+        code = textwrap.dedent(f"""\
+            import sys
+            sys.path.insert(0, {str(HERE / "broker")!r})
+            import core
+            core.load_extensions()
+            s = core.Session({{"id": "x", "profile": "nobody", "scope": {{"gh": ["acme/a", "acme/b"]}},
+                              "levels": {{"gh": {{"acme/a": "triage", "acme/b": "read"}}}}}})
+            r = core.Request("gh", "t")
+            r.actions = ["gh:graphql mutation addComment", "gh:graphql query repository"]
+            r.targets = [("gh", "acme/a"), ("gh", "acme/b")]
+            assert core.evaluate(s, r)[0] == "ask"
+            r.bind("gh:graphql mutation addComment", [("gh", "acme/a")])
+            r.bind("gh:graphql query repository", [("gh", "acme/b")])
+            assert core.evaluate(s, r)[0] == "allow", core.evaluate(s, r)
+            assert core.allowed(s, "gh:api GET /rate_limit") and core.allowed(s, "github:fetch public")
+            assert not core.allowed(s, "gh:pr create")
             """)
         p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                            env=dict(os.environ, **self.layout_env))
@@ -1436,15 +1559,7 @@ class BrokerTest(unittest.TestCase):
         (self.tmp / "clip-types").write_text("image/png\n")
         r = paste("--type", "image/png")
         self.assertEqual(r.returncode, 1)
-        self.assertIn(b"not allowed for role dev: clipboard:image", r.stderr)
-
-    def test_ssh_hosts_old_form(self):
-        # [ssh] hosts, before hosts were scope entries: still in scope, with a warning.
-        warnings = []
-        sess = self.register("ops", [], toml=f'[ssh]\nkey = "{self.tmp}/userkey"\nhosts = ["devbox"]\n', warnings=warnings)
-        self.assertIn("ssh", sess["providers"])
-        self.assertIn("ssh:devbox", sess["scope"])
-        self.assertIn('scope = ["ssh:devbox"]', warnings[0])
+        self.assertIn(b"not allowed by any level of what it acts on: clipboard:image", r.stderr)
 
     def test_register_reads_profile_toml(self):
         # The same settings from profile.toml as from the old files: role, scope, allow, deny, the
@@ -1480,17 +1595,12 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("[gh] has role = ...: move it above the first [table]", r.stderr)
 
     def test_profile_adds_to_role(self):
-        # allow = [...] in a profile's broker.toml adds to its role, deny takes away; a scope entry
-        # the role can't use at all gets a warning.
-        w = []
-        sess = self.register("dev", [], toml=f'scope = ["ssh:devbox"]\n[ssh]\nkey = "{self.tmp}/userkey"\n', warnings=w)
-        self.assertIn("ssh:devbox in scope, but role dev allows nothing of ssh", w[0])
+        # allow = [...] in a profile's broker.toml adds to its levels, deny takes away.
         w = []
         sess = self.register("dev", [], toml=f'scope = ["ssh:devbox"]\nallow = ["ssh:connect", "ssh:login"]\n'
                                              f'deny = ["gh:pr create"]\n[ssh]\nkey = "{self.tmp}/userkey"\n', warnings=w)
-        self.assertNotIn("allows nothing of ssh", w[0])
         self.assertIn("ssh:login", sess["allowed"])
-        self.assertIn("this profile allows ssh:connect, ssh:login", sess["text"])
+        self.assertIn("On anything in scope (allow): ssh:connect, ssh:login", sess["text"])
         r = self.gh("pr", "create", "--title", "t", "--body", "b", sess=sess, cwd=self.work, expect=1)
         self.assertIn("never allowed", r.stderr)
         # Kept across a broker restart, like the role and scope.
@@ -1522,7 +1632,7 @@ class BrokerTest(unittest.TestCase):
         # A role that can't sign (reader: git commit -S waits for you): on, its key not asked for.
         self.assertFalse([k for k in reader["need_keys"] if k["path"].endswith("signkey")])
         self.assertNotIn(["commit.gpgsign", "true"], reader["git_config"])
-        self.assertIn("Role reader doesn't sign", reader["context"])
+        self.assertIn("This project's level doesn't sign", reader["context"])
         sess = self.register("dev", ["gh:acme/widget"], toml=toml)
         self.assertIn(["commit.gpgsign", "true"], sess["git_config"])
         self.assertIn(["gpg.ssh.allowedSignersFile", "/run/apod-broker/allowed_signers"], sess["git_config"])
@@ -1553,7 +1663,7 @@ class BrokerTest(unittest.TestCase):
         # As someone else: git-sign:as other isn't in the role; waits, fails.
         r = commit(repo, "--author", "Mallory <m@evil.example>")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("not allowed for role dev: git-sign:as other", self.admin("log", "-n", "1").stdout)
+        self.assertIn("not allowed by any level of what it acts on: git-sign:as other", self.admin("log", "-n", "1").stdout)
         # In a repository out of scope: waits, fails.
         r = commit(self.tmp / "elsewhere", remote="https://github.com/evil/repo")
         self.assertNotEqual(r.returncode, 0)
@@ -1590,10 +1700,10 @@ class BrokerTest(unittest.TestCase):
         self.P.config_file.write_text(f'role = "ops"\nscope = ["evil/*"]\n[ssh]\nkey = "{self.tmp}/userkey"\n')
         self.addCleanup(self.P.config_file.unlink)
         # The global key; hosts from the launch (--scope ssh:...). The global file's role and scope
-        # are ignored, with a warning: the role is the default, reader.
+        # are ignored, with a warning: no role, each kind's own default level.
         w = []
         sess = self.register("", ["ssh:devbox", "ssh:root@nas"], warnings=w)
-        self.assertEqual(sess["role"], "reader")
+        self.assertEqual(sess["role"], "")
         self.assertIn("role is ignored there", w[0])
         self.assertNotIn("evil/*", sess["scope"])
         self.assertIn("ssh", sess["providers"])
@@ -1644,28 +1754,29 @@ class BrokerTest(unittest.TestCase):
         sess = self.register("", [], toml='persona = "maintainer"\n', warnings=w)
         self.assertEqual(sess["role"], "maintainer")
         self.assertIn("persona = is now role =", w[0])
-        grants = self.P.grants
-        old = grants.read_text() if grants.exists() else None
-        self.addCleanup(lambda: grants.write_text(old) if old is not None else grants.unlink(missing_ok=True))
-        grants.write_text(json.dumps({"personas": {"dev": ["gh:pr merge"]}}))
-        self.assertIn("dev          gh:pr merge", self.admin("grants").stdout)
 
     def test_your_roles_add_to_built_in_ones(self):
-        self.P.roles.write_text('[roles.dev]\nsign = ["other"]\n')
+        self.P.roles.write_text('[roles.dev]\nallow = ["git-sign:other"]\ndefault_level = { rad = "read" }\n')
         self.addCleanup(self.P.roles.unlink)
         plain = {f[0]: f[2] for f in (l.split("\t") for l in self.admin("roles", "--plain").stdout.splitlines())}
-        self.assertIn("git-sign:other", plain["dev"].split(","))  # sign = [...]: the old name still works
-        self.assertIn("gh:pr create", plain["dev"].split(","))
-        self.assertIn("gh:pr view", plain["dev"].split(","))  # inherited from reader
-        # Readable: by provider and command; what dev adds on top of reader, not reader's again.
+        self.assertIn("git-sign:other", plain["dev"].split(","))  # added to the built-in dev
+        self.assertIn("gh:pr create", plain["dev"].split(","))     # its levels' actions: gh write
+        self.assertIn("gh:pr view", plain["dev"].split(","))       # and the levels below
+        self.assertNotIn("rad:push branch", plain["dev"].split(","))  # rad read, over the built-in write
         out = self.admin("roles").stdout
         dev = out.split("\ndev\n", 1)[1].split("\n\n", 1)[0]
-        self.assertIn("on top of reader:", dev)
-        self.assertRegex(dev, r"git-sign +commit, tag, other")
-        self.assertRegex(dev, r"pr: create, edit, comment, ready")
-        self.assertNotRegex(dev, r"\bview\b")
+        self.assertIn("default levels: gh write, rad read, git-local sign", dev)
+        self.assertIn("on anything in scope (allow): git-sign:other", dev)
         full = self.admin("roles", "dev").stdout
-        self.assertRegex(full, r"pr: create, edit, comment, ready, list, view")
+        self.assertIn("gh write (default): gh:pr create", full)
+        self.assertNotIn("gh maintain", full)
+        # The old form (a list per extension) is refused, with what a role has now.
+        self.P.roles.write_text('[roles.dev]\ngh = ["pr merge"]\n')
+        self.assertIn("role dev: gh: a role has description, default_level, allow, deny only", self.admin("roles").stdout)
+        r = subprocess.run([sys.executable, BROKER, "register", "--profile", "t", "--profile-dir",
+                            str(self.register("", [])["_pdir"]), "--project", str(self.tmp / "proj"), "--role", "dev"],
+                           env=self.env, capture_output=True, text=True)
+        self.assertIn("role dev: gh: a role has", r.stderr)
 
     def test_ssh_agent_signs_only_for_hosts_in_scope(self):
         sess = self.register("ops", ["ssh:devbox"], toml=f'[ssh]\nkey = "{self.tmp}/userkey"\n')
@@ -2219,7 +2330,7 @@ class RuntimeTest(unittest.TestCase):
         self.broker(env, "restart")
         self.assertIn(sess["id"], self.broker(env, "sessions").stdout)
         status, who = unix_get(sock, "/whoami")
-        self.assertEqual((status, who["role"]), (200, "reader"))
+        self.assertEqual((status, who["role"]), (200, ""))
         # The runtime folder goes at logout: the session comes back from its state.
         self.broker(env, "stop")
         shutil.rmtree(self.tmp / "run/apod")

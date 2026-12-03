@@ -137,7 +137,7 @@ def classify(sess, method, target, body):
         req.display = f"graphql (direct) {' '.join(query.split())[:150]}"
     else:
         gh.classify_rest(req, method, path.lstrip("/"))
-    req.actions = ["gh:" + a for a in req.actions]
+    gh.prefixed(req)
     return req
 
 

@@ -59,7 +59,7 @@ launchopts=(
   '*'{-c,--connectors}'[enable claude.ai connectors for this run]:connectors:_apod_connectors'
   '*'{-m,--ro}'[mount a file or folder read-only]:path:_files'
   '*--rw[mount a file or folder read-write]:path:_files'
-  '--role[use the broker with this role (default: from profile.toml, else reader)]:role:_apod_roles'
+  '--role[use the broker with this role'"'"'s default levels (default: from profile.toml)]:role:_apod_roles'
   '--no-broker[no broker for this run, even for a profile that uses it]'
   '--gh-user[use the broker, acting on GitHub as this host gh account]:account:'
   '*--scope[use the broker, adding to its scope (gh:OWNER/REPO, gh:OWNER/*, gh:OWNER, gh-project:OWNER/N, rad:RID, ssh:USER@HOST or ssh:HOST, git-local:PATH)]:scope:'
@@ -82,9 +82,9 @@ case ${words[2]} in
     if (( CURRENT == 3 )); then
       local -a sub
       sub=('ui:terminal UI to approve requests (also plain apod broker)' 'log:recent requests (-f to follow, -n N)'
-           'pending:requests waiting for approval' 'allow:approve a request (--session, --role)'
+           'pending:requests waiting for approval' 'allow:approve a request (--session, --profile)'
            'deny:deny a waiting request' 'sessions:sessions with their role and scope'
-           'roles:what each role adds to the ones it extends; with NAME, all it allows' 'scopes:scope kinds the extensions provide' 'extensions:the extensions; with NAME, its guide and what roles allow' 'grants:approvals saved for roles (rm ROLE ACTION)'
+           'roles:each role'"'"'s default levels; with NAME, what they allow' 'scopes:scope kinds and their levels; with KIND, what each allows' 'extensions:the extensions; with NAME, its guide and levels' 'grants:approvals saved for profiles (rm PROFILE ENTRY)'
            'keys:load keys the sessions use into the broker agent (after a restart)'
            'restart:restart the broker (sessions are kept)' 'stop:stop the broker')
       _describe -t commands 'broker command' sub
@@ -95,7 +95,7 @@ case ${words[2]} in
     elif [[ ${words[3]} == roles ]] && (( CURRENT == 4 )); then
       _apod_roles
     elif [[ ${words[3]} == allow ]]; then
-      _arguments '3:request id:' '4:scope:(--session --role)'
+      _arguments '3:request id:' '4:scope:(--session --profile)'
     fi
     return ;;
 esac

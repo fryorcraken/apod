@@ -30,12 +30,12 @@ NAME` prints it as JSON):
                      the broker uses, None for the profile's own
     ssh_agent        key (None when not set), confirm
     tables           the other tables of profile.toml (or of broker.toml): the extensions'
-    presets          the presets applied (--preset NAME), [{name, file, description, role, scope}]:
-                     their pod settings are in pod, their role in role, their scope in scope
+    presets          the presets applied (--preset NAME), [{name, file, description, scope}]:
+                     their pod settings are in pod, their scope in scope
     warnings         things to tell the user, as text
 
-A preset (presets/NAME.toml in the config folder, the new layout's only) is a [pod] table, a role
-and a scope that any profile can launch with: see load_preset. `apod-broker presets` lists them.
+A preset (presets/NAME.toml in the config folder, the new layout's only) is a [pod] table and a
+scope that any profile can launch with: see load_preset. `apod-broker presets` lists them.
 """
 import json
 import os
@@ -411,20 +411,19 @@ def check_project(project, lay=None):
 # ---------------------------------------------------------------------------------------------
 # Presets: presets/NAME.toml in apod's config folder, a kind of job any profile can launch with
 # (apod PROFILE -p NAME). A profile is who acts; a preset is what the pod runs with (the image,
-# mounts, network, volumes and environment) and, if it says so, the role and scope it works
-# with. apod passes those to the broker as it does --role and --scope (the broker reads the
-# profile's own file, not the presets), so they are no more than what the command line can
-# give. Who acts (git identity, GitHub account, keys) and what else the profile allows or denies
-# stay the profile's. Connectors aren't in presets either: they act as the profile's own Claude
+# mounts, network, volumes and environment) and, if it says so, the scope it works with, its
+# entries with their levels. apod passes those to the broker as it does --scope (the broker reads
+# the profile's own file, not the presets), so they are no more than what the command line can
+# give. Who acts (git identity, GitHub account, keys), its role and what else the profile allows
+# or denies stay the profile's. Connectors aren't in presets either: they act as the profile's own Claude
 # and Google logins.
 
 PRESET_POD = OWN_TABLES["pod"] - {"connectors"}
-PRESET_KEYS = ("description", "role", "scope")
+PRESET_KEYS = ("description", "scope")
 
 
 def load_preset(name, lay=None):
-    """The preset NAME, checked: {name, file, description, role, scope, pod} (role None when not
-    set; pod as a profile's). Raises ProfileError (in the legacy layout too, which has no
+    """The preset NAME, checked: {name, file, description, scope, pod} (pod as a profile's). Raises ProfileError (in the legacy layout too, which has no
     presets)."""
     lay = lay or paths.layout()
     try:
@@ -441,14 +440,13 @@ def load_preset(name, lay=None):
     for k, v in data.items():
         if k == "description":
             check_str(f, k, v)
-        elif k == "role":
-            check_str(f, k, v, nospace=True)
-            if v == "none":
-                raise ProfileError(f'{f}: role = "none": a preset doesn\'t turn the broker off (--no-broker does)')
         elif k == "scope":
             check_list(f, k, v)
+        elif k == "role":
+            raise ProfileError(f"{f}: a preset has no role: give its scope entries levels instead "
+                               f'(scope = ["gh:OWNER/REPO:read"]); defaults are the profile\'s')
         elif k != "pod":
-            raise ProfileError(f"{f}: a preset has description, role, scope and [pod] only, not {k}: who acts, and "
+            raise ProfileError(f"{f}: a preset has description, scope and [pod] only, not {k}: who acts, and "
                                f"what else it may do, are the profile's (apod PROFILE -p {name})")
     pod = data.get("pod", {})
     if not isinstance(pod, dict):
@@ -461,13 +459,13 @@ def load_preset(name, lay=None):
         raise ProfileError(f"{f}: [pod] connectors: a preset has none, since connectors act as the profile's own "
                            f"Claude and Google logins: set them in the profile's [pod] connectors, or with -c")
     check_table(f, "pod", pod, PRESET_POD)
-    return {"name": name, "file": str(f), "description": data.get("description"), "role": data.get("role"),
+    return {"name": name, "file": str(f), "description": data.get("description"),
             "scope": list(data.get("scope", [])), "pod": pod_from_toml(pod, f)}
 
 
 def check_collisions(pre, seen):
     """Presets are merged: what each one sets is added to the others'. Two that set the same thing
-    differently collide, and that is an error, not one winning: the same image, role, mount mode,
+    differently collide, and that is an error, not one winning: the same image, mount mode,
     volume or variable value twice is no collision. `seen` is what the earlier presets set, as
     {what: (preset, value)}, and is updated with `pre`'s. (A preset over the profile's own
     settings is no collision: that is what a preset is for.) Raises ProfileError."""
@@ -476,7 +474,7 @@ def check_collisions(pre, seen):
     for mode, path in q["mounts"]:
         if modes.setdefault(real(path), mode) != mode:
             raise ProfileError(f"preset {pre['name']}: {path} is both ro and rw")
-    sets = {k: repr(v) for k, v in (("role", pre["role"]), ("image", q["image"]), ("network", q["network"])) if v}
+    sets = {k: repr(v) for k, v in (("image", q["image"]), ("network", q["network"])) if v}
     sets.update({f"the mount of {real(path)}": mode for mode, path in q["mounts"]})
     sets.update({f"the volume {vname}": f"at {vpath}" for vname, vpath in q["volumes"].items()})
     sets.update({f"the volume at {vpath}": f"named {vname}" for vname, vpath in q["volumes"].items()})
@@ -542,11 +540,10 @@ def locate(spec):
 def load(spec, project=None, guard=True, presets=()):
     """The profile `spec` (a name, or a path: see locate), checked, with the `presets` (names)
     merged (check_collisions: two that set the same thing differently are an error) and applied over
-    it, in order: their pod settings over its pod (apply_preset), their role over its role, their
-    scope after its scope. Raises ProfileError. A mount of the launch's
+    it, in order: their pod settings over its pod (apply_preset), their scope after its scope. Raises ProfileError. A mount of the launch's
     `project` isn't checked: the project is mounted anyway. The broker (guard=False, no presets)
-    doesn't mount anything: apod checks the mounts when it launches, and passes the presets' role
-    and scope to the broker as --role and --scope."""
+    doesn't mount anything: apod checks the mounts when it launches, and passes the presets'
+    scope to the broker as --scope."""
     name, pdir, f, home = locate(spec)
     old = old_files_in(pdir) if pdir else []  # the old files: a legacy profile folder's only
     warnings = []
@@ -583,10 +580,8 @@ def load(spec, project=None, guard=True, presets=()):
             if not (project and real(path) == real(project)):
                 check_mount(mode, path, pre["file"])
         apply_preset(p["pod"], pre)
-        if pre["role"]:
-            p["role"] = pre["role"]
         p["scope"] += [s for s in pre["scope"] if s not in p["scope"]]
-        p["presets"].append({k: pre[k] for k in ("name", "file", "description", "role", "scope")})
+        p["presets"].append({k: pre[k] for k in ("name", "file", "description", "scope")})
     return p
 
 
@@ -677,7 +672,7 @@ def presets_main(argv):
             print(f"{n:<20} invalid: {e}")
             continue
         q = pre["pod"]
-        sets = [f"role {pre['role']}"] if pre["role"] else []
+        sets = []
         sets += [f"scope {' '.join(pre['scope'])}"] if pre["scope"] else []
         sets += [f"image {q['image']}"] if q["image"] else []
         sets += [f"network {q['network']}"] if q["network"] else []

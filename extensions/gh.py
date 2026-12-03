@@ -330,9 +330,9 @@ GH_NAME = re.compile(r"[a-z0-9_.-]+")
 
 
 def search_targets(kind, flags, pos, login):
-    """What a gh search of KIND reaches: ("gh-search-in", "KIND R") for each repository or owner
+    """What a gh search of KIND reaches: ("gh-search-in", R) for each repository or owner
     it's limited to, by --repo and --owner or by repo:, org: and user: terms in its query (GitHub
-    takes any of them, so each must be in scope); else ("gh-search", KIND), across GitHub. Also
+    takes any of them, so each must be in scope); else ("gh-search", "*"), across GitHub. Also
     across GitHub: a query that could reach past them (OR or NOT, in any letter case, or
     parentheses), and a repository or owner that isn't a plain name. An excluded term (-repo:R)
     limits nothing. --owner @me (and user:@me) is the account's login."""
@@ -343,7 +343,7 @@ def search_targets(kind, flags, pos, login):
         v = login if v == "@me" else v
         parts = v.split("/")
         if len(parts) == (2 if repo else 1) and all(GH_NAME.fullmatch(x) for x in parts):
-            within.append(("gh-search-in", f"{kind} {v}"))
+            within.append(("gh-search-in", v))
         else:
             across = True
     for r in optall(flags, "repo"):
@@ -363,7 +363,7 @@ def search_targets(kind, flags, pos, login):
                 add(x, q == "repo")
         elif q.endswith(tuple(SEARCH_WITHIN)):  # a form of those terms we don't know: not limited
             across = True
-    return [("gh-search", kind)] if across or not within else within
+    return [("gh-search", "*")] if across or not within else within
 
 
 def write_file(work, files, key, n):
@@ -428,6 +428,10 @@ def classify_gh(sess, argv, ctx, files, stdin, work):
                 raise BrokerError(f"--{f} needs the pod's git history, which the broker can't see: pass --title and --body")
         if opt(flags, "head") is None and ctx.get("branch"):
             flags.append(("head", ctx.get("head") or ctx["branch"]))
+    for f in ("add-project", "remove-project"):
+        # Projects named by title: checked as the repository owner's boards.
+        if cmd in ("issue edit", "pr edit") and has(flags, f) and base:
+            req.bind(f"{cmd} --{f}", [("gh-projects-of", base.split("/")[0])])
     if cmd == "issue transfer" and len(pos) > 1:
         req.targets.append(("gh", norm_repo(pos[1])))
     if group == "repo":
@@ -436,17 +440,17 @@ def classify_gh(sess, argv, ctx, files, stdin, work):
                 raise BrokerError("gh repo create needs a name (OWNER/NAME or NAME) here")
             owner, _, name = pos[0].rpartition("/")
             owner = (owner or login).lower()
-            req.targets.append(("gh", owner))
+            req.targets.append(("gh-owner", owner))
             req.created = f"{owner}/{name}".lower()
             flags = [(k, v) for k, v in flags if k not in ("clone", "remote", "source", "push")]
         elif sub == "list":
-            req.targets.append(("gh", (pos[0] if pos else login).lower()))
+            req.targets.append(("gh-owner", (pos[0] if pos else login).lower()))
         elif sub == "fork":
             src = norm_repo(pos[0]) if pos else base
             if not src:
                 raise BrokerError("no repository to fork: pass OWNER/REPO")
             dest = (opt(flags, "org") or login).lower()
-            req.targets += [("gh", src), ("gh-fork-into", dest)]
+            req.targets += [("gh", src), ("gh-owner", dest)]  # checked at where it forks into
             req.created = f"{dest}/{(opt(flags, 'fork-name') or src.split('/')[1]).lower()}"
             flags = [(k, v) for k, v in flags if k not in ("clone", "remote", "remote-name")]
             flags += [("clone", "false"), ("remote", "false")]
@@ -476,7 +480,8 @@ def classify_gh(sess, argv, ctx, files, stdin, work):
             src = (login if src in (None, "@me") else src).lower()
             req.targets.append(("gh-project", f"{src}/{number}"))
             tgt = opt(flags, "target-owner")
-            req.targets.append(("gh-projects-of", (login if tgt in (None, "@me") else tgt).lower()))
+            # Copying needs admin where the copy goes; the source board only needs to be in scope.
+            req.bind("project copy", [("gh-projects-of", (login if tgt in (None, "@me") else tgt).lower())])
         elif number:
             req.targets.append(("gh-project", f"{owner}/{number}"))
         if sub in ("link", "unlink") and repo_flag:
@@ -608,7 +613,7 @@ def classify_rest(req, method, path):
     if m and "%" in m.group(2):
         raise BrokerError("an encoded owner name in an API path isn't supported")
     if m:
-        req.targets.append(("gh", m.group(2).lower()))
+        req.targets.append(("gh-owner", m.group(2).lower()))
         req.actions = [f"api {method} /{m.group(1)}/{{owner}}{m.group(3) or ''}"]
         return req
     req.actions = [f"api {method} /{path}"]
@@ -798,6 +803,13 @@ def node_ids(v):
     return []
 
 
+def prefixed(req):
+    """The request's actions (and their bindings) as the broker knows them: "gh:pr create"."""
+    req.actions = ["gh:" + x for x in req.actions]
+    req.bound = {"gh:" + a: ts for a, ts in req.bound.items()}
+    return req
+
+
 def classify_graphql(sess, req, query, variables):
     try:
         ops = GqlParser(query).operations()
@@ -810,7 +822,9 @@ def classify_graphql(sess, req, query, variables):
         for name, args in fields:
             if name == "__typename":
                 continue
-            req.actions.append(f"graphql {optype} {name}")
+            action = f"graphql {optype} {name}"
+            req.actions.append(action)
+            before = len(req.targets)
             args = gql_resolve(args, variables)
             if name == "...":
                 req.targets.append(("unscoped", f"graphql {optype} with a top-level fragment"))
@@ -822,7 +836,7 @@ def classify_graphql(sess, req, query, variables):
                     req.targets.append(("unscoped", "graphql repository without a literal owner and name"))
             elif optype == "query" and name in ("organization", "user", "repositoryOwner"):
                 lg = args.get("login")
-                req.targets.append(("gh", lg.lower()) if isinstance(lg, str) else
+                req.targets.append(("gh-owner", lg.lower()) if isinstance(lg, str) else
                                    ("unscoped", f"graphql {name} without a literal login"))
             elif optype == "query" and name in ("node", "nodes"):
                 ids = node_ids(args)
@@ -831,6 +845,9 @@ def classify_graphql(sess, req, query, variables):
                 found = resolve_nodes(sess, node_ids(args))
                 # Only people (assignees, reviewers) or no ids at all: nothing says where it acts.
                 req.targets += found or [("unscoped", f"graphql mutation {name} (no node ids to scope it)")]
+            # Each field's action is checked against that field's targets only.
+            req.bound.setdefault(action, [])
+            req.bound[action] += [tuple(t) for t in req.targets[before:] if tuple(t) not in req.bound[action]]
     if not req.actions:
         req.actions = ["graphql (empty)"]
 
@@ -861,7 +878,7 @@ def node_target(n):
     if proj and proj.get("number") is not None:
         return ("gh-project", f"{(proj.get('owner') or {}).get('login', '?')}/{proj['number']}".lower())
     if t == "Organization":
-        return ("gh", n["login"].lower())
+        return ("gh-owner", n["login"].lower())
     if t in ("User", "Bot"):
         return ("people", n["login"].lower())  # a person referenced (assignee, reviewer): no scope
     return None
@@ -976,7 +993,7 @@ def handle_gh(h, sess, method):
             code = run_gh(sess, req, tty, out, work)
             out.send({"t": "exit", "code": code})
             return
-        req.actions = ["gh:" + x for x in req.actions]
+        prefixed(req)
         ok, ev = check(sess, req, lambda ev: out.msg(waiting_msg(req, ev)))
         if not ok:
             out.msg(rejected_msg(req, ev))
@@ -1030,10 +1047,6 @@ class GhProvider(Provider):
 
     needs_target = False  # gh repo create, gh search...: on in a folder without a GitHub remote too
 
-    def targets(self, cfg, reg):
-        """The project's GitHub remotes."""
-        return [("gh", r) for r in (github_repo(u) for u in reg.get("remotes", [])) if r]
-
     def configure(self, sess, cfg, reg, out):
         # The GitHub account is always named: never your active host login by default, which
         # would have a pod act as you.
@@ -1053,68 +1066,158 @@ class GhProvider(Provider):
             out["warnings"].append(f"gh and GitHub remotes are off for this pod: {e}")
             return False
         sess.cfg["gh"] = {"user": user, "login": login}
-        for url in reg.get("remotes", []):
-            r = github_repo(url)
-            if r:
-                sess.add_scope(("gh", r))
+        for r in dict.fromkeys(github_repo(u) for u in reg.get("remotes", [])):
+            if r and not sess.in_scope(("gh", r)):
+                out["warnings"].append(f"the project's remote github.com/{r} isn't in scope (gh alone covers origin and "
+                                       f"its forks): add --scope gh:{r} to work with it")
         out["mounts"].append([str(SHIM), "/usr/local/bin/gh", "ro"])
         out["context"].append(
             f"gh is a shim: commands run on the host as GitHub user {login}. gh auth token and "
             f"pr create --fill (pass --title and --body) are unavailable; gh repo clone and gh pr checkout "
-            f"run locally through git. Lists across an owner (gh repo list X) need X itself in scope, and so "
-            f"do searches with --owner X unless all of X's repositories are (X/*). Searches across GitHub "
-            f"(without --repo, --owner or repo:, org: or user: terms, or with OR, NOT or parentheses) need a "
-            f"gh-search: entry, which also allows its kind of search with any --repo or --owner; without "
-            f"one, narrow them with --repo OWNER/REPO and leave out OR and NOT."
-            + (f" In scope: searches across GitHub for {', '.join(sess.entries('gh-search'))}."
-               if sess.entries("gh-search") else ""))
+            f"run locally through git. Searches go where gh reads (--repo R, or --owner O with gh:O in scope) "
+            f"or where a gh-search: entry says; across GitHub (without --repo, --owner or repo:, org: or user: "
+            f"terms, or with OR, NOT or parentheses) they need gh-search:*: without it, narrow them with --repo "
+            f"OWNER/REPO and leave out OR and NOT.")
         return True
 
 
 provider(GhProvider())
 
 
-def _gh_owner_entries(sess):
-    return [p.lower() for p in sess.entries("gh") if "/" not in p]
+def _owner_level(sess, v):
+    """gh-owner:OWNER is read with gh:OWNER (every repository of OWNER) at read or above: listing
+    repositories you can read all of tells nothing more."""
+    return "read" if sess.at_least(("gh", f"{v}/*"), "read") else None
 
 
-def _search_in(v):
-    """A gh-search-in target's value "KIND R" (or "KIND O") -> (KIND, R)."""
-    kind, _, t = v.partition(" ")
-    return kind, t
+def _projects_of_level(sess, v):
+    """gh-projects-of:OWNER (project list, where project copy copies to): the level of the
+    gh-project entry for all of OWNER's boards; read with any one of its boards, or gh-owner:OWNER."""
+    lv = sess.level_of(("gh-project", f"{v}/*"))
+    if lv is None and (any(p.lower().split("/")[0] == v for p in sess.entries("gh-project"))
+                       or sess.in_scope(("gh-owner", v))):
+        lv = "read"
+    return lv
 
 
-def _gh_search_in(sess, v):
-    """A gh search limited to repository R or owner O (see search_targets): in scope with a
-    gh-search:KIND entry, since it narrows a search across GitHub; else when R is, or, for O,
-    when O itself is (gh:O) or every repository of O is (gh:O/*), as it finds only those."""
-    kind, t = _search_in(v)
-    if sess.in_scope(("gh-search", kind)) or sess.in_scope(("gh", t)):
-        return True
-    owners = [o for o, _, r in (p.rpartition("/") for p in sess.entries("gh")) if r == "*"]
-    return "/" not in t and any(fnmatch.fnmatchcase(t, o) for o in owners)
+def _search_covers(entry, v):
+    """gh-search:* covers everything; gh-search:OWNER, OWNER's repositories; gh-search:O/R, that one."""
+    e, v = entry.lower(), v.lower()
+    return fnmatch.fnmatchcase(v, e) or ("/" in v and "/" not in e and fnmatch.fnmatchcase(v.split("/")[0], e))
 
 
-# gh:OWNER/REPO is a repository (patterns too: gh:OWNER/*); gh:OWNER is the owner itself
-# (owner-level reads, its project list, creating repositories there).
-scope_kind("gh", provider="gh", parse=lambda v: v.strip().lower().removesuffix(".git"), remote=github_repo,
-           old=("repo", "owner"), bare=True,  # earlier forms: repo:, owner:, and OWNER/REPO alone
-           help="gh:OWNER/REPO (gh:OWNER/* for every repository of OWNER, and gh search --owner OWNER), "
-                "gh:OWNER (the owner itself)")
-scope_kind("gh-project", provider="gh", parse=lambda v: v.strip().lower(), old=("project",),
-           help="gh-project:OWNER/NUMBER (gh-project:OWNER/* for all of OWNER's projects)")
-scope_kind("gh-search", provider="gh", parse=lambda v: "*" if v.strip().lower() == "all" else v.strip().lower(),
-           label=lambda v: f"gh-search:{v} (gh search {v} across GitHub)",
-           help="gh-search:prs (gh search prs across GitHub, as the account sees it, and with any --repo or "
-                "--owner; also issues, code, commits, repos; gh-search:all for every one)")
+def _search_in_level(sess, v):
+    """A search limited to repository R or owner O: in scope with a gh-search entry that covers
+    it, or where gh reads (gh:R, or for O, gh:O for all of O's repositories, at read or above)."""
+    if any(_search_covers(p, v) for p in sess.entries("gh-search")):
+        return "none"
+    return "none" if sess.at_least(("gh", v if "/" in v else f"{v}/*"), "read") else None
+
+
+def _repo_value(v):
+    """gh:OWNER/REPO as written -> as stored; gh:OWNER is every repository of OWNER (OWNER/*)."""
+    v = v.strip().lower().removesuffix(".git")
+    return v if "/" in v else f"{v}/*"
+
+
+def _project_value(v):
+    v = v.strip().lower()
+    return v if "/" in v else f"{v}/*"
+
+
+def project_repos(cfg, reg):
+    """gh alone: the repository the project's origin remote names and its forks among the
+    project's remotes (the same fork network, asked of GitHub); without an origin on GitHub,
+    every GitHub remote of the project."""
+    repos = list(dict.fromkeys(r for r in (github_repo(u) for u in reg.get("remotes", [])) if r))
+    origin = github_repo(reg.get("origin") or "")
+    if not origin:
+        return repos
+    others = [r for r in repos if r != origin]
+    if not others:
+        return [origin]
+    user = reg.get("gh_user") or cfg.get("user", "")
+
+    def network(r):
+        try:
+            p = subprocess.run([gh_bin(), "api", f"repos/{r}", "--jq", ".source.full_name // .full_name"],
+                               capture_output=True, text=True, timeout=30, env=gh_env(token_for(user)),
+                               cwd=BDIR / "home", stdin=subprocess.DEVNULL)
+        except (subprocess.TimeoutExpired, BrokerError, OSError):
+            return None
+        return p.stdout.strip().lower() or None if p.returncode == 0 else None
+
+    root = network(origin)
+    return [origin] + [r for r in others if root and network(r) == root]
+
+
+def _own_login(cfg, reg):
+    """gh-owner alone: the account the pod acts as."""
+    user = reg.get("gh_user") or cfg.get("user", "")
+    return [user.lower()] if user else []
+
+
+READ = ["pr list", "pr view", "pr diff", "pr checks", "pr status", "issue list", "issue view", "issue status",
+        "run list", "run view", "run watch", "workflow list", "workflow view", "repo view", "label list",
+        "release list", "release view", "cache list", "ruleset list", "ruleset view",
+        "repo gitignore *", "repo license *", "api GET /repos/{repo}", "api GET /repos/{repo}/*",
+        "api GET /rate_limit", "graphql query repository", "graphql query rateLimit", "graphql query node",
+        "graphql query nodes"]
+TRIAGE = ["issue create", "issue comment", "issue edit", "issue close", "issue reopen", "pr comment",
+          "label create", "label edit", "api POST /repos/{repo}/issues/*/comments",
+          "api PATCH /repos/{repo}/issues/comments/*", "graphql mutation addComment", "graphql mutation updateIssue",
+          "graphql mutation addLabelsToLabelable", "graphql mutation removeLabelsFromLabelable"]
+WRITE = ["pr create", "pr edit", "pr ready", "api POST /repos/{repo}/pulls/*/comments",
+         "api POST /repos/{repo}/pulls/*/comments/*/replies", "graphql mutation addPullRequestReviewComment",
+         "graphql mutation addPullRequestReviewThread", "graphql mutation addPullRequestReviewThreadReply",
+         "graphql mutation resolveReviewThread"]
+MAINTAIN = ["pr merge", "pr review", "pr close", "pr reopen", "pr update-branch", "run rerun", "run cancel",
+            "workflow run", "graphql mutation mergePullRequest", "graphql mutation addPullRequestReview",
+            "graphql mutation submitPullRequestReview"]
+PROJECT_READ = ["project list", "project view", "project item-list", "project field-list", "graphql query node",
+                "graphql query nodes"]
+PROJECT_WRITE = ["project item-add", "project item-edit", "project item-archive", "project item-create",
+                 "issue edit --add-project", "issue edit --remove-project", "pr edit --add-project",
+                 "pr edit --remove-project", "graphql mutation addProjectV2ItemById",
+                 "graphql mutation updateProjectV2ItemFieldValue", "graphql mutation updateProjectV2ItemPosition",
+                 "graphql mutation clearProjectV2ItemFieldValue", "graphql mutation archiveProjectV2Item",
+                 "graphql mutation addProjectV2DraftIssue"]
+PROJECT_ADMIN = ["project field-create", "project mark-template", "project copy", "project link",
+                 "graphql mutation createProjectV2Field", "graphql mutation updateProjectV2Field"]
+
+
+def _gh(acts):
+    return ["gh:" + a for a in acts]
+
+
+scope_kind("gh", provider="gh", parse=_repo_value, remote=github_repo,
+           levels=[("read", "read code, PRs, issues and CI", _gh(READ)),
+                   ("triage", "create, comment on, edit and close issues; labels", _gh(TRIAGE)),
+                   ("write", "open and edit PRs, push branches, sign commits", _gh(WRITE)),
+                   ("maintain", "merge and review PRs, CI runs, push the default branch and tags", _gh(MAINTAIN))],
+           default="write", project=project_repos, implied=lambda cfg: True,
+           help="gh:OWNER/REPO, gh:OWNER (every repository of OWNER); gh alone: the project's origin and its forks")
+scope_kind("gh-owner", provider="gh", parse=lambda v: v.strip().lower(),
+           levels=[("read", "list its repositories, read its profile",
+                    _gh(["repo list", "graphql query organization", "graphql query user",
+                         "graphql query repositoryOwner"])),
+                   ("create", "create repositories in it, fork into it", _gh(["repo create", "repo fork"]))],
+           default="read", level=_owner_level, project=_own_login, implied=lambda cfg: True,
+           help="gh-owner:OWNER (the user or organization itself); gh-owner alone: the pod's own account")
+scope_kind("gh-project", provider="gh", parse=_project_value,
+           levels=[("read", "read boards and their items", _gh(PROJECT_READ)),
+                   ("write", "add, edit and archive items", _gh(PROJECT_WRITE)),
+                   ("admin", "fields, templates, copies and links", _gh(PROJECT_ADMIN))],
+           default="read",
+           help="gh-project:OWNER/NUMBER, gh-project:OWNER (all of OWNER's boards)")
+scope_kind("gh-search", provider="gh", parse=lambda v: v.strip().lower().removesuffix(".git"), covers=_search_covers,
+           actions=_gh(["search issues", "search prs", "search code", "search commits", "search repos"]),
+           project=project_repos,
+           label=lambda v: "gh-search:* (gh search across GitHub)" if v == "*" else f"gh-search:{v}",
+           help="gh-search:OWNER, gh-search:OWNER/REPO, gh-search:* (across GitHub, and queries with OR, NOT "
+                "or parentheses); gh-search alone: the project's repositories")
 # Target kinds that are checked against those entries, not written in the scope themselves.
-scope_kind("gh-projects-of", provider="gh", entry=False,
-           match=lambda sess, v: v in _gh_owner_entries(sess) or any(
-               p.lower().split("/")[0] == v for p in sess.entries("gh-project")),
-           grant=lambda v: ("gh-project", f"{v}/*"), label=lambda v: f"gh-project:{v}/*")
-scope_kind("gh-search-in", provider="gh", entry=False, match=_gh_search_in,
-           grant=lambda v: ("gh", _search_in(v)[1]),
-           label=lambda v: "gh:{1} (or gh-search:{0})".format(*_search_in(v)))
-scope_kind("gh-fork-into", provider="gh", entry=False,
-           match=lambda sess, v: v == gh_login_of(sess).lower() or v in _gh_owner_entries(sess),
-           grant=lambda v: ("gh", v), label=lambda v: f"gh:{v} (fork into)")
+scope_kind("gh-projects-of", provider="gh", entry=False, levels_of="gh-project", level=_projects_of_level,
+           grant=lambda v: ("gh-project", f"{v}/*"), label=lambda v: f"gh-project:{v}")
+scope_kind("gh-search-in", provider="gh", entry=False, levels_of="gh-search", level=_search_in_level,
+           grant=lambda v: ("gh-search", v), label=lambda v: f"gh-search:{v} (or gh:{v} at read)")

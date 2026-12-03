@@ -8,13 +8,13 @@
 # profiles in the old files are read as before (apod migrate converts them). apod-broker profile
 # reads them all: see broker/profiles.py. A preset (-p, presets/NAME.toml in the config folder) is
 # a kind of job any profile can launch with: pod settings (image, mounts, network, volumes,
-# environment), and a role and scope for the broker, as --role and --scope give.
+# environment), and a scope for the broker, as --scope gives.
 set -euo pipefail
 
 usage() {
   echo "usage: apod <profile> [-a claude|opencode|bash] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]" >&2
   echo "       apod new [profile] | migrate [profile|--all] | migrate --layout [profile] | resume [--list|--latest|--claude] [launch options] [dir] | history | ps | profiles | presets | token <profile> [--rm] | google-auth <profile>" >&2
-  echo "       apod broker [ui]|log [-f] [-n N]|pending|allow ID [--session|--role]|deny ID|sessions|roles|grants|scopes|keys|restart|stop" >&2
+  echo "       apod broker [ui]|log [-f] [-n N]|pending|allow ID [--session|--profile]|deny ID|sessions|roles|grants|scopes [KIND]|keys|restart|stop" >&2
   echo "       apod selinux [install|remove|status]" >&2
   exit 2
 }
@@ -434,11 +434,11 @@ case ${1:-} in
     scope=()
     if [ -n "$broker" ]; then
       section "Scope"
-      note "The scope is where: the launch folder's remotes are in it already; add more here."
+      note "The scope is where, and at which level: the launch folder's origin (and its forks) is in it already."
       # Not ssh (the hosts above are its scope) nor git-local (the launch folder is in already).
       kinds=$(python3 "$apoddir/apod-broker" scopes 2>/dev/null | sed -n 's/^\([a-z][a-z0-9-]*\): .*/\1/p' |
         grep -vx 'ssh\|git-local' | paste -sd ' ')
-      note "Kinds: $kinds (e.g. gh:ORG/* for every repository of ORG); ssh hosts are the ones above."
+      note "Kinds: $kinds (e.g. gh:ORG:read for every repository of ORG, read-only); ssh hosts are the ones above."
       while :; do
         s=""; ask s "More scope, separated by spaces or commas (empty: none):"
         read -ra scope <<< "${s//,/ }"; bad=
@@ -513,7 +513,7 @@ case ${1:-} in
       echo "  # (Settings > SSH and GPG keys > New SSH key, type Signing)" >&2
     fi
     echo "  cd ~/src/some-repo && apod $name" >&2
-    [ -z "$broker" ] || echo "  apod broker                            # in another terminal: approve what's outside the role" >&2
+    [ -z "$broker" ] || echo "  apod broker                            # in another terminal: approve what the scope's levels don't allow" >&2
     exit ;;
   profiles)
     # token: the GitHub token the profile launches with (its own podman secret gh-<profile>, or
@@ -529,7 +529,7 @@ case ${1:-} in
       if podman secret exists "gh-$src" < /dev/null; then t=$([ "$src" = "$p" ] && echo set || echo "gh-$src"); fi
       [ -f "$phome/.config/google-docs-mcp/token.json" ] && g=yes
       if [ "$(jq -r .broker <<< "$pj")" = true ]; then
-        b=$(jq -r '.role // "reader"' <<< "$pj")
+        b=$(jq -r '.role // "-"' <<< "$pj")
         [ "$t" = - ] || t="unused"
       elif [ "$t" != - ]; then used+=("gh-$src"); fi
       printf '%-24s token: %-12s google: %-4s broker: %s\n' "$p" "$t" "$g" "$b"
@@ -551,11 +551,11 @@ image=
 proj=
 climounts=()  # "mode path" entries from --ro/--rw, for this run only
 connectors=() # claude.ai connector groups enabled for this run (-c)
-role=      # broker role for this run (--role), else a preset's, else the profile's, else reader
+role=      # broker role for this run (--role: its default levels), else the profile's
 nobroker=  # --no-broker: no broker for this run, even with a broker.toml
 ghuser=    # --gh-user: the host gh account the broker acts as for this run, over [gh] user
 scopes=()     # extra broker scope for this run (--scope)
-presets=()    # presets for this run (-p), merged (a collision is an error) over the profile's [pod], role and scope
+presets=()    # presets for this run (-p), merged (a collision is an error) over the profile's [pod] and scope
 recopts=("$profile")  # profile and options of this launch, for the history and apod resume
 while [ $# -gt 0 ]; do
   case $1 in
@@ -614,21 +614,18 @@ while IFS=$'\t' read -r vname vpath; do
 done < <(pget '.pod.volumes | to_entries[] | [.key, .value] | @tsv')
 
 # Broker: when the profile uses it (broker = true, the default of a profile.toml; an old profile
-# with a broker.toml), or --role, --scope or --gh-user is given, or a preset sets a role or a
-# scope; --no-broker turns it off. The role comes from --role, else the preset's that sets
-# one (two that differ collide, so there is one), else the profile's, else reader. The presets' scope adds to the profile's, as --scope does:
-# the broker reads the profile's file, not the presets, so theirs go to it as --role and --scope.
+# with a broker.toml), or --role, --scope or --gh-user is given, or a preset sets a scope;
+# --no-broker turns it off. The presets' scope adds to the profile's, as --scope does: the broker
+# reads the profile's file, not the presets, so theirs go to it as --scope.
 usebroker=
 [ "$role" = none ] && { role=; nobroker=1; }  # the old way to say --no-broker
-prole=$(pget '[.presets[].role | values] | last // empty')
 pscopes=()
 while IFS= read -r -d '' s; do pscopes+=("$s"); done < <(plist '.presets[].scope[] | "\(.)\u0000"')
 if [ -n "$nobroker" ]; then
   [ ${#scopes[@]} -eq 0 ] && [ -z "$role" ] && [ -z "$ghuser" ] || { echo "apod: --role, --scope and --gh-user need the broker, which --no-broker turns off" >&2; exit 2; }
-  [ -z "$prole" ] && [ ${#pscopes[@]} -eq 0 ] || {
-    echo "apod: preset $(pget '[.presets[] | select(.role or (.scope | length > 0)) | .name] | join(",")') sets a role or a scope, which need the broker, which --no-broker turns off" >&2; exit 2; }
+  [ ${#pscopes[@]} -eq 0 ] || {
+    echo "apod: preset $(pget '[.presets[] | select(.scope | length > 0) | .name] | join(",")') sets a scope, which needs the broker, which --no-broker turns off" >&2; exit 2; }
 else
-  [ -n "$role" ] || role=$prole
   scopes+=("${pscopes[@]}")
   if [ -n "$role" ] || [ ${#scopes[@]} -gt 0 ] || [ -n "$ghuser" ] || [ "$(pget .broker)" = true ]; then usebroker=1; fi
 fi
@@ -907,6 +904,8 @@ if [ -n "$usebroker" ]; then
   fi
   for s in "${scopes[@]}"; do regargs+=(--scope "$s"); done
   while read -r _ url; do regargs+=(--remote "$url"); done < <(git -C "$proj" config --get-regexp '^remote\..*\.(url|pushurl)$' 2>/dev/null || true)
+  # gh alone (the project entry) is origin's repository and its forks.
+  if origin=$(git -C "$proj" config --get remote.origin.url 2>/dev/null); then regargs+=(--origin "$origin"); fi
   bsid=${regargs[1]}
   binfo=$(python3 "$apoddir/apod-broker" register "${regargs[@]}") || exit 2
   bproviders=" $(jq -r '.providers | join(" ")' <<< "$binfo") "
