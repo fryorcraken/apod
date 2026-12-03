@@ -53,8 +53,8 @@ deny = ["github:push force"]
   profile's, kind by kind; two presets with different levels for one kind collide, like two
   images do. `--role NAME` replaces all of them for the launch.
 - `maintain` (on `gh:` and `rad:`) can't be a default: `default_level = { gh = "maintain" }` is an
-  error that names the entries to write instead. Merging, tags, ref deletions and Radicle
-  default-branch pushes always name their repositories.
+  error that names the entries to write instead. Merging, default-branch pushes, tags and ref
+  deletions always name their repositories.
 - Presets gain `allow` and `deny` (today they can't have them), added to the profile's. A preset's
   `role` needs them to translate exactly (maintainer, ops), and they are about *what*, not *who*.
 
@@ -97,12 +97,12 @@ action applies to whichever form its target has (`repo create` targets `gh:OWNER
     `run cancel`, `workflow run`, `graphql mutation mergePullRequest`,
     `graphql mutation addPullRequestReview`, `graphql mutation submitPullRequestReview`.
   - gh, on `gh:OWNER`: `repo create`; `repo fork` (on the owner it forks into).
-  - github: `push tag`, `push delete`.
+  - github: `push default-branch`, `push tag`, `push delete`.
 
-In no level, so behind approval or `allow`, as today: `github:push default-branch`,
-`github:push other-ref`, `gh:pr merge --admin`, `gh:repo create --public`, and the gh commands no
-role has (`repo edit`, `repo delete`, `secret`, `variable`, `release create`, `gist`, ...). No
-`admin`: repository settings and deletions stay behind approval.
+In no level, so behind approval or `allow`, as today: `github:push other-ref`,
+`gh:pr merge --admin`, `gh:repo create --public`, and the gh commands no role has (`repo edit`,
+`repo delete`, `secret`, `variable`, `release create`, `gist`, ...). No `admin`: repository
+settings and deletions stay behind approval.
 
 ### `gh-project:` (owner: gh)
 
@@ -236,10 +236,10 @@ Keep GitHub's names (`read`, `triage`, `write`, `maintain`), and document how ap
 
 - apod's `write` never merges, never pushes the default branch, never pushes tags or deletes refs
   (GitHub's `write` does all of these). It's today's `dev`.
-- apod's `maintain` merges through pull requests, with their checks and branch protection; it
-  never pushes the default branch directly (`github:push default-branch` is in no level). On
-  Radicle there is no merge: a delegate lands a patch by pushing the default branch, so
-  `rad:maintain` has it.
+- apod's `maintain` pushes the default branch, on GitHub as on Radicle. A maintainer who doesn't
+  use GitHub's web UI lands work that way, and on Radicle it is the only way (a delegate lands a
+  patch by pushing the default branch). To make merges go through pull requests, protect the
+  branch on GitHub: apod doesn't second-guess the forge.
 - No `admin`.
 
 Users already know what the names roughly mean; new names would need learning for little. The
@@ -291,7 +291,7 @@ default_level = { gh = "write", rad = "write", git-local = "sign" }
 | ------------ | -------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `reader`     | gh read, rad read                            |                                                                                       |
 | `dev`        | gh write, rad write, git-local sign          |                                                                                       |
-| `maintainer` | gh write, rad write, git-local sign          | everything in `gh:maintain` and `rad:maintain` but `rad:push default-branch`          |
+| `maintainer` | gh write, rad write, git-local sign          | everything in `gh:maintain` and `rad:maintain`                                        |
 | `pm`         | gh triage, gh-project admin, rad read        |                                                                                       |
 | `ops`        | gh none, rad none, ssh login, git-local sign | `github:fetch`, `github:fetch public`, `rad:fetch`, `git-sign:commit`, `git-sign:tag` |
 
@@ -299,9 +299,10 @@ default_level = { gh = "write", rad = "write", git-local = "sign" }
 `gh:pr update-branch`, `gh:run rerun`, `gh:run cancel`, `gh:workflow run`, `gh:repo fork`,
 `gh:repo create`, `gh:graphql mutation mergePullRequest`,
 `gh:graphql mutation addPullRequestReview`, `gh:graphql mutation submitPullRequestReview`,
-`github:push tag`,
-`github:push delete`, `rad:push tag`, `rad:push delete`: today's `maintainer` on every
-repository in scope, unchanged. New setups write `=maintain` on the repositories instead.
+`github:push default-branch`, `github:push tag`, `github:push delete`,
+`rad:push default-branch`, `rad:push tag`, `rad:push delete`: today's `maintainer` on every
+repository in scope, plus default-branch pushes (below). New setups write `=maintain` on the
+repositories instead.
 
 `pm` is `gh-project:admin`, not `write`: it has `field-create`, `mark-template`, `copy` and
 `link` today. `ops` keeps its "nothing on GitHub beyond fetching" with `none` and `allow`.
@@ -314,6 +315,8 @@ today, the bundles allow these on top, and nothing less:
   and, for `reader` and `pm`, `git-local:` sign (local-only repositories). These need an entry the
   user wrote, or the project folder for `git-local:`.
 - `reader`: `graphql query organization`, `user`, `repositoryOwner` (on `gh:OWNER` entries).
+- `maintainer`: `github:push default-branch` and `rad:push default-branch` (see "What the names
+  promise").
 - `dev`, `maintainer`: `triage`'s `issue edit`, `issue close`, `issue reopen`, `label create`,
   `label edit` and the `updateIssue` and label mutations, and the owner queries above.
 - `pm`: `pr comment` (it had `addComment` already, which comments on PRs too), `label edit`.
@@ -386,7 +389,8 @@ new `profiles` key is copied with it.
   role approvals while there are any.
 - **`apod broker extensions NAME`**: "What each role allows" becomes "Levels" (the levels of the
   kinds it owns, with all their actions) and "Its actions in other kinds' levels" (github: `gh`
-  read: fetch, fetch public; write: push branch, push force; maintain: push tag, push delete).
+  read: fetch, fetch public; write: push branch, push force; maintain: push default-branch,
+  push tag, push delete).
 - **`gh auth status`** and the agent's context (`Session.describe()`, which `register` sends as
   the context's head; apod's own `context+=` lines don't mention the role and don't change):
 
