@@ -1459,7 +1459,7 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (1, ""))
         FakeAPI.seen.clear()
         tls, f = self.gh_api_tls(sess)
-        # REST in scope and role: sent on with the account's token, not the placeholder.
+        # REST in scope, at a level that allows it: sent on with the account's token, not the placeholder.
         st, out = self.gh_api_call(tls, f, "GET", "/repos/acme/widget/pulls?head=acme:feature&state=open&per_page=1")
         self.assertEqual((st, out["path"]), (200, "/repos/acme/widget/pulls?head=acme:feature&state=open&per_page=1"))
         self.assertEqual(FakeAPI.seen[-1]["auth"], "Bearer tok-agentbot")
@@ -1469,7 +1469,7 @@ class BrokerTest(unittest.TestCase):
         st, out = self.gh_api_call(tls, f, "POST", "/graphql", {"query": q})
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(FakeAPI.seen[-1]["body"])["query"], q)
-        # Out of scope, or beyond the role: refused at once (no waiting for approval), never sent.
+        # Out of scope, or beyond its level: refused at once (no waiting for approval), never sent.
         n = len(FakeAPI.seen)
         t0 = time.time()
         st, out = self.gh_api_call(tls, f, "GET", "/repos/other/thing/pulls")
@@ -1477,7 +1477,7 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("out of this session's scope: gh:other/thing", out["message"])
         st, out = self.gh_api_call(tls, f, "DELETE", "/repos/acme/widget")
         self.assertEqual(st, 403)
-        self.assertIn("not allowed for role dev", out["message"])
+        self.assertIn("not allowed by any level of what it acts on: gh:api DELETE /repos/{repo}", out["message"])
         st, out = self.gh_api_call(tls, f, "POST", "/graphql", {"query": 'mutation { deleteRepository(input:{}) { clientMutationId } }'})
         self.assertEqual(st, 403)
         self.assertLess(time.time() - t0, 3)  # APOD_BROKER_ASK_TIMEOUT is 4
