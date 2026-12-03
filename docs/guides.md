@@ -1,7 +1,7 @@
 # apod guides
 
 How to set up each part of apod. The [README](../README.md) has the quick start and the
-concepts (profile, role, scope); the [reference](reference.md) lists every command, file, key and
+concepts (profile, scope, levels); the [reference](reference.md) lists every command, file, key and
 variable.
 
 - [The broker](#the-broker)
@@ -12,7 +12,7 @@ variable.
 - [SSH](#ssh)
 - [Notifications](#notifications)
 - [Pasting images](#pasting-images)
-- [Roles and scope](#roles-and-scope)
+- [Scope and levels](#scope-and-levels)
 - [Approving requests](#approving-requests)
 - [Without the broker: tokens](#without-the-broker-tokens)
 - [Migrating to profile.toml](#migrating-to-profiletoml)
@@ -29,8 +29,8 @@ variable.
 
 The broker is the recommended way to give a pod GitHub, Radicle, signing and ssh. The pod holds
 no credentials. A broker on the host, `apod-broker`, acts for it through a socket directory
-mounted at `/run/apod-broker`, and checks every request against the pod's role (what it may do)
-and scope (where). Anything else waits for your approval.
+mounted at `/run/apod-broker`, and checks every request against the pod's scope: where it may
+act, and at which level (what it may do there). Anything else waits for your approval.
 
 A pod uses the broker when its profile says so (`broker = true` in `profile.toml`, the default there; `broker = false` for a profile that uses a GitHub token instead), or when the launch passes `--role`,
 `--scope` or `--gh-user`. `--no-broker` turns it off for a run. The broker starts with the first
@@ -41,7 +41,7 @@ before you update apod runs the old code until `apod broker restart`.
 `apod new` writes a profile for you: it asks for the role first, then the GitHub account, the
 git identity (offering the account's noreply address), a signing key (or creates one), ssh
 hosts, Radicle, notifications, pasting images, more scope, extra mounts and an image, offering to
-add to the role what it lacks for what you set up (`allow`, for that profile only), shows the
+allow what the role's levels lack for what you set up (`allow`, for that profile only), shows the
 `profile.toml` it would write, and writes nothing until you confirm. The guides below say what each part does;
 edit the file afterwards for the rest.
 
@@ -73,24 +73,24 @@ anything for a pod is decided at each launch, by the same rules for every extens
    `ssh`, a Radicle repository for `rad`, a git repository as the folder for `git-sign`). `gh`
    is the exception, since it acts on what isn't known up front (`gh repo create`, `gh search`)
    and asks for anything out of scope.
-4. Its keys are asked for at launch only when the role allows something that uses them: a
-   `reader` isn't asked for the signing key or the Radicle key, nor a `dev` for the ssh key.
-   If you approve such a request anyway, `apod broker keys` loads the key, then retry it.
+4. Its keys are asked for at launch only when an entry's level (or the profile's `allow`)
+   allows something that uses them: with `gh` and `rad` at `read`, the signing key and the
+   Radicle key aren't asked for, nor the ssh key with every host at `connect`. If you approve
+   such a request anyway, `apod broker keys` loads the key, then retry it.
 
 At startup, the agent is told which extensions are off for its pod, and why.
 What each one counts as an action and a target is under
 [How requests are classified](reference.md#how-requests-are-classified). On the host, `apod
 broker extensions` lists the extensions the broker loaded, yours included, and `apod broker
-extensions NAME` shows one's guide (its section here), what each role allows of it, what's never
-allowed, and its scope kinds. To write your own, or replace one, see
+extensions NAME` shows one's guide (its section here), its levels (and its actions in other
+kinds' levels), what's never allowed, and its scope kinds. To write your own, or replace one, see
 [EXTENSIONS.md](../EXTENSIONS.md).
 
 A full `profile.toml` ([reference](reference.md#profiletoml) for every key):
 
 ```toml
 # ~/.config/apod/profiles/work.toml
-role = "dev"
-scope = ["gh:fryorcraken/*", "gh-project:fryorcraken/1"]   # plus the project's GitHub and Radicle remotes
+scope = ["gh:fryorcraken:read", "gh-project:fryorcraken/1:write"]   # plus the project's own repository, at write
 
 [pod]
 image = "apod"
@@ -110,20 +110,21 @@ key = "~/.ssh/id_apod_broker_sign"
 key = "~/.ssh/id_apod_broker"
 ```
 
-with the hosts in its `scope`, next to the rest: `scope = ["gh:fryorcraken/*", "ssh:devbox", "ssh:root@nas"]`
+with the hosts in its `scope`, next to the rest: `scope = ["gh:fryorcraken:read", "ssh:devbox:login", "ssh:root@nas"]`
 (before the first table).
 
 ```sh
-apod work ~/src/org/repo                                        # as profile.toml says
-apod work --role maintainer --scope 'gh:fryorcraken/*' ~/src/org/repo
-apod broker                                                     # approve requests in a terminal UI
+apod work ~/src/org/repo                                           # as profile.toml says
+apod work --role maintainer --scope gh:fryorcraken ~/src/org/repo  # entries without a level at maintain
+apod broker                                                        # approve requests in a terminal UI
 ```
 
 **Settings for every profile.** `~/.config/apod/config.toml` takes the same tables (`[ssh]`,
 `[git-sign]`, `[rad]`, `[notify]`, your extensions'), for every profile that uses the broker. A
-profile's `profile.toml` overrides them key by key within each table. `role` and `scope` are
-ignored there, with a warning: what a pod may do comes only from its profile and its launch. The
-global file alone doesn't switch a token profile to the broker.
+profile's `profile.toml` overrides them key by key within each table, `default_level` included
+([defaults](#defaults)). `role` and `scope` are ignored there, with a warning: what a pod
+may do comes only from its profile and its launch. The global file alone doesn't switch a token
+profile to the broker.
 
 ```toml
 # ~/.config/apod/config.toml
@@ -135,8 +136,8 @@ key = "~/.ssh/id_apod_broker_sign"
 
 **Keys** (ssh, signing, and Radicle's) live in the broker's own ssh-agent, never in the pod. At
 launch, apod loads the ones it doesn't hold yet, of the extensions on for the pod and only when
-the role allows something that uses them, with `ssh-add`, which asks for their passphrases
-(an empty line skips a key: the pod starts, and the requests that need it fail); they expire after the key TTL (default `4h`; see below). After a broker restart, or before launching,
+the pod's levels (or `allow`) allow something that uses them, with `ssh-add`, which asks for
+their passphrases (an empty line skips a key: the pod starts, and the requests that need it fail); they expire after the key TTL (default `4h`; see below). After a broker restart, or before launching,
 `apod broker keys` lists the keys named in the profiles' `profile.toml` tables (not those of
 extensions turned off with `enabled = false`) and those running pods use, and loads the missing
 ones. A Radicle key is listed only once a pod uses it, unless a `[rad]` table names its home.
@@ -160,7 +161,8 @@ account for pods (a bot), so that what a pod does is attributed to it and limite
 account can do.
 
 1. **The account.** Create it, and give it access to the repositories it works on (collaborator
-   with write access for `dev`; `dev` can't fork, `maintainer` can). Its noreply email is under
+   with write access, for pods at `write`; pods fork into the account itself only with
+   `gh-owner` at `create`, as the `maintainer` role gives). Its noreply email is under
    Settings → Emails, as `ID+NAME@users.noreply.github.com`.
 2. **Log it in to the host's `gh`:**
 
@@ -175,7 +177,6 @@ account can do.
 
    ```toml
    # ~/.config/apod/profiles/bot.toml
-   role = "dev"
    [gh]
    user = "my-bot"
    ```
@@ -193,13 +194,18 @@ account can do.
    email = "12345+my-bot@users.noreply.github.com"
    ```
 
-5. **The scope.** The project's GitHub remotes are in scope automatically. Add more with
-   `scope = ["gh:ORG/*"]` or `--scope gh:ORG/REPO` ([Roles and scope](#roles-and-scope)).
-   Outside the scope, a fetch of a public repository goes through (`github:fetch public`), one
-   of a private repository the account can see waits for you, and one GitHub answers 404 for
-   (a wrong name, or a repository the account can't see) fails at once.
+5. **The scope.** The project's own repository is in scope automatically: `gh` alone, the
+   repository the project's `origin` remote names and its forks among the other remotes (GitHub
+   says which are forks), at `write` unless you set another default. Another GitHub remote of the
+   project gets a launch warning naming the entry to add. Add more with
+   `scope = ["gh:ORG:read"]` or `--scope gh:ORG/REPO` ([Scope and levels](#scope-and-levels), which
+   has what each level allows). A fetch goes through at any level, `none` too. Outside the scope,
+   a fetch of a public repository goes through (`github:fetch public`), one of a private
+   repository the account can see waits for you, and one GitHub answers 404 for (a wrong name, or
+   a repository the account can't see) fails at once.
 6. **Check it** in a pod (`apod bot -a bash ~/src/org/repo`): `gh auth status` shows the account,
-   role, scope and what's allowed; then `gh pr list` and a push of a branch.
+   the scope with each entry's level, and what each level allows; then `gh pr list` and a push of
+   a branch.
 
 **In the pod.** GitHub ssh remotes, `github-*` host aliases from the host's `~/.ssh/config`
 included, are rewritten to HTTPS, so they go through the broker. The broker runs `gh` with an
@@ -235,7 +241,7 @@ enabled = true
   `NODE_EXTRA_CA_CERTS`, which Claude Code, Node and Bun read; `curl` needs
   `--cacert /run/apod-gh-api/ca.pem`.
 - Each request is checked as `gh api` would be: REST by method and path
-  (`gh:api GET /repos/{repo}/pulls`), GraphQL by top-level field, against the role and the scope.
+  (`gh:api GET /repos/{repo}/pulls`), GraphQL by top-level field, against the scope and its levels.
   What isn't allowed outright is refused at once, with a 403: these requests come from tools on
   their own, with nobody there to approve them, so they never wait.
 - What's allowed goes to GitHub with the profile's account's token. `gh auth token` in the pod
@@ -245,8 +251,9 @@ enabled = true
 
 **Limits.** It's off with `[pod] network = "host"`: the pod then shares the host's network, where
 `api.github.com` can't point at the pod's relay. Only `api.github.com` is covered; `github.com`
-itself (git, web pages) goes the usual ways. The `reader` role's REST and GraphQL reads cover
-Claude Code's PR status, for the repositories in scope.
+itself (git, web pages) goes the usual ways. The REST and GraphQL reads of `read` cover Claude
+Code's PR status, for the repositories in scope at `read` or above (the project's own, at `write`,
+included).
 
 **Check it** after a launch: `apod broker log` shows `GET https://api.github.com/repos/...
 (direct)` lines once Claude Code is on a branch with a PR. In the pod (`apod bot -a bash`):
@@ -268,44 +275,49 @@ autodetect = true   # pods launched in a folder with a rad:// remote get that re
 ```
 
 With `autodetect`, launch a pod in a `rad clone` (or after `rad init`), and its `git fetch` and
-`git push` to that remote go through the broker, with the repository in scope. With `enabled`,
-only `rad:RID` entries (the profile's `scope`, or `--scope`) are in scope. A launch in a folder
-with a `rad://` remote that Radicle isn't on for says so.
+`git push` to that remote go through the broker, with the repository in scope: `rad` alone, the
+project entry, covers the project's `rad://` remotes. With `enabled`, only what you write is in
+scope: `rad:RID` entries, or `rad` for the project's remotes (the profile's `scope`, or
+`--scope`). A launch in a folder with a `rad://` remote that Radicle isn't on for says so.
 
 Pods fetch and push `rad://` remotes through the broker, which pushes as the host's Radicle
 identity. The pod never holds the identity's key: it's loaded in the broker's own ssh-agent on
 the host, whose socket isn't mounted in any pod (the ssh extension's agent proxy lists and signs
 only the session's ssh keys). Nothing from the pod's repository runs on the host either: a push
-lands in a staging repository the broker owns, its ref updates are checked against the role and
-scope, then the broker pushes them on with the host's `git-remote-rad`.
+lands in a staging repository the broker owns, its ref updates are checked against the scope and
+its levels, then the broker pushes them on with the host's `git-remote-rad`.
 
 There's no `rad` command in the pod, unlike `gh`: only `git fetch` and `git push` to `rad://`
 remotes, and patches through `git push rad HEAD:refs/patches -o patch.message="..."`. `rad
 patch`, `rad issue` and `rad sync` aren't available.
 
 **When it's on.** For a pod whose profile has `[rad] autodetect` or `enabled`, when a Radicle
-repository is in its scope (the folder's `rad://` remote with `autodetect`, or a `rad:RID`
-entry), and the host has `rad` with an identity (`rad auth`) or `[rad] nid` is set. Otherwise
+repository is in its scope (the folder's `rad://` remote with `autodetect`, or a `rad:RID` or
+`rad` entry), and the host has `rad` with an identity (`rad auth`) or `[rad] nid` is set. Otherwise
 it's off, and the pod is told why.
 
-**The key.** When it's on and the role may push (`dev`, `maintainer`), the launch asks for the
-identity's key passphrase (the one from `rad auth`), unless the broker's agent already holds
-it. Roles that only fetch aren't asked: fetching doesn't use the key. An empty line skips it:
+**The key.** When it's on and a Radicle repository's level may push (`write`, the default), the
+launch asks for the identity's key passphrase (the one from `rad auth`), unless the broker's
+agent already holds it. At `read` it isn't asked: fetching doesn't use the key. An empty line skips it:
 the pod starts, and Radicle pushes fail. A loaded key stays for the key TTL (default `4h`; `[keys] ttl` in `config.toml`).
 
-**What the role allows:**
+**Levels** (`rad:RID:LEVEL`, `rad::LEVEL` for the project's remotes; default `write`):
 
-| Role                  | Radicle                                        |
-| --------------------- | ---------------------------------------------- |
-| `reader`, `pm`, `ops` | `fetch`                                        |
-| `dev`                 | also `push branch`, `push force`, `push patch` |
-| `maintainer`          | also `push tag`, `push delete`                 |
+| Level      | Radicle                                                                  |
+| ---------- | ------------------------------------------------------------------------ |
+| `none`     | `fetch`, as at every level                                               |
+| `read`     | the same: fetching is all there is to read                               |
+| `write`    | also `push branch`, `push force`, `push patch`; signing commits and tags |
+| `maintain` | also `push default-branch`, `push tag`, `push delete`                    |
 
-A push to the default branch (`push default-branch`) waits for you whatever the role.
+A push of another ref (`push other-ref`) is in no level: it waits for you unless the profile's
+`allow` has it. The `reader` and `pm` roles set `rad` to `read`, `ops` to `none`, `maintainer` to
+`maintain`.
 
 **Which key.** Pushes are signed with the host's Radicle identity, `~/.radicle` (or
 `$RAD_HOME`): your own key, so a pod's pushes and patches look like yours, and as a delegate of
-the repository its pushes can be canonical (which is why the default branch waits). A dedicated
+the repository its pushes can be canonical (which is why the default branch is `maintain`'s,
+not `write`'s). A dedicated
 identity for pods should work but hasn't been tested:
 
 ```toml
@@ -331,19 +343,19 @@ enabled = false
 
 Then pods of that profile get nothing from Radicle, even in a Radicle project: no passphrase at
 launch, no Radicle repository in scope, and `git fetch` or `git push` to a `rad://` remote fail
-in the pod (it has no `git-remote-rad`). Everything else is unchanged: a `dev` pod still pushes
+in the pod (it has no `git-remote-rad`). Everything else is unchanged: the pod still pushes
 branches and opens PRs on the project's GitHub remote. `enabled = false` works the same for any
 extension's table (`[ssh]`, `[git-sign]`, ...).
 
 **Check it** in a pod: `git fetch rad`, then `git push rad HEAD:refs/patches -o
-patch.message="test"` opens a patch (`dev` may).
+patch.message="test"` opens a patch (`write` may).
 
 ## Signing commits
 
-With this set up, git in the pod signs commits and tags (`git commit -S`, or every commit for
-roles that sign), and GitHub shows them as "Verified". The pod never holds the signing key: the
+With this set up, git in the pod signs commits and tags (`git commit -S`, or every commit when
+the project's level signs), and GitHub shows them as "Verified". The pod never holds the signing key: the
 broker signs with it on the host, and only for the repositories in the pod's scope. This is the
-`git-sign` extension (it was called `sign`; a `[sign]` table and `sign = [...]` role lists still
+`git-sign` extension (it was called `sign`; a `[sign]` table and `sign:` actions in `allow` still
 work, with a warning).
 
 The profile's `profile.toml` says **which key signs**, in its `[git-sign]` table. **Whose commits
@@ -392,26 +404,28 @@ belongs to the GitHub account that has the key.
    [git-sign]
    key = "~/.ssh/id_apod_broker_sign"   # its .pub next to it
    confirm = true                       # optional: confirm each signature on the host (needs openssh-askpass)
-   auto = false                         # optional: don't turn on commit.gpgsign, even for roles that sign
+   auto = false                         # optional: don't turn on commit.gpgsign, even where the level signs
    ```
 
-3. **Nothing else, usually.** The role and scope you already have decide the rest:
-   - **Role:** `dev`, `maintainer` and `ops` sign every commit and tag. With `reader` or `pm`,
-     `git commit -S` waits for your approval, and the launch doesn't ask for the key's
-     passphrase: after approving, `apod broker keys` loads it. Your own roles sign with
-     `git-sign = ["commit", "tag"]`.
+3. **Nothing else, usually.** The scope and levels you already have decide the rest:
    - **Scope:** a signature is for the repository the branch pushes to (`gh:OWNER/REPO` or
      `rad:RID`), so the scope you give for pushes covers signing too. The project folder and the
-     repositories under it are in scope as `git-local:PATH`, for repositories with no remote,
-     when the folder is a git repository. Launched elsewhere, a pod gets no signing.
+     repositories under it are in scope as `git-local` (its project entry, in every pod), for
+     repositories with no remote, when the folder is a git repository. Launched elsewhere, a pod
+     gets no signing.
+   - **Level:** signing is `write` (or above) on `gh:` and `rad:`, as pushing is, and `sign` on
+     `git-local:`, the default. Every commit and tag is signed when the project's own repository
+     signs (its `origin`, else its folder). Below that (`gh::read`, or the `reader` and `pm`
+     roles), `git commit -S` waits for your approval, and, when no entry signs, the launch
+     doesn't ask for the key's passphrase: after approving, `apod broker keys` loads it.
    - **Waits for you:** another repository, or a commit whose author or committer isn't the
      profile's identity (`git-sign:as other`).
 
-**Example.** A `dev` profile with a `[git-sign] key`, launched in a clone of
+**Example.** A profile with a `[git-sign] key` and the default levels, launched in a clone of
 `github.com/acme/widget`:
 
 ```sh
-cd ~/src/widget && apod work   # scope: gh:acme/widget (its remote), git-local:~/src/widget and below
+cd ~/src/widget && apod work   # scope: gh (acme/widget, its origin) at write, git-local (~/src/widget and below) at sign
 ```
 
 | In the pod, `git commit` in                               | The broker checks                             | Result                                         |
@@ -419,11 +433,11 @@ cd ~/src/widget && apod work   # scope: gh:acme/widget (its remote), git-local:~
 | `~/src/widget`                                            | the target `gh:acme/widget` (where it pushes) | signed                                         |
 | `~/src/widget/scratch`, a `git init` with no remote       | the target `git-local:~/src/widget/scratch`   | signed                                         |
 | `~/src/widget/other`, a clone of `acme/other`             | the target `gh:acme/other`, out of scope      | waits (or launch with `--scope gh:acme/other`) |
-| `~/src/widget`, with `--author "Someone <s@example.com>"` | the action `git-sign:as other`, not in `dev`  | waits                                          |
+| `~/src/widget`, with `--author "Someone <s@example.com>"` | the action `git-sign:as other`, in no level   | waits                                          |
 
 ### Check it
 
-The next launch with a role that signs loads the key into the broker's agent and asks for its
+The next launch whose levels sign loads the key into the broker's agent and asks for its
 passphrase. Then, in a pod:
 
 ```sh
@@ -442,7 +456,7 @@ work rather than stopping a hostile one; pushing the commit is checked separatel
 
 > **Read this first.** Once a pod can log in to a host, it can run any command there, as that
 > account: the broker decides *whether* it logs in, not what it does once logged in. On those
-> hosts, roles and approvals no longer limit the damage a pod can do: only that account's own
+> hosts, levels and approvals no longer limit the damage a pod can do: only that account's own
 > rights do. What the broker does limit is *where*: a pod logs in only to the hosts you
 > put in scope (`scope = ["ssh:HOST"]`, or `--scope ssh:HOST`), as the users you allow, and any other host
 > waits for your approval. Give pods an unprivileged account on each host, never root unless
@@ -466,7 +480,7 @@ route to them.
 3. **The profile:**
 
    ```toml
-   scope = ["ssh:devbox", "ssh:deploy@nas"]  # NAME: as your ssh config's User for it; USER@NAME: as USER
+   scope = ["ssh:devbox:login", "ssh:deploy@nas"]  # NAME: as your ssh config's User for it; USER@NAME: as USER
 
    [ssh]
    key = "~/.ssh/id_apod_broker"   # or keys = [...]
@@ -480,19 +494,20 @@ route to them.
    another user, name it: `root@devbox` allows root (and only root). In the pod, `ssh devbox`
    logs in as the same user your ssh would.
 
-   `--scope ssh:HOST` adds a host for one launch. Only `ops` logs in to the hosts in scope
-   without asking, since a login is a shell there; with other roles, every login waits for you
-   (or add `ssh = ["connect", "login"]` to a role in your `roles.toml`). Another host waits
-   for you whatever the role.
+   **Which level.** A host at `connect`, the default, lets a connection through the host, but
+   every login waits for you, since a login is a shell there. At `login` (`ssh:devbox:login`, or
+   the `ops` role, whose default it is), the pod logs in without asking. `--scope ssh:HOST` adds
+   a host for one launch. Another host waits for you whatever the levels.
 
    **No hosts, no ssh.** A pod with no hosts in scope (no `ssh:` entry in its `scope`, no `--scope ssh:`) gets
    no ssh from the broker, so an `[ssh]` key in `~/.config/apod/config.toml` costs nothing to the
-   profiles that don't name hosts. The launch asks for the key's passphrase only when the role
-   logs in without asking (`ops`).
+   profiles that don't name hosts. The launch asks for the key's passphrase only when a host is
+   at `login` (or the profile's `allow` has `ssh:login`).
 4. **Check it** in a pod: `ssh devbox true` logs in; `ssh some-other-host true` waits.
 
 Only port 22 or the host's configured ssh port goes through without asking; another port is a
-tunnel (`ssh:connect port`). Once logged in, the agent can do anything that account can.
+tunnel (`ssh:connect port`), in no level: it waits for you unless the profile's `allow` has it.
+Once logged in, the agent can do anything that account can.
 
 **Without the broker's ssh extension** (no broker, or no `[ssh]` key): a profile's `[ssh-agent]` `key` names a passphrase-protected private key kept
 outside the profile's home. apod starts an ssh-agent on the host for the run, asks for the
@@ -513,16 +528,15 @@ enabled = true
 # urgent = ["-u", "critical"]                # added for --urgent
 ```
 
-No built-in role allows `notify:send`, so each notification waits for your approval until you
-add it to a role:
+A notification has no target, so no level holds `notify:send`: each one waits for your approval
+until the profile allows it:
 
 ```toml
-# ~/.config/apod/roles.toml: adds to the built-in dev role
-[roles.dev]
-notify = ["send", "urgent"]
+# a profile's profile.toml, before its first table
+allow = ["notify:send", "notify:urgent"]
 ```
 
-Or approve the first one "for the role" in the TUI (`r`).
+Or approve the first one "for the profile" in the TUI (`p`).
 
 ## Pasting images
 
@@ -541,7 +555,7 @@ enabled = true
 `wl-paste --type image/png`. In the pod, `wl-paste` is `apod-clipboard`, which asks the broker.
 The broker answers `-l` with the image types on the clipboard only (`image/png`, `image/jpeg`,
 `image/gif`, `image/webp`, `image/bmp`), without asking. Reading the image is the
-`clipboard:image` action: allowed by the role or the profile's `allow`, or it waits for your
+`clipboard:image` action: allowed by the profile's `allow` (no level holds it), or it waits for your
 approval while Claude Code waits for the paste. The broker then runs the host's `wl-paste`
 (Wayland) or `xclip` (X11) with a fixed command, and passes the image back (up to 20 MB).
 
@@ -562,120 +576,220 @@ wl-paste -l                                        # image/png
 wl-paste --type image/png > /tmp/p.png && file /tmp/p.png
 ```
 
-## Roles and scope
+## Scope and levels
 
-A role is a list of **actions**: what a pod may do without asking (`gh:pr create`,
-`github:push branch`, `ssh:login`). There are far too many to pick one by one for each
-profile, `gh` alone has dozens, so apod ships roles that bundle them by job, and a profile
-names one. Pick the closest, then add or remove actions in your own `roles.toml` (below).
+The **scope** is where a pod may act: a list of entries, each naming a target (or a pattern of
+them) at a **level**, which says what the pod may do there without asking. `gh:acme/widget:write`
+lets it open PRs and push branches in `acme/widget`, `gh:acme:read` lets it read every other
+repository of `acme`, and anything else waits for you.
 
-**Choosing a role.** `apod broker roles` lists what each allows, by extension and command (what
-a role adds to the ones it extends; `apod broker roles NAME` for all of one role's), and `apod
-broker extensions NAME` what each role allows of one extension.
+**Entries** are written `KIND[:VALUE][:LEVEL]`:
 
-| Role         | For                            | May                                                                                                                                                     |
-| ------------ | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `reader`     | Reviewing, answering questions | View PRs, issues, CI and repositories; read the APIs for what's in scope; fetch.                                                                        |
-| `dev`        | Coding                         | reader, plus push branches (force pushes too, not the default branch), open Radicle patches, create and edit PRs, comment, create issues; sign commits. |
-| `maintainer` | Landing work                   | dev, plus merge and review PRs, edit and close issues, re-run CI, fork and create repositories, push tags, delete branches.                             |
-| `pm`         | Project boards                 | reader, plus project boards (items, fields, templates) and creating, editing and commenting on issues.                                                  |
-| `ops`        | Hosts                          | ssh to the hosts in scope, sign commits; fetch only.                                                                                                    |
+- The **kind** is what sort of thing it is (a GitHub repository, a project board, a Radicle
+  repository, a host). Each belongs to an extension, and one extension can declare several:
+  `gh` declares `gh:`, `gh-owner:`, `gh-project:` and `gh-search:`. `apod broker scopes` lists
+  them all, yours included, with their levels and defaults; an entry of a kind no extension
+  provides is ignored, with a warning at launch.
+- The **value** says which one. Values take shell-style patterns (`*`), case-insensitive;
+  `gh:OWNER` is every repository of OWNER (as is `gh:OWNER/*`).
+- The **level**, after the last `:`, is one of the kind's levels. A word there that isn't one is
+  a mistake: the entry is dropped, with a warning at launch. Without a level, the entry is at
+  its kind's [default](#defaults).
+- The kind alone is its **project entry**: what the launch's checkout has of that kind. It's in
+  every pod for `gh` (the repository `origin` names, and its forks among the project's remotes),
+  `gh-owner` (the pod's own GitHub account) and `git-local` (the project folder); for `rad` (the
+  project's `rad://` remotes) with `[rad] autodetect`. Written in the scope, it's added where it
+  isn't implied (`rad`, `gh-search`), and `gh::read` sets its level (the value is empty: an owner
+  may be called `read`).
 
-A pod's role is `--role`, else its [preset](#mounts-network-and-images)'s `role =`, else its
-profile's, else `reader`. One profile can take different roles per launch:
-`apod bot --role pm ~/src/org/planning`, or `apod bot -p triage` with the role in a preset.
+The scope is the project entries, the profile's `scope`, the presets', `--scope`, and what you
+approved for the profile. Forks and repositories the session creates join it.
 
-**Adding to the role, for one profile.** `allow` and `deny` in the profile's `profile.toml` add
-actions to its role or take them away, for that profile's pods only, whatever role they launch
-with. For a `dev` profile that also logs in to hosts:
+**Levels.** Each kind lists its levels in order, each including the ones before it. Every kind
+with levels also has `none`, below the first: the target is in scope (a request may refer to it,
+and `allow` applies to it), but nothing goes through there beyond what `none` lists, fetches. The
+shipped kinds, with their defaults (`apod broker scopes KIND` lists every action of each level, as
+does the [reference](reference.md#scope-kinds)):
+
+- **`gh:`**, a repository; default `write`:
+  - `none`: fetch;
+  - `read`: view PRs, issues, CI runs, releases and labels; API and GraphQL reads;
+  - `triage`: create, comment on, edit and close issues; comment on PRs; labels;
+  - `write`: create and edit PRs, review comments; push branches, force pushes too; sign commits
+    and tags;
+  - `maintain`: merge, review and close PRs; re-run and start CI; push the default branch and
+    tags, delete refs.
+- **`gh-owner:`**, a user or organization; default `read`: `read` lists its repositories and
+  reads the owner; `create` creates repositories in it and forks into it.
+- **`gh-project:`**, a board; default `read`: `read` views boards, items and fields; `write`
+  adds, edits, archives and creates items, and adds issues and PRs to boards; `admin` creates
+  fields, templates, copies and links.
+- **`gh-search:`** has no levels: in scope, searching there goes through.
+- **`rad:`**, a Radicle repository; default `write`: `none` and `read` fetch; `write` pushes
+  branches and patches (force too) and signs; `maintain` pushes the default branch and tags, and
+  deletes refs ([Radicle](#radicle)).
+- **`ssh:`**, a host; default `connect`: `connect` connects to it through the host; `login` logs
+  in, a shell there ([SSH](#ssh)).
+- **`git-local:`**, a repository with no GitHub or Radicle remote, by its folder; default
+  `sign`: `sign` signs commits and tags.
+
+What the names promise, next to GitHub's: apod's `write` never merges, pushes the default branch,
+pushes tags or deletes refs (GitHub's does). `maintain` pushes the default branch, on GitHub as on
+Radicle, where it's how a delegate lands a patch: to make merges go through pull requests, protect
+the branch on GitHub. There's no `admin` on repositories: settings and deletions (`repo edit`,
+`repo delete`, `secret`, `release create`, ...) are in no level, nor are `pr merge --admin`,
+`push other-ref` and `repo create --public`. Those wait for you, or the profile's `allow` lets
+them through. So do `notify:send`, `notify:urgent` and `clipboard:image`, which have no target.
+
+Some kinds lend their levels:
+
+- `gh:OWNER` at `read` or above also gives `gh-owner:OWNER` `read`: listing repositories you can
+  read all of tells nothing more.
+- A `gh:` entry at `read` or above lets the pod search where it reads: `gh search --repo R`, or
+  `--owner O` with `gh:O`. `gh-search:OWNER` and `gh-search:OWNER/REPO` open searches there without
+  reading, `gh-search` alone the project's repositories, and `gh-search:*` searches across GitHub
+  (private repositories the account can read included) and queries with `OR`, `NOT` or
+  parentheses.
+- `gh project list --owner O`, and where `gh project copy` copies to, take the level of
+  `gh-project:O` (every board of O), or `read` with any one of O's boards in scope. `--add-project`
+  and `--remove-project` (on `gh issue edit` and `gh pr edit`) name boards by title, so they need
+  `gh-project:O` at `write`, O being the repository's owner.
+
+**Which entry counts.** When several entries cover a target: an exact name beats a pattern
+(`gh:OWNER`, `gh:OWNER/foo-*`); then an entry written (or approved) beats an implied project
+entry; then the highest level wins. So `gh:acme:read` leaves the checkout's own repository at the
+project entry's `write`, and `gh:acme:write` with `gh:acme/secrets:read` keeps `secrets`
+read-only. Entries from the profile, the presets and the command line add up in any order.
+
+**How a request is checked.** An action is checked against each of the request's targets whose
+kind lists it, at any level: each one's level must include it. The other targets only have to be
+in scope, at any level (`none` too). `gh project item-add 18 --owner acme --url
+https://github.com/acme/x/issues/5` needs `write` on `gh-project:acme/18`, and only scope on
+`gh:acme/x`, since `gh:`'s levels don't list `project item-add`. A request with no target (`gh api
+/rate_limit`) goes through when any entry's level holds the action. An action that no level holds
+needs the profile's `allow`. `deny`, and what's never allowed, win over all of it.
+
+<a id="defaults"></a>**Defaults.** An entry written without a level, and a project entry, get the
+pod's default for their kind, kind by kind, the first of:
+
+1. `--role`'s, when given;
+2. the extension's setting, `[EXT] default_level = { KIND = "LEVEL" }`, in the profile's
+   `profile.toml` (or in `config.toml`, for every profile);
+3. the profile's `role`'s;
+4. the extension's own: `gh` `write`, `gh-owner` `read`, `gh-project` `read`, `rad` `write`, `ssh`
+   `connect`, `git-local` `sign`.
+
+Any level can be a default, `maintain` too. The setting is in the table of the extension that
+declares the kind: `[gh]` for `gh`, `gh-owner` and `gh-project`, `[git-sign]` for `git-local`.
 
 ```toml
 # ~/.config/apod/profiles/work.toml
-role = "dev"
-allow = ["ssh:connect", "ssh:login"]   # on top of dev: logins to the hosts in scope
-deny = ["github:push force"]           # never, for this profile
-scope = ["ssh:nuc"]
+[gh]
+user = "work-bot"
+default_level = { gh = "maintain", gh-project = "write" }   # every gh entry without a level, the project's too
+```
+
+**Roles** are named sets of default levels, for a kind of job:
+
+| Role         | For                            | Default levels                                                                                                             |
+| ------------ | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| `reader`     | Reviewing, answering questions | `gh` read, `rad` read, `git-local` none.                                                                                   |
+| `dev`        | Coding                         | `gh` write, `rad` write, `git-local` sign: the kinds' own defaults.                                                        |
+| `maintainer` | Landing work                   | `gh` maintain, `gh-owner` create, `rad` maintain, `git-local` sign.                                                        |
+| `pm`         | Project boards, triage         | `gh` triage, `gh-project` admin, `rad` read, `git-local` none.                                                             |
+| `ops`        | Hosts                          | `gh`, `gh-owner` and `rad` none (fetch only), `ssh` login, `git-local` sign; signs in every repository in scope (`allow`). |
+
+A role sets only the kinds it names; the others keep their default (so `dev`'s `gh-project`
+entries are `read`). A profile names one with `role =`, and `--role` picks one for a launch
+(`apod bot --role reader` for a read-only look at a project the profile writes to). Entries
+written with a level keep it. A profile without a role gets each kind's default. `apod broker
+roles` lists the roles, and `apod broker roles NAME` what one's levels allow.
+
+**Adding actions, for one profile.** `allow` and `deny` in the profile's `profile.toml` are
+actions on anything in scope, for that profile's pods, whatever the levels: `allow` for what no
+level holds, `deny` for what a level holds that the profile mustn't do.
+
+```toml
+# ~/.config/apod/profiles/work.toml
+allow = ["notify:send"]          # on top of the levels
+deny = ["github:push force"]     # never, for this profile
+scope = ["ssh:nuc:login"]
 
 [ssh]
 key = "~/.ssh/id_apod_broker"
 ```
 
-The scope says *where* and the role *what*: an `ssh:` entry alone doesn't let a pod log in. A
-launch warns when a scope entry you wrote can't be used because the role allows nothing of its
-extension (`ssh:nuc in scope, but role dev allows nothing of ssh`), with what to add. `apod new`
-asks for the role first, and offers these additions as you set up ssh, signing, Radicle or
-notifications. `allow` and `deny` are ignored in `~/.config/apod/config.toml`, like `role` and
-`scope`.
+`apod new` asks for the role first, and offers these additions as you set up ssh, signing,
+Radicle or notifications. `allow` and `deny` are ignored in `~/.config/apod/config.toml`, like
+`role` and `scope`.
 
 **Your own roles**, in `~/.config/apod/roles.toml`. The built-in roles aren't copied there: they're
 read from `roles.toml` in the apod checkout, so they change when you update apod. Don't edit that
 file, add to it from yours ([format](reference.md#rolestoml)):
 
-- a role with a built-in's name adds actions to it;
-- `deny = [...]` takes actions away, from a built-in role or your own;
+- a role with a built-in's name is merged into it: its `default_level` over the built-in's, kind
+  by kind, its `allow` and `deny` added;
 - a new name is a new role.
 
-
 ```toml
-[roles.dev]                 # adds to the built-in dev
-gh = ["pr merge"]           # dev pods may merge too
+[roles.dev]                                                 # merged into the built-in dev
+default_level = { gh-project = "write" }                    # dev pods move cards too
 
-[roles.triage]              # a new role
-description = "reader + label and close issues"
-extends = ["reader"]
-gh = ["issue edit", "issue close"]
-deny = ["gh:issue delete"]
+[roles.triage]                                              # a new role
+description = "triage issues; read the rest"
+default_level = { gh = "triage", rad = "read", git-local = "none" }
+deny = ["gh:issue close"]
 ```
 
-**Scope** is where the actions may happen: a list of **targets**, the things requests touch,
-each written `KIND:VALUE`. The kind is what sort of thing it is (a GitHub repository, a Radicle
-repository, a host), the value which one. Each kind belongs to an extension, and one extension
-can declare several: `gh` declares `gh:` (repositories and owners), `gh-project:` (project
-boards) and `gh-search:` (searches across GitHub). Values take shell-style patterns (`*`). The scope is built from the project's GitHub and Radicle remotes (and its folder, for signing),
-the profile's `scope`, and `--scope`. Forks and repositories the session
-creates join it. The kinds:
+**Choosing levels.** A pod that works on one repository of an organization, reads the others and
+moves cards on the organization's boards, launched in that repository's checkout:
 
-| Entry                                           | Covers                                                                                                                                                                       |
-| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `gh:OWNER/REPO`, `gh:OWNER/*`                   | A repository: gh commands, API calls, git fetches and pushes. `gh:OWNER/*` also covers `gh search --owner OWNER`.                                                            |
-| `gh:OWNER`                                      | The owner itself: owner-level reads, its project list, creating repositories there.                                                                                          |
-| `gh-project:OWNER/NUMBER`, `gh-project:OWNER/*` | A project board.                                                                                                                                                             |
-| `gh-search:prs`, `gh-search:all`                | `gh search prs` (or issues, code, commits, repos): across GitHub, private repositories the account can read included, and with any `--repo` or `--owner`. `all`: every kind. |
-| `rad:RID`                                       | A Radicle repository.                                                                                                                                                        |
-| `ssh:HOST`, `ssh:USER@HOST`                     | A host as named in your ssh config: as the user that config gives it, or as USER.                                                                                            |
-| `git-local:PATH`                                | Signing in a repository with no GitHub or Radicle remote, by its folder.                                                                                                     |
+```sh
+cd ~/src/logos-co/flywheels.logos.co
+apod work --scope gh:logos-co:read --scope gh-project:logos-co:write
+```
 
-Extensions add kinds (yours too); `apod broker scopes` lists them all, with the extension each
-belongs to. An entry of a kind no extension
-provides is ignored, with a warning at launch. The older forms (`OWNER/REPO`, `OWNER`,
-`project:OWNER/N`) still work, with a warning naming the new form.
+- `flywheels.logos.co`, the checkout's `origin`, is the `gh` project entry, at `write`: an exact
+  name, so the `gh:logos-co:read` pattern doesn't lower it. Pushes and PRs there go through.
+- Every other `logos-co` repository is at `read`: `gh pr create` in one waits, with the reason
+  `gh:pr create needs write on gh:logos-co/rfp, which is read`.
+- Every `logos-co` board is at `write`: `gh project item-list 18 --owner logos-co` and
+  `gh project item-edit` go through.
 
-Keep scope narrow: `gh:fryorcraken/*` covers every repository of that account.
+In a preset, the same is `scope = ["gh:logos-co:read", "gh-project:logos-co:write"]`. Without
+levels, `--scope gh:logos-co --scope gh-project:logos-co` puts every repository at `write` and
+every board at `read`: listing a board's items goes through, editing them waits.
+
+Keep scope narrow: `gh:fryorcraken` covers every repository of that account, at the default
+level unless the entry gives one.
 
 ## Approving requests
 
-A request outside the role or the scope waits (`APOD_BROKER_ASK_TIMEOUT`, default 90 seconds; 0
-rejects at once). It shows up in `apod broker` (a terminal UI), in `apod broker pending`, and as
-a desktop notification. Allow it:
+A request the scope's levels don't allow waits (`APOD_BROKER_ASK_TIMEOUT`, default 90 seconds; 0
+rejects at once). Its reason says what's missing: `gh:issue edit needs triage on
+gh:acme/widget, which is read`, or `out of this session's scope: gh:other/repo`. It shows up in
+`apod broker` (a terminal UI), in `apod broker pending`, and as a desktop notification. Allow it:
 
 - **once**: this request;
-- **for the session**: its actions and targets, until the pod exits;
-- **for the role**: its actions, for every profile with that role, now and later (saved in
-  `~/.local/state/apod/broker/grants.json`; `apod broker grants` lists them, `grants rm ROLE ACTION`
-  removes one). Prefer the session for one-offs.
+- **for the session**: until the pod exits, each target gets its own entry, at the level the
+  request needed (`gh:acme/widget:triage`, never the pattern it falls under), and the actions no
+  level holds are added to the session's `allow`;
+- **for the profile**: the same, saved in `~/.local/state/apod/broker/grants.json` for the
+  profile's later launches (the actions apply to its running pods at once). `apod broker grants`
+  lists them, `grants rm PROFILE ENTRY` removes one. Prefer the session for one-offs.
 
-A rejected request can be allowed after the fact, for the session or the role, and the agent
-retries. From a shell: `apod broker allow ID [--session|--role]` (only `--session` or `--role`
-once a request isn't waiting any more), `apod broker deny ID`. `apod broker log -f` follows
-every request with its decision.
+A rejected request can be allowed after the fact, for the session or the profile, and the agent
+retries. From a shell: `apod broker allow ID [--session|--profile]` (only `--session` or
+`--profile` once a request isn't waiting any more), `apod broker deny ID`. `apod broker log -f`
+follows every request with its decision.
 
 **The TUI.**
 
 - **View 1** lists waiting requests (with the seconds left) above recent ones, and the selected
-  request's actions, targets and reason below. `a` allows once, `s` for the session, `r` for the
-  role, `d` denies.
-- **View 2** lists sessions with their scope and grants; `x` removes one. **View 3** lists the
-  role grants; `x` removes one.
+  request's actions, targets and reason below. `a` allows once, `s` for the session, `p` for the
+  profile, `d` denies.
+- **View 2** lists sessions with their scope, each entry with its level, and grants; `x` removes
+  one. **View 3** lists the approvals saved for profiles; `x` removes one.
 - Tab or `1`–`3` switch views, `q` quits. The mouse works: click a tab, a row, or a footer button
   (each shows its key); the wheel scrolls.
 - To select text, hold Shift while you drag, or press `m` to hand the mouse to the terminal (`m`
@@ -717,10 +831,11 @@ Without either, `gh` and HTTPS pushes are unauthenticated.
 tokens no profile launches with. For each profile:
 
 1. Log the token's GitHub account in to the host's `gh`, once per account ([GitHub](#github)).
-2. In its `profile.toml`, remove `broker = false` and add a `role`, `[gh] user` and any extra scope
-   (top-level keys first). For a profile with an `[ssh-agent]` key, an `[ssh]` table with the key,
-   and the hosts as `scope = ["ssh:HOST"]` entries, replaces `[ssh-agent]` and, if that was only
-   for ssh, `[pod] network`. A profile still in the old files: `apod migrate PROFILE` first.
+2. In its `profile.toml`, remove `broker = false` and add `[gh] user`, any extra scope and, if the
+   default levels don't fit, a `role` (top-level keys first). For a profile with an `[ssh-agent]`
+   key, an `[ssh]` table with the key, and the hosts as `scope = ["ssh:HOST:login"]` entries,
+   replaces `[ssh-agent]` and, if that was only for ssh, `[pod] network`. A profile still in the
+   old files: `apod migrate PROFILE` first.
 3. Relaunch, check `gh auth status` and a push in the pod, then remove what the broker made
    redundant: `apod token PROFILE --rm`, `[token]`, and the token itself on GitHub
    (Settings → Developer settings → Personal access tokens).
@@ -952,7 +1067,7 @@ ro = ["~/src/logos-co", "~/src/logos-blockchain", "~/src/logos-messaging"]
 
 ```sh
 apod work -p logos ~/src/logos-co/some-repo     # your profile, with the Go toolchain and the Logos trees
-apod bot -p logos ~/src/logos-co/some-repo      # the bot's identity, role and scope, the same pod settings
+apod bot -p logos ~/src/logos-co/some-repo      # the bot's identity and scope, the same pod settings
 apod work ~/src/rad/apod                        # neither: the Logos trees aren't mounted
 ```
 
@@ -962,21 +1077,21 @@ and two that set the same thing differently, such as two images, are an error ra
 winning. The same setting in both, a read-only mount of one folder say, is fine. `-i`, `--ro` and
 `--rw` still win.
 
-A job can also come with what the agent may do, and where: a preset's `role` and `scope` are what
-`--role` and `--scope` would give, so a triage job needn't be typed out at each launch:
+A job can also come with where the agent works, and at which level: a preset's `scope` is what
+`--scope` would give, so a triage job needn't be typed out at each launch:
 
 ```toml
 # ~/.config/apod/presets/logos-triage.toml
 description = "Triage the issues of the Logos ecosystem repositories"
-role = "pm"                                             # issues and boards: edit, label, close
-scope = ["gh:logos-co/ecosystem", "gh:logos-co/rfp"]    # added to the profile's
+scope = ["gh:logos-co/ecosystem:triage", "gh:logos-co/rfp:triage"]   # added to the profile's
 [pod]
 rw = ["~/src/logos-co/ecosystem", "~/src/logos-co/rfp"]
 ```
 
-`apod work -p logos-triage` acts as `work`'s identity, with the `pm` role and those repositories
-in scope; `--role` still wins. Who acts (the git identity, the GitHub account, the keys), the
-profile's own `allow` and `deny`, and its connectors stay the profile's. `apod presets` lists
+`apod work -p logos-triage` acts as `work`'s identity, with those repositories in scope at
+`triage`: issues edited, labelled and closed, no pushes. Who acts (the git identity, the GitHub
+account, the keys), the profile's role and default levels, its own `allow` and `deny`, and its
+connectors stay the profile's. `apod presets` lists
 them. The rules are in the [reference](reference.md#presets).
 
 ## A clone for worktree flows
@@ -1008,13 +1123,14 @@ work that wasn't pushed. Then:
 
 - **Launch pods at the clone's root,** not in one of its worktrees: that's a pod on a linked
   worktree again, and `git worktree add` fails in it.
-- **Work leaves by push.** The broker checks each push against the role and scope. To review
-  a pod's work, fetch the branch it pushed into your own checkout, from the remote
+- **Work leaves by push.** The broker checks each push against the scope and its levels. To
+  review a pod's work, fetch the branch it pushed into your own checkout, from the remote
   (`git fetch origin BRANCH`), not from the pods' folder.
 - **The folder is the pods'.** They write its hooks, its config and its `.claude/settings.json`,
   so don't run git, or any other tool, in it on the host. Reading or deleting its files is fine.
-  A pod can add remotes, which join later pods' scope: read `.git/config` before launching a
-  more powerful profile there (`cat ~/src/pods/widget/.git/config`).
+  A pod can change its remotes, and `origin` and its forks join later pods' scope: read
+  `.git/config` before launching a more powerful profile there
+  (`cat ~/src/pods/widget/.git/config`).
 - **Pods in the same clone share its `.git`,** as worktrees do. Each works in its own worktrees,
   and all of them are in every pod. For pods that mustn't touch each other's work, give each a
   clone.
@@ -1125,7 +1241,7 @@ connectors (the profile's `[pod] connectors` included), and `-c none` turns them
 
 ```sh
 apod resume --scope gh:acme/gadget --rw ~/src/acme/gadget   # one more repository, and its checkout
-apod resume --role dev                                      # a wider role than the launch's
+apod resume --role maintainer                               # maintainer's default levels, over the launch's
 ```
 
 The relaunch is recorded with its options, so the next `apod resume` keeps them; giving the same

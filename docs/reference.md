@@ -32,20 +32,20 @@ apod broker ...                                          the broker (apod gh ...
 
 Options for `apod <profile>`:
 
-| Option                          |                                                                                                                                                                                                                           |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-a claude\|opencode\|bash`     | The agent (default `claude`); `bash` is a shell in the pod.                                                                                                                                                               |
-| `-p`, `--preset NAME`           | A [preset](#presets) for this run: its pod settings over the profile's `[pod]`, its role and scope as `--role` and `--scope`. Comma-separated, repeatable, merged (two that set the same thing differently are an error). |
-| `-i`, `--image IMAGE`           | The image, over the presets', the profile's `[pod] image` and `APOD_IMAGE` (default `apod`).                                                                                                                              |
-| `-c`, `--connectors LIST`       | claude.ai connector groups for this run, comma-separated, repeatable; `none` turns off the groups before it. Replaces the profile's `[pod] connectors`. Claude only: ignored, with a warning, for opencode and bash.      |
-| `--ro PATH` (`-m`), `--rw PATH` | Mount a file or folder for this run, read-only or read-write. Refused when it would expose apod's own files (see [Where apod keeps its files](#where-apod-keeps-its-files)).                                              |
-| `--role ROLE`                   | The broker role for this run, over the presets' and `profile.toml`'s `role`.                                                                                                                                              |
-| `--scope KIND:VALUE`            | Add to the broker scope for this run; repeatable.                                                                                                                                                                         |
-| `--gh-user ACCOUNT`             | The host `gh` account the broker acts as for this run, over `[gh] user`.                                                                                                                                                  |
-| `--no-broker`                   | No broker for this run, even for a profile that uses it.                                                                                                                                                                  |
-| `-- ARGS`                       | Anything after `--` goes to the agent (`-- --continue`).                                                                                                                                                                  |
+| Option                          |                                                                                                                                                                                                                      |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-a claude\|opencode\|bash`     | The agent (default `claude`); `bash` is a shell in the pod.                                                                                                                                                          |
+| `-p`, `--preset NAME`           | A [preset](#presets) for this run: its pod settings over the profile's `[pod]`, its scope as `--scope`. Comma-separated, repeatable, merged (two that set the same thing differently are an error).                  |
+| `-i`, `--image IMAGE`           | The image, over the presets', the profile's `[pod] image` and `APOD_IMAGE` (default `apod`).                                                                                                                         |
+| `-c`, `--connectors LIST`       | claude.ai connector groups for this run, comma-separated, repeatable; `none` turns off the groups before it. Replaces the profile's `[pod] connectors`. Claude only: ignored, with a warning, for opencode and bash. |
+| `--ro PATH` (`-m`), `--rw PATH` | Mount a file or folder for this run, read-only or read-write. Refused when it would expose apod's own files (see [Where apod keeps its files](#where-apod-keeps-its-files)).                                         |
+| `--role ROLE`                   | The broker [role](#rolestoml) for this run: its default levels, over `[NAME] default_level` and the profile's `role`.                                                                                                |
+| `--scope KIND[:VALUE][:LEVEL]`  | Add an entry to the broker scope for this run ([kinds](#scope-kinds)); repeatable.                                                                                                                                   |
+| `--gh-user ACCOUNT`             | The host `gh` account the broker acts as for this run, over `[gh] user`.                                                                                                                                             |
+| `--no-broker`                   | No broker for this run, even for a profile that uses it.                                                                                                                                                             |
+| `-- ARGS`                       | Anything after `--` goes to the agent (`-- --continue`).                                                                                                                                                             |
 
-`--role`, `--scope` and `--gh-user`, and a preset with a role or a scope, use the broker even for a profile with `broker = false`.
+`--role`, `--scope` and `--gh-user`, and a preset with a scope, use the broker even for a profile with `broker = false`.
 
 `apod resume` takes all of these but `-a`, after the ones the session was launched with: `--scope`, `--ro`/`--rw`,
 `-p` and `-c` add to the session's (`-c` to its profile's connectors too), `--role`, `-i` and `--gh-user` replace them,
@@ -53,20 +53,20 @@ and `--no-broker` and the broker options drop each other ([guide](guides.md#hist
 
 `apod broker` subcommands:
 
-| Command                        |                                                                                                                                                                                                                                                                               |
-| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `apod broker` (`ui`)           | The approval TUI ([guide](guides.md#approving-requests)).                                                                                                                                                                                                                     |
-| `log [-f] [-n N]`              | Recent requests with their decisions; `-f` follows.                                                                                                                                                                                                                           |
-| `pending`                      | Requests waiting for approval.                                                                                                                                                                                                                                                |
-| `allow ID [--session\|--role]` | Approve a request: once, for the session, or for its role. Once it's no longer waiting (refused or timed out), only `--session` or `--role`, so that the agent's retry goes through.                                                                                          |
-| `deny ID`                      | Refuse a waiting request.                                                                                                                                                                                                                                                     |
-| `sessions`                     | Running sessions: profile, role, scope, approvals.                                                                                                                                                                                                                            |
-| `roles [NAME]`                 | What each role allows, by extension and command: what it adds to the roles it extends, approvals saved for it, its `deny`. With NAME, everything that role allows, inherited included. `--plain`: one line per role, tab-separated (name, description, actions), for scripts. |
-| `grants [rm ROLE ACTION]`      | Approvals saved for roles; remove one.                                                                                                                                                                                                                                        |
-| `scopes`                       | The scope kinds the loaded extensions provide, and which file each extension loaded from.                                                                                                                                                                                     |
-| `extensions [NAME]`            | The loaded extensions, with a line each; with NAME, its guide, what each role allows of it (what a role adds to the roles it extends), what's never allowed, its scope kinds.                                                                                                 |
-| `keys`                         | The keys profiles and running pods use; loads the missing ones into the broker's agent.                                                                                                                                                                                       |
-| `restart`, `stop`              | Restart or stop the broker. Running pods' sessions come back on restart; reload keys with `keys`.                                                                                                                                                                             |
+| Command                           |                                                                                                                                                                                                                                                                                                                                |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `apod broker` (`ui`)              | The approval TUI ([guide](guides.md#approving-requests)).                                                                                                                                                                                                                                                                      |
+| `log [-f] [-n N]`                 | Recent requests with their decisions; `-f` follows.                                                                                                                                                                                                                                                                            |
+| `pending`                         | Requests waiting for approval.                                                                                                                                                                                                                                                                                                 |
+| `allow ID [--session\|--profile]` | Approve a request: once, for the session, or for its profile (saved, for the profile's later launches): each target's own entry, at the level the request needed, and the actions no level holds. Once it's no longer waiting (refused or timed out), only `--session` or `--profile`, so that the agent's retry goes through. |
+| `deny ID`                         | Refuse a waiting request.                                                                                                                                                                                                                                                                                                      |
+| `sessions`                        | Running sessions: profile, role, scope with each entry's level, approvals.                                                                                                                                                                                                                                                     |
+| `roles [NAME]`                    | Each role's default levels, its `allow` and its `deny`. With NAME, also what its levels allow, kind by kind. `--plain`: one line per role, tab-separated (name, description, the actions its levels and `allow` allow), for scripts.                                                                                           |
+| `grants [rm PROFILE ENTRY]`       | Approvals saved for profiles: scope entries with their levels, and `allow` actions; `rm` removes one.                                                                                                                                                                                                                          |
+| `scopes [KIND]`                   | The scope kinds the loaded extensions provide, with their levels and defaults, and which file each extension loaded from. With KIND, what each of its levels allows.                                                                                                                                                           |
+| `extensions [NAME]`               | The loaded extensions, with a line each; with NAME, its guide, its kinds' levels, its actions in other kinds' levels, what's never allowed, its scope kinds.                                                                                                                                                                   |
+| `keys`                            | The keys profiles and running pods use; loads the missing ones into the broker's agent.                                                                                                                                                                                                                                        |
+| `restart`, `stop`                 | Restart or stop the broker. Running pods' sessions come back on restart; reload keys with `keys`.                                                                                                                                                                                                                              |
 
 ## profile.toml
 
@@ -83,7 +83,7 @@ refuses a `role`, `scope`, `allow`, `deny` or `broker` inside a table. Unknown k
 ```toml
 broker = true                  # false: no broker, a GitHub token instead; default true
 role   = "reader"
-scope  = ["gh:fryorcraken/*", "gh-search:all"]
+scope  = ["gh:fryorcraken/apod:write", "gh-search:*"]
 allow  = ["clipboard:image"]
 deny   = []
 
@@ -104,15 +104,16 @@ email = "agent@example.com"
 
 [gh]                           # an extension's table
 user = "fryorcraken"
+default_level = { gh-project = "write" }
 ```
 
 | Key                          |                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `broker`                     | `false`: no broker for this profile's pods; they use a GitHub token (`[token]`) and can't use the broker's extensions. Default `true`. `--no-broker` does that for one run; `--role`, `--scope` or `--gh-user` turn the broker on for one run.                                                                                                                                                                                                                         |
-| `role`                       | The default role (`--role` overrides; default `reader`).                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `allow`                      | Actions added to the role for this profile's pods, as `PROVIDER:ACTION` patterns: `["ssh:connect", "ssh:login"]`.                                                                                                                                                                                                                                                                                                                                                      |
-| `deny`                       | Actions this profile's pods never get, whatever the role allows: `["gh:pr create"]`.                                                                                                                                                                                                                                                                                                                                                                                   |
-| `scope`                      | Scope entries, `["gh:ORG/*", "ssh:devbox"]`, added to the project's remotes and `--scope`.                                                                                                                                                                                                                                                                                                                                                                             |
+| `role`                       | A [role](#rolestoml): the default levels of the scope's entries written without one, under `[NAME] default_level` (`--role` over both). Optional: without one, each kind's own default.                                                                                                                                                                                                                                                                                |
+| `allow`                      | Actions on anything in scope for this profile's pods, whatever the levels, as `PROVIDER:ACTION` patterns: for those no level holds, `["notify:send", "clipboard:image"]`.                                                                                                                                                                                                                                                                                              |
+| `deny`                       | Actions this profile's pods never get, whatever the levels allow: `["github:push force"]`.                                                                                                                                                                                                                                                                                                                                                                             |
+| `scope`                      | Scope entries, `KIND[:VALUE][:LEVEL]` ([kinds](#scope-kinds)): `["gh:ORG:read", "ssh:devbox:login"]`, added to the project entries and `--scope`.                                                                                                                                                                                                                                                                                                                      |
 | `[pod] image`                | The image (`-i` overrides; else `APOD_IMAGE`, else `apod`).                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `[pod] network`              | `host` to share the host's network (Tailscale and DNS included, but also the host's localhost services); otherwise podman's default.                                                                                                                                                                                                                                                                                                                                   |
 | `[pod] ro`, `[pod] rw`       | Extra mounts: files or folders, read-only or read-write, at the same path in the pod (`~` is your home). `--ro` and `--rw` override these for the same path. Paths that don't exist are skipped with a warning. Mounts that would expose apod's own files are refused (see [Where apod keeps its files](#where-apod-keeps-its-files)).                                                                                                                                 |
@@ -127,15 +128,15 @@ user = "fryorcraken"
 | `[gh] user`                  | The host `gh` account the broker acts as. Required for `gh` and GitHub remotes.                                                                                                                                                                                                                                                                                                                                                                                        |
 | `[git-sign] key`             | The private key pods sign commits and tags with (its `.pub` next to it).                                                                                                                                                                                                                                                                                                                                                                                               |
 | `[git-sign] confirm`         | `true`: confirm each signature on the host (needs openssh-askpass).                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `[git-sign] auto`            | `false`: don't turn on `commit.gpgsign`/`tag.gpgsign`, even for roles that sign.                                                                                                                                                                                                                                                                                                                                                                                       |
+| `[git-sign] auto`            | `false`: don't turn on `commit.gpgsign`/`tag.gpgsign`, even when the project's own repository's level signs.                                                                                                                                                                                                                                                                                                                                                           |
 | `[keys] ttl`                 | How long a key stays unlocked in the broker's agent and in per-run agents: seconds, or `30m`, `4h` (default), `1d`, `1h30m` (from 1 second to 2147483647). Read from `~/.config/apod/config.toml` only, not from a profile. `APOD_SSH_TTL` overrides it.                                                                                                                                                                                                               |
 | `[ssh] key`, `[ssh] keys`    | The private key (or keys) pods log in with. The ssh extension is on only for a pod with hosts in scope (`scope = ["ssh:NAME"]` or `--scope ssh:NAME`).                                                                                                                                                                                                                                                                                                                 |
-| `[ssh] hosts`                | The old way to put hosts in scope, still read with a launch warning: write `scope = ["ssh:NAME"]` instead.                                                                                                                                                                                                                                                                                                                                                             |
 | `[ssh] confirm`              | `true`: confirm each login on the host.                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `[ssh] proxy`                | `false`: the pod connects to hosts itself instead of through the broker (default `true`).                                                                                                                                                                                                                                                                                                                                                                              |
 | `[NAME] enabled`             | `false`: the extension NAME is off for the profile's pods, as if it weren't installed (`[rad] enabled = false`).                                                                                                                                                                                                                                                                                                                                                       |
-| `[rad] autodetect`           | `true`: Radicle is on, and the project's `rad://` remotes join the scope. Off by default.                                                                                                                                                                                                                                                                                                                                                                              |
-| `[rad] enabled`              | `true`: Radicle is on, for the `rad:RID` entries in the scope only. `false` wins over `autodetect`.                                                                                                                                                                                                                                                                                                                                                                    |
+| `[NAME] default_level`       | `{ KIND = "LEVEL" }`: the default level of the extension's kinds, for entries written without one and project entries ([guide](guides.md#defaults)): `[gh] default_level = { gh = "maintain", gh-project = "write" }`. Over the profile's `role`, under `--role`; in `config.toml`, for every profile.                                                                                                                                                                 |
+| `[rad] autodetect`           | `true`: Radicle is on, and the `rad` project entry (the project's `rad://` remotes) is in every pod's scope. Off by default.                                                                                                                                                                                                                                                                                                                                           |
+| `[rad] enabled`              | `true`: Radicle is on, for the `rad:RID` entries in the scope only (and `rad`, the project's remotes, when written there). `false` wins over `autodetect`.                                                                                                                                                                                                                                                                                                             |
 | `[rad] home`                 | `RAD_HOME` of the identity pushes land as (default `$RAD_HOME` or `~/.radicle`).                                                                                                                                                                                                                                                                                                                                                                                       |
 | `[rad] key`                  | The Radicle signing key (default `home/keys/radicle`).                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `[rad] confirm`              | `true`: confirm each use of the Radicle key.                                                                                                                                                                                                                                                                                                                                                                                                                           |
@@ -184,14 +185,14 @@ used and the old files are ignored, with a warning.
 A preset is a kind of job any profile can launch with: `presets/NAME.toml` in apod's
 [config folder](#where-apod-keeps-its-files), picked with `-p NAME` (`apod work -p logos`). The
 profile is *who* acts; a preset is what the pod runs with (an image, mounts, network, volumes,
-environment) and, if it says so, the role and scope it works with. So there's one profile per
-identity and one preset per kind of job, not a profile for each pair of them.
+environment) and, if it says so, the scope it works with, its entries with their levels. So
+there's one profile per identity and one preset per kind of job, not a profile for each pair of
+them.
 
 ```toml
 # ~/.config/apod/presets/logos.toml
 description = "Logos: triage the issues of two repositories, with their checkouts"   # for apod presets
-role = "pm"                                         # as --role pm
-scope = ["gh:logos-co/ecosystem", "gh:logos-co/rfp"]   # as --scope, for each
+scope = ["gh:logos-co/ecosystem:triage", "gh:logos-co/rfp:triage"]   # as --scope, for each
 
 [pod]
 image = "go"
@@ -199,13 +200,13 @@ ro = ["~/src/logos-co"]
 rw = ["~/src/logos-co/ecosystem", "~/src/logos-co/rfp"]
 ```
 
-A preset has an optional `description`, `role` and `scope` (above its `[pod]`, as in a profile),
-and a `[pod]` table with the keys of a profile's (`image`, `network`, `ro`, `rw`, `volumes`,
-`env_from`, `[pod.env]`), checked the same way. Anything else is an error: who acts (the git
-identity, the GitHub account, the keys), the profile's `allow` and `deny`, `broker` and the
-extensions' tables are the profile's, and so are `connectors`, which act as the profile's own
-Claude and Google logins (the profile's `[pod] connectors`, or `-c`). A preset's name is letters,
-digits, `.`, `_` and `-`.
+A preset has an optional `description` and `scope` (above its `[pod]`, as in a profile; its
+entries may carry levels), and a `[pod]` table with the keys of a profile's (`image`, `network`,
+`ro`, `rw`, `volumes`, `env_from`, `[pod.env]`), checked the same way. Anything else is an error:
+who acts (the git identity, the GitHub account, the keys), the profile's `role`, `allow` and
+`deny`, `broker` and the extensions' tables (with their `default_level`) are the profile's, and so
+are `connectors`, which act as the profile's own Claude and Google logins (the profile's
+`[pod] connectors`, or `-c`). A preset's name is letters, digits, `.`, `_` and `-`.
 
 The presets are merged, over the profile, and the command line over them. What several presets
 set is added together, whatever the order; two that set the same thing *differently* collide, and
@@ -215,19 +216,19 @@ collision. A preset over the profile's own settings is no collision either: that
 
 | Key                     | Merged                                                                                                                                                                                                  |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `role`                  | Over the profile's; two presets with different roles collide. `--role` over all of them.                                                                                                                |
-| `scope`                 | Added to each other's, the profile's, the project's remotes and `--scope`; never a collision.                                                                                                           |
+| `scope`                 | Added to each other's, the profile's, the project entries and `--scope`; never a collision. An entry in two places keeps the higher level.                                                              |
 | `image`, `network`      | Over the profile's; two presets with different ones collide. `-i` over all of them.                                                                                                                     |
 | `ro`, `rw`              | Added to the profile's. A path in two presets with different modes collides; in the profile and a preset, the preset's mode wins, and `--ro`/`--rw` over both. The mount guard names the preset's file. |
 | `volumes`               | Added; a name at two paths, or a path under two names, in different presets collides. A preset's volume replaces the profile's at the same path.                                                        |
 | `[pod.env]`, `env_from` | Added; a variable with two values, or a value in one and `env_from` in another, collides. A preset's replaces the profile's.                                                                            |
 
-A preset's role and scope are what `--role` and `--scope` would give: apod passes them to the
-broker as those (the broker reads the profile's file, never the presets), so a preset that sets
-one turns the broker on, as `--role` does for a `broker = false` profile, and `--no-broker` with
-it is an error. The broker's note to the agent, and `gh auth status`, say the role and scope it
-ended up with. apod passes the broker the pod's network, as it does without presets, so a
-preset's `network = "host"` turns off gh-api as a profile's would. The pod's home is the
+A preset's scope is what `--scope` would give: apod passes it to the broker as that (the broker
+reads the profile's file, never the presets), so a preset that sets one turns the broker on, as
+`--scope` does for a `broker = false` profile, and `--no-broker` with it is an error. A preset
+with a `role` is an error: give its entries levels instead. The broker's note to the agent, and
+`gh auth status`, say the scope it ended up with, each entry at its level. apod passes the broker
+the pod's network, as it does without presets, so a preset's `network = "host"` turns off gh-api
+as a profile's would. The pod's home is the
 profile's, so a profile's pods share its agent login and history whatever their presets, and the
 history records `-p`, so `apod resume` relaunches with the same ones (a `-p` given to `apod resume` adds to them, so one that collides with a recorded preset is an error: launch afresh instead). `apod presets` lists them
 with what each sets (an invalid one says why); `apod ps` shows them beside the profile
@@ -235,73 +236,141 @@ with what each sets (an invalid one says why); `apod ps` shows them beside the p
 
 ## roles.toml
 
-The built-in roles are in `roles.toml` in the apod checkout, and change when you update apod;
-nothing is copied at install. `~/.config/apod/roles.toml` adds to them:
+A role is a named set of default levels: the level of each kind's entries written without one
+([defaults](guides.md#defaults)), with actions it allows or denies on anything in scope. The
+built-in roles, `reader`, `dev`, `maintainer`, `pm` and `ops` ([what each
+sets](guides.md#scope-and-levels)), are in `roles.toml` in the apod checkout, and change when you
+update apod; nothing is copied at install. `~/.config/apod/roles.toml` adds to them:
 
-- a role there with a built-in's name adds its lists to the built-in one (its `description`
-  replaces it);
-- `deny` removes actions, which is the only way to take one away from a built-in role;
+- a role there with a built-in's name is merged into it: its `default_level` over the built-in
+  one's, kind by kind, its `allow` and `deny` added, its `description` replacing the built-in
+  one's;
 - a new name is a new role.
 
 ```toml
 [roles.NAME]
 description = "one line, shown by apod broker roles"
-extends = ["reader"]            # roles whose actions this one has too
-gh = ["pr create", "api GET /repos/{repo}/*"]   # one list per provider: actions after "PROVIDER:"
-github = ["push branch"]
-allow = ["notify:*"]            # full PROVIDER:ACTION patterns
-deny = ["gh:repo delete"]       # never allowed for this role, whatever else allows it
+default_level = { gh = "triage", gh-project = "write", rad = "read" }   # the kinds it names; the others keep their default
+allow = ["notify:send"]          # PROVIDER:ACTION patterns, on anything in scope
+deny = ["github:push force"]     # never allowed, whatever the levels
 ```
 
-Entries are shell-style patterns (`*` matches anything, `/` included). A list named after a
-provider that isn't loaded is ignored. The actions each shipped provider has are listed at the
-top of [`roles.toml`](../roles.toml) and [below](#how-requests-are-classified).
+A role has these four keys only: anything else (a list of actions per provider, `extends`) is an
+error when the role is used. `allow` and `deny` entries are shell-style patterns (`*` matches
+anything, `/` included). A level a kind doesn't have is a warning at launch, and the kind takes
+its next default in line. `apod broker roles` shows each role as the broker reads it.
 
 ## Scope kinds
 
-| Entry                                           | Extension  | Covers                                                                                                                                                                          |
-| ----------------------------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `gh:OWNER/REPO`, `gh:OWNER/*`                   | gh, github | A repository: gh commands, API calls and git pushes and fetches. `gh:OWNER/*` also covers `gh search --owner OWNER`.                                                            |
-| `gh:OWNER`                                      | gh         | The owner itself: owner-level reads, its project list, creating repositories there.                                                                                             |
-| `gh-project:OWNER/NUMBER`, `gh-project:OWNER/*` | gh         | A project board.                                                                                                                                                                |
-| `gh-search:prs`, `gh-search:all`                | gh         | `gh search prs` (or issues, code, commits, repos): across GitHub, as the account sees it, private repositories included, and with any `--repo` or `--owner`. `all`: every kind. |
-| `rad:RID`                                       | rad        | A Radicle repository.                                                                                                                                                           |
-| `ssh:HOST`, `ssh:USER@HOST`                     | ssh        | A host as named in the host's ssh config: as the user that config gives it (its `User`, else your user name), or as USER.                                                       |
-| `git-local:PATH`                                | git-sign   | Signing in a repository with no GitHub or Radicle remote, by its folder.                                                                                                        |
+Entries are `KIND[:VALUE][:LEVEL]` ([guide](guides.md#scope-and-levels)). The kind alone is its
+project entry, what the launch's checkout has of that kind; `KIND::LEVEL` sets its level.
 
-Values take shell-style patterns, case-insensitive. Automatically in scope, each when its
-extension is on for the pod: the project's GitHub remotes (with `[gh] user`), its Radicle
-remotes (with `[rad] autodetect`), the project folder, when it's a git repository, and the repositories under it (`git-local:`, with a `[git-sign]`
-key), and forks and repositories the session creates. `apod broker scopes` lists every kind,
-your extensions' included. Entries of a kind whose extension is off for the pod are dropped from its
-scope.
+| Entry                                                    | Extension  | Covers                                                                                                                                                                                                                                                                    |
+| -------------------------------------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gh:OWNER/REPO`, `gh:OWNER` (or `gh:OWNER/*`)            | gh, github | A repository, or every repository of OWNER: gh commands, API calls, git fetches and pushes, signing.                                                                                                                                                                      |
+| `gh`                                                     | gh, github | The project entry, in every pod: the repository the project's `origin` remote names, and its forks among the project's other remotes (GitHub says which); without an `origin` on GitHub, every GitHub remote of the project. Another GitHub remote gets a launch warning. |
+| `gh-owner:OWNER`                                         | gh         | The user or organization itself: listing its repositories, creating repositories in it, forking into it.                                                                                                                                                                  |
+| `gh-owner`                                               | gh         | The project entry, in every pod: the account the pod acts as.                                                                                                                                                                                                             |
+| `gh-project:OWNER/NUMBER`, `gh-project:OWNER`            | gh         | A project board, or every board of OWNER. No project entry.                                                                                                                                                                                                               |
+| `gh-search:OWNER/REPO`, `gh-search:OWNER`, `gh-search:*` | gh         | `gh search` limited to a repository or an owner; `*`: across GitHub, as the account sees it, private repositories included, and queries with `OR`, `NOT` or parentheses.                                                                                                  |
+| `gh-search`                                              | gh         | The project entry, only when written: searches in the `gh` project entry's repositories.                                                                                                                                                                                  |
+| `rad:RID`                                                | rad        | A Radicle repository.                                                                                                                                                                                                                                                     |
+| `rad`                                                    | rad        | The project entry: the project's `rad://` remotes. In every pod with `[rad] autodetect`.                                                                                                                                                                                  |
+| `ssh:HOST`, `ssh:USER@HOST`                              | ssh        | A host as named in the host's ssh config: as the user that config gives it (its `User`, else your user name), or as USER. No project entry.                                                                                                                               |
+| `git-local:PATH`                                         | git-sign   | Signing in a repository with no GitHub or Radicle remote, by its folder.                                                                                                                                                                                                  |
+| `git-local`                                              | git-sign   | The project entry, in every pod: the project folder and the repositories under it, when it's a git repository.                                                                                                                                                            |
+
+Values take shell-style patterns, case-insensitive. Forks and repositories the session creates
+join the scope. `apod broker scopes` lists every kind, your extensions' included. Entries of a
+kind whose extension is off for the pod are dropped from its scope.
+
+**Levels.** Each includes the ones before it. `none`, every kind's first, keeps the target in
+scope with only what it lists. `apod broker scopes KIND` prints the same, from the extensions
+loaded.
+
+- **`gh`**, default `write` (`[gh] default_level`):
+  - `none`: github `fetch`, `fetch public`;
+  - `read`: gh `pr list`, `pr view`, `pr diff`, `pr checks`, `pr status`, `issue list`,
+    `issue view`, `issue status`, `run list`, `run view`, `run watch`, `workflow list`,
+    `workflow view`, `repo view`, `label list`, `release list`, `release view`, `cache list`,
+    `ruleset list`, `ruleset view`, `repo gitignore *`, `repo license *`,
+    `api GET /repos/{repo}`, `api GET /repos/{repo}/*`, `api GET /rate_limit`,
+    `graphql query repository`, `rateLimit`, `node`, `nodes`;
+  - `triage`: gh `issue create`, `issue comment`, `issue edit`, `issue close`, `issue reopen`,
+    `pr comment`, `label create`, `label edit`, `api POST /repos/{repo}/issues/*/comments`,
+    `api PATCH /repos/{repo}/issues/comments/*`, `graphql mutation addComment`, `updateIssue`,
+    `addLabelsToLabelable`, `removeLabelsFromLabelable`;
+  - `write`: gh `pr create`, `pr edit`, `pr ready`, `api POST /repos/{repo}/pulls/*/comments`,
+    `api POST /repos/{repo}/pulls/*/comments/*/replies`, `graphql mutation
+    addPullRequestReviewComment`, `addPullRequestReviewThread`,
+    `addPullRequestReviewThreadReply`, `resolveReviewThread`; github `push branch`,
+    `push force`; git-sign `commit`, `tag`;
+  - `maintain`: gh `pr merge`, `pr review`, `pr close`, `pr reopen`, `pr update-branch`,
+    `run rerun`, `run cancel`, `workflow run`, `graphql mutation mergePullRequest`,
+    `addPullRequestReview`, `submitPullRequestReview`; github `push default-branch`,
+    `push tag`, `push delete`.
+- **`gh-owner`**, default `read` (`[gh] default_level`): `read`: gh `repo list`,
+  `graphql query organization`, `user`, `repositoryOwner`; `create`: gh `repo create`,
+  `repo fork`. `gh:OWNER` at `read` or above also gives `gh-owner:OWNER` `read`.
+- **`gh-project`**, default `read` (`[gh] default_level`):
+  - `read`: gh `project list`, `project view`, `project item-list`, `project field-list`,
+    `graphql query node`, `nodes`;
+  - `write`: gh `project item-add`, `project item-edit`, `project item-archive`,
+    `project item-create`, `issue edit --add-project`, `issue edit --remove-project`,
+    `pr edit --add-project`, `pr edit --remove-project`, `graphql mutation
+    addProjectV2ItemById`, `updateProjectV2ItemFieldValue`, `updateProjectV2ItemPosition`,
+    `clearProjectV2ItemFieldValue`, `archiveProjectV2Item`, `addProjectV2DraftIssue`;
+  - `admin`: gh `project field-create`, `project mark-template`, `project copy`,
+    `project link`, `graphql mutation createProjectV2Field`, `updateProjectV2Field`.
+- **`gh-search`**, no levels: gh `search issues`, `search prs`, `search code`,
+  `search commits`, `search repos`, where it's in scope. A `gh` entry at `read` or above also
+  allows them where it reads.
+- **`rad`**, default `write` (`[rad] default_level`): `none`: rad `fetch`; `read`: nothing more;
+  `write`: rad `push branch`, `push patch`, `push force`, git-sign `commit`, `tag`;
+  `maintain`: rad `push default-branch`, `push tag`, `push delete`.
+- **`ssh`**, default `connect` (`[ssh] default_level`): `connect`: `ssh:connect`; `login`:
+  `ssh:login`.
+- **`git-local`**, default `sign` (`[git-sign] default_level`): `sign`: git-sign `commit`, `tag`.
+
+In no level, so allowed only by `allow` (or your approval): every gh command not listed above
+(`repo edit`, `repo delete`, `release create`, `secret`, `variable`, `gist`, ...),
+`gh:pr merge --admin`, `gh:repo create --public`, the other `gh project` commands,
+`github:push other-ref`, `rad:push other-ref`, `ssh:connect port`, `git-sign:as other`,
+`git-sign:other`, `notify:send`, `notify:urgent`, `clipboard:image`.
 
 ## How requests are classified
 
-The broker turns each request into actions (what it does) and targets (what it touches).
+The broker turns each request into actions (what it does) and targets (what it touches). An
+action is checked against the level of each target whose kind lists it (or of the targets the
+extension binds it to); the other targets need only be in scope ([guide](guides.md#scope-and-levels)).
 
 - **gh** (`gh:` actions): commands by their full name, aliases resolved (`pr ls` is `pr list`);
   risky flags as their own actions (`pr merge --admin`). `gh api` by method and path, with the
   repository as `{repo}` and owners as `{owner}` (`api GET /repos/{repo}/pulls/*`). GraphQL
   (`gh api graphql` only) by operation and top-level field (`graphql mutation addComment`), with
-  `repository`, `organization`/`user` arguments and node ids (looked up on GitHub) as targets; a
-  query or mutation that can't be scoped that way waits for approval. `gh search` targets its
-  `--repo` and `--owner` values and its query's `repo:`, `org:` and `user:` terms, in scope also
-  with `gh-search:KIND` (it narrows a search across GitHub), and an owner also with `gh:OWNER/*`;
-  without any, or with `OR`, `NOT` or parentheses in the query, `gh-search:KIND`
-  (`gh-search:prs`). Never allowed: `gh auth`,
+  `repository` arguments, `organization`/`user` arguments (as `gh-owner:` targets) and node ids
+  (looked up on GitHub) as targets, each field's action checked against its own targets; a
+  query or mutation that can't be scoped that way waits for approval. `repo list` and
+  `repo create` target the owner (`gh-owner:OWNER`), `repo fork` the source repository and the
+  owner it forks into, checked at the latter. `project list`, and where `project copy` copies
+  to, are checked against `gh-project:OWNER`, as are `issue edit` and `pr edit`'s
+  `--add-project` and `--remove-project`, OWNER being the repository's owner. `gh search`
+  targets its `--repo` and `--owner` values and its query's `repo:`, `org:` and `user:` terms,
+  in scope with a `gh-search:` entry that covers them, or a `gh:` entry at `read` or above
+  (`gh:OWNER` for an owner); without any, or with `OR`, `NOT` or parentheses in the query, it
+  searches across GitHub: `gh-search:*`. Never allowed: `gh auth`,
   `config`, `extension`, `alias`, `ssh-key`, `gpg-key`, `codespace`, `browse`, `repo deploy-key
   add`, and GraphQL subscriptions; `repo set-default`, `run download`, `release download` and
   `gist clone` (they need the pod's files); `pr checkout` and `repo clone` run in the pod
   instead, through git. Links in titles and bodies aren't targets.
 - **gh-api** (`gh:` actions, as for `gh api`): a request to `https://api.github.com` by method
   and path, or GraphQL by top-level field; shown as `METHOD https://api.github.com/... (direct)`.
-  It never waits for approval: what the role and scope don't allow is refused at once.
-- **github** and **rad** (git): `fetch`, `fetch public` (a public GitHub repository outside the
-  scope), and pushes by ref: `push branch`, `push default-branch`, `push tag`, `push delete`,
-  `push force` (a branch update that isn't a fast-forward, on top of the ref's own action),
-  `push other-ref` (any other ref, such as `refs/notes/*`), and
-  for Radicle `push patch` (`HEAD:refs/patches`, push options such as `-o patch.message=...`
+  It never waits for approval: what the scope's levels don't allow is refused at once.
+- **github** and **rad** (git): `fetch` (at every level, `none` too), `fetch public` (a public
+  GitHub repository outside the scope; no target, always allowed), and pushes by ref:
+  `push branch`, `push default-branch`, `push tag`, `push delete`, `push force` (a branch
+  update that isn't a fast-forward, on top of the ref's own action), `push other-ref` (any other
+  ref, such as `refs/notes/*`), and for Radicle `push patch` (`HEAD:refs/patches`, push options such as `-o patch.message=...`
   passed on). `--force-with-lease` and `--force` look the same to the broker: the lease is checked
   by git in the pod. For GitHub, the broker reads the commits in the push and asks GitHub about
   the ones it already has; a push it can't show to be a fast-forward counts as a force push. A
@@ -310,14 +379,16 @@ The broker turns each request into actions (what it does) and targets (what it t
   `git fetch github.com/OWNER/REPO (not found as LOGIN)`.
 - **git-sign**: `git-sign:commit`, `git-sign:tag`; `git-sign:as other` when the author, committer or tagger isn't
   the profile's identity; `git-sign:other` for anything that isn't a commit or tag. The target is the
-  repository, by the remote the branch pushes to, else its folder (`git-local:`).
+  repository, by the remote the branch pushes to, else its folder (`git-local:`): signing is
+  `write` on `gh:` and `rad:`, as pushing is, and `sign` on `git-local:`.
 - **ssh**: `ssh:login` to the host whose host key the pod's ssh binds to the agent (OpenSSH
   8.9's `session-bind`, matched against the host's `known_hosts`), every hop of a forwarded agent
   included; `ssh:connect` for the connection through the broker, which follows the host's ssh
   config for the name (`HostName`, `Port`, and `User` unless the entry is `USER@NAME`);
   `ssh:connect port` for a port other than the host's ssh port.
-- **notify**: `notify:send`, `notify:urgent`; no target.
-- **clipboard**: `clipboard:image` to read an image from the host's clipboard; no target.
+- **notify**: `notify:send`, `notify:urgent`; no target, and in no level: the profile's `allow`.
+- **clipboard**: `clipboard:image` to read an image from the host's clipboard; no target, and in
+  no level: the profile's `allow`.
   Listing its image types isn't checked.
 
 ## Environment variables
@@ -351,7 +422,7 @@ apod's files are in four folders, after the XDG Base Directory specification (on
 | ------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | config: `$APOD_CONFIG_DIR`, else `${XDG_CONFIG_HOME:-~/.config}/apod`                | What you write: `config.toml` (the extension tables shared by every profile), `roles.toml` (your roles), `extensions/` (your [broker extensions](../EXTENSIONS.md)), `profiles/NAME.toml` (a [profile](#profiletoml)), `profiles/NAME.google-credentials.json` (its Google OAuth client), `presets/NAME.toml` (a [preset](#presets)).                                                                                                                                                         |
 | data: `$APOD_DATA_DIR`, else `${XDG_DATA_HOME:-~/.local/share}/apod`                 | What you'd back up: `profiles/NAME/home/` (each profile's home), `worklog/<id>/worklog.md` (each session's [work log](guides.md#work-logs)).                                                                                                                                                                                                                                                                                                                                                  |
-| state: `$APOD_STATE_DIR`, else `${XDG_STATE_HOME:-~/.local/state}/apod`              | What the tools write: `history.jsonl` (every launch, for `apod history` and `apod resume`), `broker/` (the broker's state: `log.jsonl`, every request; `broker.log`, its own log; `grants.json`, approvals for roles; `sessions/<id>.json`, each session's saved state), `selinux` (written by `apod selinux install`).                                                                                                                                                                       |
+| state: `$APOD_STATE_DIR`, else `${XDG_STATE_HOME:-~/.local/state}/apod`              | What the tools write: `history.jsonl` (every launch, for `apod history` and `apod resume`), `broker/` (the broker's state: `log.jsonl`, every request; `broker.log`, its own log; `grants.json`, approvals for profiles; `sessions/<id>.json`, each session's saved state), `selinux` (written by `apod selinux install`).                                                                                                                                                                    |
 | runtime: `$APOD_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/apod`, else `$TMPDIR/apod-$UID` | Sockets only, mode 0700 (apod refuses one that isn't yours and private), gone at logout: the broker's `admin.sock` and `agent.sock` (its ssh-agent), `sessions/<id>/` (the folder a pod mounts at `/run/apod-broker`), `ssh-NAME-PID.sock` (a per-run ssh-agent). A session's state is in the state folder, so it comes back after a broker restart. A broker whose runtime folder went (at logout, without `loginctl enable-linger`) exits within seconds; the next launch starts a new one. |
 
 `apod broker paths` (`apod-broker paths`) prints where they are (`--json` for scripts).

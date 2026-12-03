@@ -1134,9 +1134,9 @@ def project_repos(cfg, reg):
     if not origin:
         return repos
     others = [r for r in repos if r != origin]
-    if not others:
-        return [origin]
     user = reg.get("gh_user") or cfg.get("user", "")
+    if not others or not user:  # never the host's active login: without an account, origin alone
+        return [origin]
 
     def network(r):
         try:

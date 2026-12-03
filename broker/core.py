@@ -484,7 +484,8 @@ def parse_scope(entry):
                           f"(known: {known})")
     level = None
     head, colon, tail = rest.rpartition(":")
-    if colon and re.fullmatch(r"[a-z][a-z-]*", tail.lower()):
+    # A word after the last ":" is a level, unless what's before has a ":" too (an IPv6 address).
+    if colon and (tail.lower() in k.levels or re.fullmatch(r"[a-z][a-z-]*", tail.lower()) and ":" not in head):
         if tail.lower() not in k.levels:
             raise BrokerError(f"scope entry {e!r}: {k.prefix} has no level {tail}" +
                               (f" (its levels: {', '.join(k.levels)})" if len(k.levels) > 1 else " (it has no levels)"))
@@ -643,17 +644,19 @@ class Session:
         user approved for the profile."""
         role = role_of(self.role) if self.role else {}
         saved = load_grants()["profiles"].get(self.profile, {}).get("allow", [])
-        return (list(role.get("allow", [])) + self.extra["allow"] + list(saved),
-                list(role.get("deny", [])) + self.extra["deny"])
+        return ([renamed_action(a) for a in role.get("allow", [])] + self.extra["allow"] + list(saved),
+                [renamed_action(a) for a in role.get("deny", [])] + self.extra["deny"])
 
     def holds(self, action):
         """For a request with no target: whether an entry of a kind that lists the action is at a
-        level that has it. An action at a kind's level none (a fetch of a public repository) needs
-        no entry at all."""
+        level that has it. An action at the level none of a kind with levels (a fetch of a public
+        repository) needs no entry at all; one of a kind without levels, any entry of the kind."""
         for k in SCOPES.values():
             need = k.need(action) if k.entry else None
-            if need == "none" or need and any(k.rank(self.entry_level(k.prefix, v)) >= k.rank(need)
-                                              for v in self.scope.get(k.prefix, [])):
+            if need is None:
+                continue
+            if need == "none" and len(k.levels) > 1 or any(k.rank(self.entry_level(k.prefix, v)) >= k.rank(need)
+                                                           for v in self.scope.get(k.prefix, [])):
                 return True
         return False
 
@@ -1207,7 +1210,7 @@ def merge_config(base, over):
 
 def renamed():
     """{old name: name} of the extensions' earlier names (a provider's renamed_from): their
-    broker.toml tables, role lists and actions still work, with a warning."""
+    broker.toml tables and actions still work, with a warning."""
     return {o: p.name for p in PROVIDERS.values() for o in getattr(p, "renamed_from", []) or []}
 
 
@@ -1977,7 +1980,7 @@ def main(argv, script):
         return 0
     try:
         if cmd == "register":
-            # register --id ID --profile P [--profile-file F | --profile-dir DIR] --project DIR [--role R] [--gh-user U] [--scope S]... [--remote URL]...
+            # register --id ID --profile P [--profile-file F | --profile-dir DIR] --project DIR [--role R] [--gh-user U] [--scope S]... [--remote URL]... [--origin URL]
             r = {"scope": [], "remotes": []}
             it = iter(args)
             for a in it:

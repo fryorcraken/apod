@@ -5,9 +5,9 @@ host's [broker](docs/guides.md#the-broker), the pod holds no credentials, and th
 decide what it can do (see [Concepts](#concepts)):
 
 - its **profile** is *who* acts: the git identity, the GitHub account and the keys;
-- its **role** is *what* it may do: a named list of actions, such as open a PR, push a branch,
-  sign a commit or log in over ssh;
-- its **scope** is *where*: the repositories, project boards and hosts those actions may touch.
+- its **scope** is *where*: the repositories, project boards and hosts it may touch;
+- each scope entry's **level** is *what* it may do there: `read`, `triage`, `write` or
+  `maintain` on a GitHub repository, `connect` or `login` on a host.
 
 Anything outside them waits for your approval. The agent runs with no permission prompts; the
 container, not the agent, is the security boundary.
@@ -34,14 +34,15 @@ Then I wanted agents to do some GitHub work too: push branches, open PRs, commen
 cards on a project board. Handing a pod a token gives it everything that token can do, and
 fine-grained tokens are tedious to make and still coarse (a repository, not "open PRs here but
 don't merge"). So apod's [broker](docs/guides.md#the-broker) keeps credentials on the host and
-acts for the pod: each pod gets a role (what it may do) and a scope (what it may touch), and
-anything else waits for my approval in a TUI. The few prompts left are the ones worth reading.
+acts for the pod: each pod gets a scope (what it may touch), each entry at a level (what it may
+do there: read this repository, push branches to that one), and anything else waits for my
+approval in a TUI. The few prompts left are the ones worth reading.
 
 The broker is software, not an agent: it checks rules, it doesn't make judgement calls.
 
 The same pattern fits more than GitHub: Radicle pushes, signing commits with a key the pod never
-sees, ssh to my hosts without a key per pod. So the broker is a small core (sessions, roles,
-scope, approvals, the audit log) with each of these as an extension, and adding another is a
+sees, ssh to my hosts without a key per pod. So the broker is a small core (sessions, scope and
+levels, approvals, the audit log) with each of these as an extension, and adding another is a
 single Python file: see [EXTENSIONS.md](EXTENSIONS.md).
 
 ## Where it lives
@@ -101,7 +102,7 @@ apod me -a opencode        # opencode instead
 apod me -a bash            # a shell in the pod
 apod me -- --resume        # anything after -- goes to the agent
 apod me ~/src/other        # another folder than the current one
-apod me -p logos           # with a preset: its image and mounts, a role, a scope (docs/reference.md#presets)
+apod me -p logos           # with a preset: its image and mounts, a scope (docs/reference.md#presets)
 ```
 
 ### Quick start with GitHub
@@ -114,21 +115,21 @@ the pod.
 gh auth login                         # as the bot; then gh auth switch back to your own account
 mkdir -p ~/.config/apod/profiles
 cat > ~/.config/apod/profiles/bot.toml <<'TOML'
-role = "dev"                          # PRs, issues, branch pushes; anything else waits for you
 [gh]
 user = "my-bot"                       # the host gh login the broker acts as
 TOML
-cd ~/src/some-repo && apod bot        # gh and git push work in the pod, within the role and scope
+cd ~/src/some-repo && apod bot        # gh and git push work in the pod: PRs, issues, branch pushes there
 ```
 
 ```sh
-apod broker                           # in another terminal: approve what's out of role or scope
+apod broker                           # in another terminal: approve what the scope's levels don't allow
 ```
 
 Commits use your host's git identity; to commit as the bot, set `[git]` in the profile's `profile.toml` (see
-the [GitHub guide](docs/guides.md#github)). The folder's GitHub remote is in scope;
-`apod bot --role pm` takes another role for one launch. The [GitHub guide](docs/guides.md#github)
-has the details, and the other guides cover Radicle, signing, ssh and the rest.
+the [GitHub guide](docs/guides.md#github)). The folder's `origin` repository (and its forks) is
+in scope at `write`; `apod bot --role reader` makes it read-only for one launch. The
+[GitHub guide](docs/guides.md#github) has the details, and the other guides cover Radicle,
+signing, ssh and the rest.
 
 ### Permission prompts
 
@@ -141,45 +142,47 @@ since the container is the boundary:
   runs with `--standalone`, a private server per pod instead of opencode's background service,
   which pods of the same profile would otherwise share through their common home.
 
-At startup, the agent is told what is mounted and what isn't, and, with the broker, its role
-and scope.
+At startup, the agent is told what is mounted and what isn't, and, with the broker, its scope
+and each entry's level.
 
 ## Concepts
 
-A launch combines a **profile**, a **role**, a **scope**, any **presets** and a **path** into a
-**session**: `apod <profile> [-p PRESET]... [--role ROLE] [--scope SCOPE]... <path>`. The profile
-is *who*, the role is *what*, the scope is *where*, and a preset is a kind of job: *with what*
-(the pod's image and mounts), and the role and scope it comes with, if it says.
+A launch combines a **profile**, a **scope**, any **presets** and a **path** into a **session**:
+`apod <profile> [-p PRESET]... [--role ROLE] [--scope SCOPE]... <path>`. The profile is *who*, the
+scope is *where*, each entry's level *what*, and a preset is a kind of job: *with what* (the pod's
+image and mounts), and the scope it comes with, if it says.
 
-| Term          | What it is                                                                                                                                                                                                                                                                                                                                                                                         | Where it's set                                                                                                                                                                                                                                                               |
-| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Extension** | Something the broker can do for a pod: `gh`, git to GitHub or Radicle, commit signing, ssh. Each one names its **actions** (`gh:pr create`, `ssh:login`) and declares the **kinds** of target it handles (`gh:` for repositories, `gh-project:` for boards, `ssh:` for hosts). Roles list actions, scopes list targets of those kinds.                                                             | Shipped ones in `extensions/`; yours in `~/.config/apod/extensions/`. `apod broker extensions` lists them.                                                                                                                                                                   |
-| **Profile**   | *Who* acts: the git identity (your host's, unless `[git]` sets another), the GitHub account (`[gh] user`), the keys it signs and logs in with, its home (agent login, history, settings), and its own mounts, image and network. One per identity: a kind of job is a preset. Everything but the home is in one file, `profile.toml`; `apod migrate` converts older profiles.                      | `~/.config/apod/profiles/<profile>.toml` ([reference](docs/reference.md#profiletoml))                                                                                                                                                                                        |
-| **Preset**    | A kind of job, for any profile: *with what* the pod runs (an image, mounts, network, volumes and environment: a `[pod]` table), and optionally a `role` and `scope`, as `--role` and `--scope`. Presets are merged (two that set the same thing differently are an error) over the profile, the command line over them. Never the identity, `allow`/`deny` or connectors: those are the profile's. | `~/.config/apod/presets/<preset>.toml`, picked with `-p` ([reference](docs/reference.md#presets)); `apod presets` lists them.                                                                                                                                                |
-| **Role**      | *What* a pod may do without asking: a named list of actions, per extension (`gh` commands, git pushes, signing, ssh logins).                                                                                                                                                                                                                                                                       | Built in: `reader`, `dev`, `maintainer`, `pm`, `ops`; `~/.config/apod/roles.toml` adds to them or denies from them ([how](docs/guides.md#roles-and-scope)). A profile's `role =` (plus its own `allow`/`deny`) in `profile.toml`, a preset's, or `--role`; default `reader`. |
-| **Scope**     | *Where* those actions may happen: targets written `KIND:VALUE`, such as `gh:OWNER/REPO`, `gh-project:OWNER/N`, `rad:RID`, `ssh:HOST`.                                                                                                                                                                                                                                                              | The path's GitHub remotes and folder, automatically (and its Radicle remotes with `[rad] autodetect`); the profile's `scope` in `profile.toml`; the presets'; `--scope`.                                                                                                     |
-| **Path**      | The folder the agent works in: mounted read-write (a linked worktree's repository `.git` too, but for the other worktrees' records); its git remotes join the scope.                                                                                                                                                                                                                               | The folder argument, else the current folder.                                                                                                                                                                                                                                |
-| **Session**   | One running pod, registered with the broker, with what you approve "for the session". It ends with the pod.                                                                                                                                                                                                                                                                                        | Each launch.                                                                                                                                                                                                                                                                 |
+| Term          | What it is                                                                                                                                                                                                                                                                                                                                                                                                           | Where it's set                                                                                                                                                                                                                                                 |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Extension** | Something the broker can do for a pod: `gh`, git to GitHub or Radicle, commit signing, ssh. Each one names its **actions** (`gh:pr create`, `ssh:login`) and declares the **kinds** of target it handles (`gh:` for repositories, `gh-project:` for boards, `ssh:` for hosts), with their levels. Scopes list targets of those kinds.                                                                                | Shipped ones in `extensions/`; yours in `~/.config/apod/extensions/`. `apod broker extensions` lists them.                                                                                                                                                     |
+| **Profile**   | *Who* acts: the git identity (your host's, unless `[git]` sets another), the GitHub account (`[gh] user`), the keys it signs and logs in with, its home (agent login, history, settings), and its own mounts, image and network. One per identity: a kind of job is a preset. Everything but the home is in one file, `profile.toml`; `apod migrate` converts older profiles.                                        | `~/.config/apod/profiles/<profile>.toml` ([reference](docs/reference.md#profiletoml))                                                                                                                                                                          |
+| **Preset**    | A kind of job, for any profile: *with what* the pod runs (an image, mounts, network, volumes and environment: a `[pod]` table), and optionally a `scope` (its entries with their levels), as `--scope`. Presets are merged (two that set the same thing differently are an error) over the profile, the command line over them. Never the identity, the role, `allow`/`deny` or connectors: those are the profile's. | `~/.config/apod/presets/<preset>.toml`, picked with `-p` ([reference](docs/reference.md#presets)); `apod presets` lists them.                                                                                                                                  |
+| **Scope**     | *Where* the pod may act: entries written `KIND[:VALUE][:LEVEL]`, such as `gh:OWNER/REPO`, `gh-project:OWNER/N:write`, `rad:RID`, `ssh:HOST:login`. The kind alone is the project's entry: `gh` is the path's `origin` repository and its forks.                                                                                                                                                                      | The path's `origin` repository and folder, automatically (and its Radicle remotes with `[rad] autodetect`); the profile's `scope` in `profile.toml`; the presets'; `--scope`; approvals saved for the profile.                                                 |
+| **Level**     | *What* a pod may do on a target without asking. Each kind has its own, in order, each including the ones before it: `gh:` `read`, `triage`, `write`, `maintain`; `ssh:` `connect`, `login`. Actions no level holds (`notify:send`) need the profile's `allow`.                                                                                                                                                       | Each scope entry (`gh:acme/widget:read`). Without one, its kind's default: `--role`'s, else `[gh] default_level` (or its extension's) in `profile.toml`, else the profile's role's, else the extension's own (`gh`: `write`) ([how](docs/guides.md#defaults)). |
+| **Role**      | A named set of default levels, for the entries written without one (`reader`: `gh` at `read`; `maintainer`: `gh` at `maintain`), with its own `allow` and `deny`.                                                                                                                                                                                                                                                    | Built in: `reader`, `dev`, `maintainer`, `pm`, `ops`; `~/.config/apod/roles.toml` adds to them. A profile's `role =` in `profile.toml`, or `--role` for one launch; optional.                                                                                  |
+| **Path**      | The folder the agent works in: mounted read-write (a linked worktree's repository `.git` too, but for the other worktrees' records); its `origin` repository and that repository's forks join the scope.                                                                                                                                                                                                             | The folder argument, else the current folder.                                                                                                                                                                                                                  |
+| **Session**   | One running pod, registered with the broker, with what you approve "for the session". It ends with the pod.                                                                                                                                                                                                                                                                                                          | Each launch.                                                                                                                                                                                                                                                   |
 
 The broker reads each request from a pod as **actions** (what it does) and **targets** (what it
-touches). The role lists actions, the scope lists targets:
+touches). The scope says which targets, and at which level; a level, which actions:
 
-| In the pod                                 | Action                   | Target                                        |
-| ------------------------------------------ | ------------------------ | --------------------------------------------- |
-| `gh pr create` in a clone of `acme/widget` | `gh:pr create`           | `gh:acme/widget`                              |
-| `git push rad HEAD:refs/patches`           | `rad:push patch`         | `rad:z2CjA…` (the repository)                 |
-| `ssh devbox`                               | `ssh:login`              | `ssh:you@devbox` (in scope with `ssh:devbox`) |
-| `gh api /rate_limit`                       | `gh:api GET /rate_limit` | none: it touches no repository                |
+| In the pod                                 | Action                   | Target                                        | Goes through at           |
+| ------------------------------------------ | ------------------------ | --------------------------------------------- | ------------------------- |
+| `gh pr create` in a clone of `acme/widget` | `gh:pr create`           | `gh:acme/widget`                              | `write`                   |
+| `git push rad HEAD:refs/patches`           | `rad:push patch`         | `rad:z2CjA…` (the repository)                 | `write`                   |
+| `ssh devbox`                               | `ssh:login`              | `ssh:you@devbox` (in scope with `ssh:devbox`) | `login`                   |
+| `gh api /rate_limit`                       | `gh:api GET /rate_limit` | none: it touches no repository                | `read`, on any `gh` entry |
 
 A target is written like a scope entry, `KIND:VALUE`: the kind says what sort of thing it is (a
 GitHub repository, a project board, a host), the value which one. An action's prefix is its
 extension's name; a target's kind is one its extension declared, and one extension can declare
-several (`gh` declares `gh:` and `gh-project:`); `apod broker scopes` lists them. Roles
-exist because there are too many actions to list one by one per profile: each built-in role
-bundles the actions for a kind of job. The broker lets a request through when the role
-allows every action and every target is in the scope (a request with no target needs only the
-role); anything else waits for you. You can approve it once, for the session, or for the role
-(every profile with that role, now and later), so prefer the session for one-offs.
+several (`gh` declares `gh:`, `gh-owner:`, `gh-project:` and `gh-search:`); `apod broker scopes`
+lists them, with their levels. Levels exist because there are too many actions to list one by one
+per profile: each level bundles the actions for a kind of work on that kind of target. The broker
+lets a request through when every target is in the scope and each action is allowed by the
+level of the targets it acts on (a request with no target, by any entry's level); anything else
+waits for you. You can approve it once, for the session, or for the profile (its later launches
+too), so prefer the session for one-offs.
 
 ## Built-in extensions
 
@@ -202,8 +205,8 @@ Everything the broker does for a pod is an extension, each with its own guide:
 
 The broker loads them all, but each is on for a pod only when it's set up and has something in
 the pod's scope to act on. The [overview](docs/guides.md#built-in-extensions) has the rules,
-what each needs to be set up, and how to turn one off. On the host, `apod broker extensions NAME` shows an extension's guide and what
-each role may do with it. Yours go in `~/.config/apod/extensions/`
+what each needs to be set up, and how to turn one off. On the host, `apod broker extensions NAME` shows an extension's guide and its
+levels. Yours go in `~/.config/apod/extensions/`
 ([EXTENSIONS.md](EXTENSIONS.md)).
 
 ## Documentation
@@ -212,7 +215,7 @@ each role may do with it. Yours go in `~/.config/apod/extensions/`
   [GitHub](docs/guides.md#github), [Radicle](docs/guides.md#radicle),
   [signing commits](docs/guides.md#signing-commits), [ssh](docs/guides.md#ssh),
   [notifications](docs/guides.md#notifications),
-  [roles and scope](docs/guides.md#roles-and-scope),
+  [scope and levels](docs/guides.md#scope-and-levels),
   [approving requests](docs/guides.md#approving-requests),
   [tokens instead of the broker](docs/guides.md#without-the-broker-tokens),
   [migrating old profiles to profile.toml](docs/guides.md#migrating-to-profiletoml),
@@ -222,7 +225,8 @@ each role may do with it. Yours go in `~/.config/apod/extensions/`
   [work logs](docs/guides.md#work-logs),
   [history, resume and herdr](docs/guides.md#history-resume-and-herdr).
 - **[Reference](docs/reference.md):** every command and option, the `profile.toml` schema,
-  the `roles.toml` format, scope kinds, how requests are classified, environment variables.
+  scope kinds and their levels, the `roles.toml` format, how requests are classified,
+  environment variables.
 - **[EXTENSIONS.md](EXTENSIONS.md):** writing a broker extension. Everything the broker does is
   one; yours go in `~/.config/apod/extensions/`, and can replace the shipped ones.
 - **[SECURITY.md](SECURITY.md):** the threat model, what apod guarantees, and what it doesn't.
@@ -243,7 +247,7 @@ doesn't protect against, a hardening checklist, and how to report a vulnerabilit
   path (the folder it works in), the profile's home and the profile's mounts (and apod refuses mounts
   that would expose its own files: its folders and its checkout).
 - With the broker, pods hold no token or key. Every GitHub, Radicle, signing and ssh request is
-  checked against the role and scope, and anything else waits for your approval.
+  checked against the scope and its levels, and anything else waits for your approval.
 - Pods can still damage what's in scope, send what they can read over the network, and write
   files in that folder (`.git/hooks`, `.claude/settings.json`) that run when you use it on the
   host. Give pods their own worktrees, one per pod. A linked worktree shares its repository's

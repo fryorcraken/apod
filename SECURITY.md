@@ -28,7 +28,7 @@ steered by what it reads. A README, an issue, a web page or a dependency can car
 **The goal:** the agent runs with no permission prompts, and a misbehaving one is limited to:
 
 - the project folder and what the profile mounts;
-- whatever the profile's role and scope allow (with the broker);
+- whatever the scope's levels and the profile's `allow` allow (with the broker);
 - anything you approve, which you see as it happens.
 
 apod does not try to make the agent's work *correct*. It limits how much damage the agent can
@@ -64,8 +64,8 @@ do and leaves a record of what it did.
   the `APOD_*_DIR` and `XDG_*` variables put them, and `~/.agent-pod`, which an older apod may
   still read; `~/.agent-pod` or `APOD_ROOT` in the legacy layout) or, read-write, the apod checkout, whether it comes from the profile, a preset or `--ro`/`--rw`, and a
   read-write mount of your home folder. A pod that could write its `profiles/<profile>.toml` could
-  give itself a role, scope and extensions on its next launch (and one that could write a
-  `presets/NAME.toml`, a role, scope and mounts); one that could write the checkout
+  give itself a scope, levels and extensions on its next launch (and one that could write a
+  `presets/NAME.toml`, a scope and mounts); one that could write the checkout
   could change the code the broker runs on the host; the data folder holds every profile's login,
   the state folder the broker's approvals, sessions and the gh-api CA's key, and the runtime
   folder its sockets (through the admin socket, a pod could approve its own requests: a socket on
@@ -95,14 +95,14 @@ do and leaves a record of what it did.
   neither the profile's file nor podman's command line). Whatever is passed is in the pod: an API
   key passed this way is the agent's to use, whichever profile launches with that preset, so keep
   an account's keys in its profile.
-- **A preset's role and scope are the command line's.** A preset (`-p`) sets `[pod]` keys
-  (image, mounts, network, volumes, environment) and, optionally, a `role` and a `scope`, which
-  apod passes to the broker as `--role` and `--scope`: a launch with a preset may do what the same
-  launch with those options may. Its scope only adds; its role replaces the profile's, a wider one
-  as well as a narrower one, so a preset is as trusted as the profile files beside it (both in
-  the config folder, which the guard keeps out of the pods). It can't set the identity, the
-  profile's `allow` and `deny`, connectors or an extension's table, and the broker never reads it:
-  the role and scope it ends with are in the session, and in `apod broker sessions`.
+- **A preset's scope is the command line's.** A preset (`-p`) sets `[pod]` keys (image, mounts,
+  network, volumes, environment) and, optionally, a `scope`, which apod passes to the broker as
+  `--scope`: a launch with a preset may do what the same launch with that option may. Its scope
+  only adds, but its entries can carry any level, so a preset is as trusted as the profile files
+  beside it (both in the config folder, which the guard keeps out of the pods). It can't set the
+  identity, the role or default levels, the profile's `allow` and `deny`, connectors or an
+  extension's table, and the broker never reads it: the scope it ends with, each entry at its
+  level, is in the session, and in `apod broker sessions`.
 - **Processes:** the host's processes, other pods and their files are not visible.
 - **The desktop:** no display or Wayland socket is passed in. With `[clipboard] enabled`, the
   pod can ask the broker for an image on your clipboard (`clipboard:image`, checked like any
@@ -115,7 +115,7 @@ do and leaves a record of what it did.
   a token one printed) and whatever its pods wrote there, their Claude login included if one
   copied it in: mount them only in a pod you'd trust with what that profile's pods could read.
 - **The agent is told what it can see:** Claude's system prompt lists the mounts and, with the
-  broker, the role and scope. That's for the agent's benefit, not a security control.
+  broker, the scope and each entry's level. That's for the agent's benefit, not a security control.
 
 ### Credentials stay on the host (broker)
 
@@ -137,13 +137,14 @@ With the broker (`broker = true` in `profile.toml`, the default), a pod holds no
 - **Extensions are off unless set up.** Every extension is loaded, but is on for a pod only when
   its `profile.toml` table sets it up (an account, a key, `[rad] autodetect`), it isn't
   `enabled = false`, and the pod's scope has something of its kind. A folder's `rad://` remote
-  alone doesn't give a pod Radicle, and keys are unlocked only for roles that use them.
+  alone doesn't give a pod Radicle, and keys are unlocked only when the pod's levels (or `allow`)
+  use them.
 - **The broker listens only on unix sockets,** in apod's runtime folder (`$XDG_RUNTIME_DIR/apod`,
   mode 0700, which apod refuses to use if it isn't yours and private; `~/.agent-pod/broker/` in the
   legacy layout): a directory per pod, `sessions/<id>/`, mounted into that pod alone, and an admin
   socket. There is no TCP listener.
 - **The pod's directory is the pod's.** It's mounted read-write, so the broker keeps nothing it
-  trusts there: a session's role, scope and approvals are saved in the state folder
+  trusts there: a session's scope, levels and approvals are saved in the state folder
   (`broker/sessions/<id>.json`), out of the pod's reach, and what the broker writes into the pod's
   directory (ssh `known_hosts`, signers) only informs tools in the pod.
 
@@ -158,10 +159,15 @@ The broker turns each request into actions and targets, and checks them before a
   `ssh:login`.
 - **Targets** are what it touches: a repository, a project board, a Radicle repo, a host, a git
   identity.
-- **The checks:** the role must allow every action, and every target must be in the session's
-  scope. Anything else waits for your approval, and it's refused if you don't answer in time
-  (90 s by default).
-- **Some actions are never allowed,** whatever the role or approvals say:
+- **The checks:** every target must be in the session's scope, and each action must be allowed
+  by the level of the targets it acts on (each target whose kind lists it, or those the
+  extension binds it to), or by the profile's `allow`. A request with no target needs an entry
+  whose level holds the action. When several entries cover a target, an exact name beats a
+  pattern, an entry you wrote beats a project entry the pod got without asking, then the
+  highest level wins: a narrow entry can lower a pattern's level (`gh:acme/secrets:read` under
+  `gh:acme:write`). Anything else waits for your approval, and it's refused if you don't answer
+  in time (90 s by default).
+- **Some actions are never allowed,** whatever the levels or approvals say:
   - every `gh auth`, `gh config`, `gh extension`, `gh alias`, `gh ssh-key`, `gh gpg-key` and
     `gh codespace` command;
   - `gh repo deploy-key add`;
@@ -204,8 +210,9 @@ The broker turns each request into actions and targets, and checks them before a
   targets, the decision and the exit code.
 - **You can follow it live:** in `apod broker` (the TUI), or with `apod broker log -f`.
 - **You can withdraw approvals:** approvals for a session end with the pod, and you can remove a
-  scope entry or grant in the TUI. Approvals for a role are kept in
-  `~/.local/state/apod/broker/grants.json` and apply to every profile with that role.
+  scope entry or grant in the TUI. Approvals for a profile (scope entries with their levels, and
+  actions) are kept in `~/.local/state/apod/broker/grants.json` and apply to that profile's later
+  launches, its actions to its running pods too; `apod broker grants rm` removes one.
 
 ## What apod assumes
 
@@ -217,31 +224,34 @@ The broker turns each request into actions and targets, and checks them before a
   don't mount them into a pod.
 - **You read what you approve.** Approve by the actions and targets the broker lists, not by the
   one-line summary, which the agent's arguments partly shape.
-- **The host's `gh` logins are the accounts you mean pods to act as.** A role limits what a
-  pod can do with an account. It doesn't limit the account itself.
-- **Scope entries are as narrow as you write them.** `gh:fryorcraken/*` covers every repository of
-  that account. `ssh:nas` allows one user on nas, the one your ssh config logs in as (its
+- **The host's `gh` logins are the accounts you mean pods to act as.** Levels limit what a pod
+  can do with an account. They don't limit the account itself.
+- **Scope entries are as narrow as you write them.** `gh:fryorcraken` covers every repository of
+  that account, at the default level (`write`, unless a setting or role says otherwise) when the
+  entry gives none. `ssh:nas` allows one user on nas, the one your ssh config logs in as (its
   `User`, else your user name); `ssh:root@nas` allows root.
 
 ## What apod does not protect against
 
 - **Anything on a host a pod can ssh to.** An ssh login gives the pod a shell: it can run any
   command there, as that account, and the broker sees none of it. Adding a host to a pod's scope
-  hands it everything that account can do there; only the list of hosts (and users) is
+  at `login` (or approving a login) hands it everything that account can do there; only the list of hosts (and users) is
   enforced. Use an unprivileged account per host, and scope pods to the hosts their job needs.
-- **Damage within the scope.** Anything the role allows on a target in scope happens without
-  asking. Examples: a `dev` pod can push branches, open PRs and comment on issues in those
-  repositories, and a `pm` pod can edit issues and boards. Give each profile the narrowest
-  role and scope that fit the job.
+- **Damage within the scope.** Anything a target's level allows happens without asking. Examples:
+  at `write`, the default, a pod can push branches, open PRs and edit issues in those
+  repositories, the project's own included; at `maintain`, merge, push the default branch and tags,
+  and delete branches (protect branches on GitHub to stop that); at `gh-project` `write`, edit
+  boards. Give each profile the narrowest levels and scope that fit the job.
 - **The project folder is writable, and you run things from it on the host.** An agent can write
   `.git/hooks`, `.git/config`, `.envrc`, `.claude/settings.json`, `Makefile`s and other files
   that run code when *you* later use the repository on the host. Give pods their own worktrees,
   point `core.hooksPath` at an empty directory, and review what a pod changed before running
   anything from it. A linked worktree doesn't shield the main checkout: the hooks and config are
   in the repository's `.git`, which the pod gets read-write. Use a separate clone for that.
-- **Remotes a pod adds join later pods' scope.** At launch, the project's git remotes join the
-  scope, and a pod can edit them. A pod can put a repository in a later pod's scope, under any
-  profile: one launched in the same folder or, since linked worktrees share their config, in
+- **Remotes a pod adds join later pods' scope.** At launch, the repository the project's `origin`
+  remote names, and its forks among the other remotes, join the scope (the `gh` project entry,
+  at the default level), and so do its `rad://` remotes with `[rad] autodetect`; a pod can edit
+  them. A pod can put a repository in a later pod's scope, under any profile: one launched in the same folder or, since linked worktrees share their config, in
   the main checkout or any other worktree of the repository. Check `git remote -v` before
   launching a more powerful profile there.
 - **Work logs are written by pods.** They're the agent's account of its work, not a record (the
@@ -265,14 +275,15 @@ The broker turns each request into actions and targets, and checks them before a
   use a separate signing key for pods.
 - **Radicle identity.** Pushes go out as the host's Radicle identity unless `[rad] home` points at
   a separate one, so a pod's patches look like yours.
-- **Reads within the scope.** Roles allow broad reads on targets in scope, such as
-  `api GET /repos/{repo}/*`, and `github:fetch public` allows fetching any public repository.
+- **Reads within the scope.** `read` allows broad reads, such as `api GET /repos/{repo}/*`;
+  every level, `none` included, allows fetching; and `github:fetch public` (any public
+  repository) is always allowed.
   A fetch outside the scope also tells a pod whether the account can see a private repository:
   one GitHub answers 404 for is refused at once, while one the account can see asks you.
   Private data in scope is readable. A read can also reach past the scope: a GraphQL query is
   scoped by its top-level fields, so one on an in-scope repository can follow links to others
   (its owner's repositories, a fork's parent), and REST lists such as forks do the same. Treat
-  everything the account can read as readable. A `gh-search:` entry goes further on purpose: a
+  everything the account can read as readable. A `gh-search:*` entry goes further on purpose: a
   search across GitHub returns titles and numbers from every repository the account can read.
 - **SELinux is off for broker pods unless you install apod's module.** By default they run with
   `label=disable`, because SELinux stops a container from connecting to the broker's socket; the
@@ -285,7 +296,7 @@ The broker turns each request into actions and targets, and checks them before a
   notifications. Deny them, and stop the pod.
 - **Bugs in the broker.** The broker parses untrusted input from pods: HTTP, git pkt-lines,
   GraphQL, the ssh agent protocol, and `gh` arguments. It runs as you on the host. A parsing or
-  classification bug can let a pod do more than its role allows. Likewise, an extension is
+  classification bug can let a pod do more than its levels allow. Likewise, an extension is
   only as careful as its author: read one before you install it. The rules extensions must
   follow (treat the pod's input as hostile, classify by effect, widen the scope only from the
   host's side, fail closed) are in [EXTENSIONS.md](EXTENSIONS.md#security-rules).
@@ -308,11 +319,13 @@ The broker turns each request into actions and targets, and checks them before a
   the repositories and permissions the profile needs.
 - On SELinux hosts, run `apod selinux install` so broker and `[ssh-agent]` pods keep SELinux
   labelling.
-- Give each profile the narrowest role and scope it needs. Grant extra access per session
-  rather than per role when it's a one-off.
+- Give each profile the narrowest scope and levels it needs: `read` where a pod only reads, and
+  `maintain` only where it lands work. Grant extra access per session rather than per profile
+  when it's a one-off.
 - Give pods their own worktrees, or their own clones where the main checkout must stay out of
   reach, and set `core.hooksPath` on the host for repositories that pods write to.
-- Use a dedicated host account for agent ssh logins, and `ssh:USER@HOST` scope entries.
+- Use a dedicated host account for agent ssh logins, and `ssh:USER@HOST` scope entries, at
+  `login` only where the pod must log in without asking.
 - Use a separate key for pods' commit signatures, and a separate Radicle identity if pods
   shouldn't publish as you.
 - Keep apod's folders (`~/.config/apod`, with your extensions, `~/.local/share/apod`,

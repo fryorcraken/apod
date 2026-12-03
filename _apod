@@ -13,7 +13,7 @@ _apod_first() {
   local -a cmds
   cmds=('new:create a profile, step by step' 'migrate:move a profile'"'"'s old files into one profile.toml (--layout: ~/.agent-pod to the new layout)'
         'token:set, replace or remove a profile GitHub token' 'profiles:list profiles and token status'
-        'presets:list presets: pod settings, role and scope any profile can launch with (-p)'
+        'presets:list presets: pod settings and scope any profile can launch with (-p)'
         'google-auth:sign a profile in to Google for google-docs-mcp'
         'resume:resume a stopped Claude session started in a folder (this pane'"'"'s, or pick)'
         'history:folders and profiles launched, most recent first'
@@ -54,7 +54,7 @@ _apod_connectors() {
 # the word starts with -).
 launchopts=(
   '-a[agent to run]:agent:(claude opencode bash)'
-  '*'{-p,--preset}'[a preset: image, mounts, network, volumes, env, role, scope]:presets:_apod_presets'
+  '*'{-p,--preset}'[a preset: image, mounts, network, volumes, env, scope]:presets:_apod_presets'
   '(-i --image)'{-i,--image}'[container image for this run]:image:_apod_images'
   '*'{-c,--connectors}'[enable claude.ai connectors for this run]:connectors:_apod_connectors'
   '*'{-m,--ro}'[mount a file or folder read-only]:path:_files'
@@ -62,7 +62,7 @@ launchopts=(
   '--role[use the broker with this role'"'"'s default levels (default: from profile.toml)]:role:_apod_roles'
   '--no-broker[no broker for this run, even for a profile that uses it]'
   '--gh-user[use the broker, acting on GitHub as this host gh account]:account:'
-  '*--scope[use the broker, adding to its scope (gh:OWNER/REPO, gh:OWNER/*, gh:OWNER, gh-project:OWNER/N, rad:RID, ssh:USER@HOST or ssh:HOST, git-local:PATH)]:scope:'
+  '*--scope[use the broker, adding to its scope: KIND[:VALUE][:LEVEL] (gh:OWNER/REPO:read, gh:OWNER, gh-owner:OWNER, gh-project:OWNER/N, gh-search:OWNER, rad, rad:RID, ssh:HOST:login, git-local:PATH)]:scope:'
 )
 
 case ${words[2]} in
