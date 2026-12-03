@@ -194,7 +194,7 @@ role = "pm"                                         # as --role pm
 scope = ["gh:logos-co/ecosystem", "gh:logos-co/rfp"]   # as --scope, for each
 
 [pod]
-image = "rust"
+image = "go"
 ro = ["~/src/logos-co"]
 rw = ["~/src/logos-co/ecosystem", "~/src/logos-co/rfp"]
 ```

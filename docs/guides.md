@@ -912,29 +912,26 @@ gives pods IPv6 only, so IPv4-only destinations such as Tailscale hosts are unre
 included.
 
 **Images.** `Containerfile` builds the base `apod` image (Fedora, Claude Code, opencode, gh, git,
-Node, Python). A profile's `[pod] image`, a preset's (below), `-i IMAGE` or
-`APOD_IMAGE` picks another. To add a project's toolchain, build on it:
+Node 22 and pnpm, Rust stable with rustfmt and clippy, gcc, Python). A profile's `[pod] image`, a
+preset's (below), `-i IMAGE` or `APOD_IMAGE` picks another. To add a project's toolchain, build on
+it:
 
 ```dockerfile
-# ~/.config/apod/images/Containerfile.rust
+# ~/.config/apod/images/Containerfile.go
 FROM localhost/apod
 USER root
-RUN dnf install -y gcc gcc-c++ clang cmake make pkgconf-pkg-config openssl-devel && dnf clean all
-ENV RUSTUP_HOME=/opt/rustup PATH=/opt/cargo/bin:$PATH
-RUN mkdir -p /opt/rustup /opt/cargo && chown agent:agent /opt/rustup /opt/cargo
+RUN dnf install -y golang && dnf clean all
 USER agent
-RUN curl -fsSL https://sh.rustup.rs | CARGO_HOME=/opt/cargo sh -s -- -y --no-modify-path
-ENV CARGO_HOME=/home/agent/.cargo
 ```
 
 ```sh
-podman build -t rust -f ~/.config/apod/images/Containerfile.rust ~/.config/apod/images
+podman build -t go -f ~/.config/apod/images/Containerfile.go ~/.config/apod/images
 ```
 
 ```toml
 # ~/.config/apod/profiles/work.toml
 [pod]
-image = "rust"
+image = "go"
 ```
 
 Put tools under `/opt`, not the home folder, so the mounted home can't hide them. Rebuild
@@ -947,14 +944,14 @@ copied), put them in a preset, `presets/NAME.toml` in the config folder, and pic
 
 ```toml
 # ~/.config/apod/presets/logos.toml
-description = "Rust toolchain; the Logos repositories, read-only"
+description = "Go toolchain; the Logos repositories, read-only"
 [pod]
-image = "rust"
+image = "go"
 ro = ["~/src/logos-co", "~/src/logos-blockchain", "~/src/logos-messaging"]
 ```
 
 ```sh
-apod work -p logos ~/src/logos-co/some-repo     # your profile, with the Rust toolchain and the Logos trees
+apod work -p logos ~/src/logos-co/some-repo     # your profile, with the Go toolchain and the Logos trees
 apod bot -p logos ~/src/logos-co/some-repo      # the bot's identity, role and scope, the same pod settings
 apod work ~/src/rad/apod                        # neither: the Logos trees aren't mounted
 ```
