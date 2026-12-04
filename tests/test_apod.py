@@ -1167,8 +1167,8 @@ class RebuildTest(Launcher, unittest.TestCase):
 
 
 class ResumeTest(Launcher, unittest.TestCase):
-    """apod resume: a stopped Claude session launched in the folder, relaunched with the options it
-    was launched with, and the ones given after resume over them."""
+    """apod resume: a stopped Claude or opencode session launched in the folder, relaunched with
+    the options it was launched with, and the ones given after resume over them."""
     LAYOUT = "xdg"
     SID = "00000000-0000-4000-8000-000000000001"  # the first uuidgen of a launch
 
@@ -1189,12 +1189,37 @@ class ResumeTest(Launcher, unittest.TestCase):
         self.assertEqual(r.returncode, expect, r.stderr)
         return self.argv(), r.stderr
 
-    def launched(self, *args, profile="bot", pane=None, prompts=("fix the widget",)):
+    def launched(self, *args, profile="bot", pane=None, prompts=("fix the widget",), answered=False):
         """A launch in the project, then its conversation as Claude saves it."""
         self.launch(profile, *args, extra_env={"HERDR_PANE_ID": pane} if pane else None)
-        t = Path(self.P.profile(profile)["home"]) / ".claude/projects/-proj" / f"{self.SID}.jsonl"
+        self.transcript(profile, self.SID, prompts, answered)
+
+    def transcript(self, profile, sid, prompts=("fix the widget",), answered=False):
+        """A conversation as Claude saves it (compact JSON lines, as Claude writes them)."""
+        t = Path(self.P.profile(profile)["home"]) / ".claude/projects/-proj" / f"{sid}.jsonl"
         t.parent.mkdir(parents=True, exist_ok=True)
-        t.write_text("".join(json.dumps({"type": "user", "message": {"content": p}}) + "\n" for p in prompts))
+        entries = [{"type": "user", "message": {"content": p}} for p in prompts]
+        if answered:
+            entries.append({"type": "assistant", "message": {"content": [{"type": "text", "text": "done"}]}})
+        t.write_text("".join(json.dumps(e, separators=(",", ":")) + "\n" for e in entries))
+
+    def oc_session(self, profile, sid, title=None, prompts=("tidy the gadget",)):
+        """An opencode session in opencode's database in the profile's home (the columns apod reads)."""
+        import sqlite3
+        db = Path(self.P.profile(profile)["home"]) / ".local/share/opencode/opencode.db"
+        db.parent.mkdir(parents=True, exist_ok=True)
+        c = sqlite3.connect(db)
+        c.execute("CREATE TABLE IF NOT EXISTS session_v2 (id text PRIMARY KEY, title text, time_updated integer NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS session_message (id text PRIMARY KEY, session_id text NOT NULL,"
+                  " type text NOT NULL, seq integer NOT NULL, data text NOT NULL)")
+        c.execute("INSERT OR REPLACE INTO session_v2 VALUES (?, ?, ?)", (sid, title, 1796021361864))
+        for i, p in enumerate(prompts):
+            c.execute("INSERT INTO session_message VALUES (?, ?, ?, ?, ?)", (f"{sid}-{i}", sid, "user", i, json.dumps({"text": p})))
+        c.commit()
+        c.close()
+
+    def history(self):
+        return [json.loads(l) for l in self.P.history.read_text().splitlines()]
 
     def last_opts(self):
         last = json.loads(self.P.history.read_text().splitlines()[-1])
@@ -1310,26 +1335,110 @@ class ResumeTest(Launcher, unittest.TestCase):
         self.assertEqual(enabled(), [])
 
     def test_a_session_without_a_prompt_to_show(self):
-        """One that began with a slash command: no label, but it resumes. A path with a space is
-        shown quoted."""
-        self.launched(prompts=("<command-name>/model</command-name>", "<local-command-stdout>x</local-command-stdout>"))
+        """One with only a slash command, answered: labelled with the command. A path with a space
+        is shown quoted."""
+        self.launched(prompts=("<command-name>/model</command-name>\n            <command-message>model</command-message>\n"
+                               "            <command-args></command-args>",
+                               "<local-command-stdout>x</local-command-stdout>"), answered=True)
         spaced = self.m / "a b"
         spaced.mkdir(exist_ok=True)
         argv, err = self.resume("--latest", "--rw", str(spaced), str(self.proj))
         self.assertEqual(argv[argv.index("--resume") + 1], self.SID)
-        self.assertIn("  bot  , adding --rw " + str(spaced).replace(" ", "\\ ") + "\n", err)
+        self.assertIn("  bot  claude    /model, adding --rw " + str(spaced).replace(" ", "\\ ") + "\n", err)
+
+    def test_no_conversation(self):
+        """Only commands, no answer: not listed, and resume says why the latest launch isn't. A
+        prompt after a command is the label, not the command's indented tags."""
+        cmd = "<command-name>/clear</command-name>\n            <command-message>clear</command-message>\n            <command-args></command-args>"
+        self.launched(prompts=(cmd,))
+        _, err = self.resume("--latest", str(self.proj), expect=2)
+        self.assertIn("isn't listed: it has no conversation", err)
+        self.assertIn("apod: nothing to resume in", err)
+        self.launched(prompts=(cmd, "  fix the widget\nand the gadget"))
+        argv, err = self.resume("--latest", str(self.proj))
+        self.assertIn("  bot  claude    fix the widget\n", err)
+        self.assertNotIn("<command", err)
+        self.assertNotIn("isn't listed", err)
+
+    def test_opencode_session_ids(self):
+        """An opencode launch gets a session id in opencode's own format, newest first, passed with
+        --session (-n NAME is its title); --session ID is the session; --continue records none."""
+        def launch(*args):
+            argv, _ = self.launch("bot", "-a", "opencode", *args)
+            return argv, self.history()[-1]["session"]
+        ids = []
+        for _ in range(2):
+            argv, sid = launch()
+            self.assertRegex(sid, r"^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$")
+            self.assertEqual(argv[argv.index("--session") + 1], sid)
+            ids.append(sid)
+        self.assertLess(ids[1], ids[0])  # opencode's ids sort newest first
+        argv, sid = launch("-n", "named")
+        self.assertRegex(sid, r"^ses_")
+        self.assertEqual(argv.count("--session"), 1)
+        argv, sid = launch(str(self.proj), "--", "-s", "ses_given")
+        self.assertEqual((sid, argv.count("--session")), ("ses_given", 0))
+        argv, sid = launch(str(self.proj), "--", "--continue")
+        self.assertEqual((sid, argv.count("--session")), (None, 0))
+        self.assertEqual(self.history()[-1]["worklog"][:8], "00000000")  # a new log, as a bash launch
+
+    def test_opencode(self):
+        """A stopped opencode session: listed by agent, with its title or else its first prompt,
+        relaunched with -a opencode -- --session ID. Without a conversation, not listed."""
+        self.launch("bot", "-a", "opencode", "--ro", str(self.m / "ro1"))
+        sid = self.history()[-1]["session"]
+        _, err = self.resume("--latest", str(self.proj), expect=2)
+        self.assertIn("(opencode, ", err)
+        self.assertIn("isn't listed: it has no conversation", err)
+        for title, label in (("Tidy the gadget", "Tidy the gadget"), ("New session - 2026-12-04", "tidy the gadget"), (None, "tidy the gadget")):
+            with self.subTest(title=title):
+                self.oc_session("bot", sid, title)
+                argv, err = self.resume("--latest", str(self.proj))
+                self.assertIn(f"  bot  opencode  {label}\n", err)
+                self.assertEqual(argv[argv.index("--session") + 1], sid)
+                self.assertEqual(argv.count("--session"), 1)
+                self.assertIn("@TMP@/mounts/ro1:@TMP@/mounts/ro1:ro", argv)
+                last = self.history()[-1]
+                self.assertEqual((last["agent"], last["session"], last["worklog"]), ("opencode", sid, sid))
+                self.assertEqual(last["opts"], ["bot", "-a", "opencode", "--ro", str(self.m / "ro1")])
+                self.P.history.write_text(self.P.history.read_text().splitlines(keepends=True)[0])
+                Path(self.P.profile("bot")["home"], ".local/share/opencode/opencode.db").unlink()
+
+    def test_the_latest_launch_s_profile_first(self):
+        """The latest launch's profile's sessions come first, even when another profile's is newer;
+        a latest launch that recorded no session is said."""
+        proj = os.path.realpath(self.proj)
+        def entry(ts, profile, agent, session, pane=None):
+            return json.dumps({"ts": ts, "profile": profile, "agent": agent, "project": proj, "session": session,
+                               "worklog": "w", "pane": pane, "opts": [profile] + (["-a", agent] if agent != "claude" else [])})
+        a, b = "00000000-0000-4000-8000-0000000000aa", "00000000-0000-4000-8000-0000000000bb"
+        self.transcript("conn", a, ("the conn one",))
+        self.transcript("bot", b, ("the bot one",))
+        self.P.history.parent.mkdir(parents=True, exist_ok=True)
+        self.P.history.write_text("".join(entry(*e) + "\n" for e in
+                                          ((100, "conn", "claude", a, "HERDR_PANE_ID:p1"), (200, "bot", "claude", b, "HERDR_PANE_ID:p1"),
+                                           (300, "conn", "bash", None))))
+        argv, err = self.resume("--latest", str(self.proj))
+        self.assertEqual(argv[argv.index("--resume") + 1], a)
+        self.assertIn("conn  claude    the conn one\n", err)
+        self.assertRegex(err, r"the latest launch here \(bash, [^)]*, profile conn\) isn't listed: it recorded no session")
+        # The tab's own newest session, not the latest launch's profile's.
+        argv, err = self.resume(str(self.proj), extra_env={"HERDR_PANE_ID": "p1"})
+        self.assertEqual(argv[argv.index("--resume") + 1], b)
+        self.assertIn("this tab (HERDR_PANE_ID:p1) launched it", err)
 
     def test_a_session_name(self):
         """-n names a Claude session (claude --name). opencode can't name one from its command line:
-        in the pod, the session is created with the name as its title, then opened. Not for bash,
-        nor an opencode session of the agent's arguments."""
+        in the pod, the session is created with apod's id for it and the name as its title, then
+        opened. Not for bash, nor an opencode session of the agent's arguments."""
         argv, _ = self.launch("bot", "-n", "my feature")
         self.assertIn("--name\nmy feature", "\n".join(argv))
         self.assertNotIn("-n", self.last_opts())  # not recorded: a resume keeps the session's name
         self.launch("bot", "-a", "opencode", "-n", "my \"feature\"")
+        sid = self.history()[-1]["session"]
         log = self.log.read_text()  # (the script is several lines: not self.argv())
-        self.assertIn("\nsh\n-c\nid=$(opencode api --standalone session.create", log)
-        self.assertIn('\napod-opencode\n{"title":"my \\"feature\\""}\nmy "feature"\n', log)
+        self.assertIn("\nsh\n-c\nout=$(opencode api --standalone session.create", log)
+        self.assertIn(f'\napod-opencode\n{{"id":"{sid}","title":"my \\"feature\\""}}\nmy "feature"\n--session\n{sid}\n', log)
         _, err = self.launch("bot", "-a", "opencode", "-n", "x", self.proj, "--", "--continue")
         self.assertIn("apod: -n names a new opencode session; ignored with --session or --continue", err)
         self.assertNotIn("apod-opencode", self.argv())
@@ -1339,7 +1448,7 @@ class ResumeTest(Launcher, unittest.TestCase):
 
     def test_refused(self):
         self.launched()
-        for args, msg in ((["-a", "bash"], "apod: resume relaunches a Claude session: -a doesn't apply"),
+        for args, msg in ((["-a", "bash"], "apod: resume relaunches the session's own agent: -a doesn't apply"),
                           (["--scope"], "usage: apod resume"), (["--nope"], "usage: apod resume"),
                           ([str(self.proj), str(self.proj)], "usage: apod resume")):
             with self.subTest(args=args):

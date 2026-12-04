@@ -19,7 +19,7 @@ apod <profile> [options] [dir] [-- agent args]           run an agent in a pod, 
 apod new [profile]                                       create a profile, step by step (writes profiles/NAME.toml)
 apod migrate [profile | --all] [--yes]                   legacy layout: old profile files to one profile.toml (the old files move to .old/)
 apod migrate --layout [profile] [--yes]                  the legacy layout (~/.agent-pod) to the new one: all of it, or one profile
-apod resume [--list|--latest|--claude] [options] [dir]   resume a stopped Claude session started in dir, options added to its own
+apod resume [--list|--latest|--claude] [options] [dir]   resume a stopped Claude or opencode session started in dir, options added to its own
 apod history                                             folders and profiles launched, most recent first
 apod ps                                                  running pods: profile, session, status, folder
 apod profiles                                            profiles: broker role, GitHub token, Google login

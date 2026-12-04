@@ -246,12 +246,13 @@ case ${1:-} in
     done
     exit ;;
   resume)
-    # Resume a stopped Claude session started in a folder (one launched by apod, with a saved
-    # conversation), with the same profile and options. In a herdr pane that launched one of them,
-    # resume that one; otherwise list them and ask. --list always asks, --latest takes the newest,
-    # --claude opens Claude's own picker for the latest launch's profile. Launch options (all but
-    # -a: it's Claude's session) go after the recorded ones (see merge). The relaunch records them,
-    # so the next resume keeps them.
+    # Resume a stopped session started in a folder (a Claude or opencode one launched by apod,
+    # with a saved conversation), with the same agent, profile and options. In a herdr pane that
+    # launched one of them, resume that one; otherwise list them and ask, the latest launch's
+    # profile's first, so that the default doesn't switch profile. --list always asks, --latest
+    # takes the first, --claude opens Claude's own picker for the latest Claude launch's profile.
+    # Launch options (all but -a: the session keeps its agent) go after the recorded ones (see merge).
+    # The relaunch records them, so the next resume keeps them.
     shift; mode=ask; dir=; more=()
     rusage() { echo "usage: apod resume [--list|--latest|--claude] [launch options] [dir]" >&2; exit 2; }
     while [ $# -gt 0 ]; do
@@ -260,7 +261,7 @@ case ${1:-} in
         -p|--preset|-i|--image|-c|--connectors|-m|--ro|--rw|--role|--persona|--gh-user|--scope)
           [ $# -ge 2 ] || rusage; more+=("$1" "$2"); shift ;;
         --no-broker) more+=("$1") ;;
-        -a) echo "apod: resume relaunches a Claude session: -a doesn't apply" >&2; exit 2 ;;
+        -a) echo "apod: resume relaunches the session's own agent: -a doesn't apply" >&2; exit 2 ;;
         -*) rusage ;;
         *) [ -z "$dir" ] || rusage; dir=$1 ;;
       esac
@@ -316,6 +317,16 @@ case ${1:-} in
     dir=$(realpath "${dir:-$PWD}")
     load_paths; hist=$(P .history)
     [ -f "$hist" ] || { echo "apod: no launches recorded yet" >&2; exit 2; }
+    launches=(); mapfile -t launches < <(jq -c --arg d "$dir" 'select(.project == $d)' "$hist" | tac)
+    if [ "$mode" = claude ]; then
+      for line in ${launches[@]+"${launches[@]}"}; do
+        [ "$(jq -r '.agent // "claude"' <<< "$line")" = claude ] || continue
+        mapfile -t opts < <(jq -r '.opts[]' <<< "$line")
+        merge; [ -z "$osc7577_token" ] || export OSC7577_TOKEN=$osc7577_token
+        exec "$0" "${ropts[@]}" "$dir" -- --resume
+      done
+      echo "apod: no Claude launch recorded in $dir" >&2; exit 2
+    fi
     # Sessions in use: each running pod's, which is the one its Claude last said it is in (the hook,
     # with OSC 7577: after /clear, /resume or --continue), else the one it was launched with.
     running=
@@ -324,49 +335,132 @@ case ${1:-} in
       running+=$sid$'\n'
     done < <(podman ps --filter label=apod.session --format json |
       jq -r '.[].Labels | [.["apod.session"] // "", .["apod.worklog"] // ""] | @tsv')
-    sids=(); lines=(); labels=(); panes=(); declare -A seen=() homes=()
+    # An opencode session, from opencode's database in the profile's home: prints "<last change,
+    # epoch s>\t<its title, else its first prompt>" if it has a conversation; exits 1 if it has
+    # none, 3 if the database can't be read.
+    oc_session() {
+      python3 -I - "$1" "$2" <<'EOF'
+import json, sys
+from pathlib import Path
+db, sid = sys.argv[1:]
+if not Path(db).is_file():
+    sys.exit(1)
+try:
+    import sqlite3
+    c = sqlite3.connect(Path(db).as_uri() + "?mode=ro", uri=True)
+    row = c.execute("SELECT title, time_updated FROM session_v2 WHERE id = ?", (sid,)).fetchone()
+    msgs = c.execute("SELECT type, data FROM session_message WHERE session_id = ? ORDER BY seq", (sid,)).fetchall()
+except Exception:
+    sys.exit(3)
+if not row or not msgs:
+    sys.exit(1)
+title = (row[0] or "").strip()
+if title.startswith(("New session", "Child session")):  # opencode's titles until it names one
+    title = ""
+for kind, data in msgs if not title else ():
+    try:
+        text = json.loads(data).get("text") if kind == "user" else None
+    except (ValueError, AttributeError):
+        text = None
+    lines = [l for l in (text if isinstance(text, str) else "").splitlines() if l.strip()]
+    if lines:
+        title = lines[0]
+        break
+print(f"{row[1] // 1000}\t{' '.join(title.split())}")
+EOF
+    }
+    # The sessions launched here, newest first: those with an id that aren't running and have a
+    # saved conversation. latest: the newest launch here; why: why it isn't listed, if it isn't.
+    sids=(); lines=(); labels=(); panes=(); profs=(); latest= lprof= why=
+    declare -A seen=() homes=() unread=()
+    skip() { [ -z "$first" ] || why=$1; }  # for the latest launch, why it isn't listed
     while IFS=$'\t' read -r p h; do homes[$p]=$h; done < <(P '.all_profiles | to_entries[] | [.key, .value.home] | @tsv')
-    while IFS= read -r line; do
+    for line in ${launches[@]+"${launches[@]}"}; do
       mapfile -t opts < <(jq -r '.opts[]' <<< "$line")
-      if [ "$mode" = claude ]; then
-        merge; [ -z "$osc7577_token" ] || export OSC7577_TOKEN=$osc7577_token
-        exec "$0" "${ropts[@]}" "$dir" -- --resume
-      fi
+      agent=$(jq -r '.agent // "claude"' <<< "$line")
       sid=$(jq -r '.session // empty' <<< "$line")
-      [ -n "$sid" ] && [ -z "${seen[$sid]+x}" ] || continue
+      first=
+      if [ -z "$latest" ]; then
+        first=1; lprof=${opts[0]:-}
+        latest="$agent, $(date -d "@$(jq -r .ts <<< "$line")" '+%m-%d %H:%M'), profile $lprof"
+      fi
+      if [ -z "$sid" ]; then skip "it recorded no session"; continue; fi
+      [ -z "${seen[$sid]+x}" ] || continue
       seen[$sid]=1
-      grep -qx "$sid" <<< "$running" && continue
+      if grep -qxF -- "$sid" <<< "$running"; then skip "it is still running"; continue; fi
       home=; [ -z "${opts[0]:-}" ] || home=${homes[${opts[0]}]:-}
-      tr=; [ -z "$home" ] || tr=$(compgen -G "$home/.claude/projects/*/$sid.jsonl" | head -n1 || true)
-      [ -n "$tr" ] || continue
-      # Label: the /rename title if any, else the first prompt. (|| true: none, a line jq can't
-      # read, or grep -m1 done before the rest is written fails the pipeline, which would end apod.)
-      title=$(jq -r 'select(.type == "custom-title") | .customTitle' "$tr" 2>/dev/null | tail -n1) || true
-      [ -n "$title" ] || title=$(head -n 400 "$tr" | jq -r 'select(.type == "user" and (.isMeta | not))
-        | .message.content | if type == "string" then . else (map(select(.type == "text").text) | join(" ")) end' 2>/dev/null \
-        | grep -v '^<' | grep -m1 .) || true
-      sids+=("$sid"); lines+=("$line"); panes+=("$(jq -r '.pane // empty' <<< "$line")")
-      labels+=("$(date -r "$tr" '+%m-%d %H:%M')  ${opts[0]}  ${title:0:70}")
-    done < <(jq -c --arg d "$dir" 'select(.project == $d and .agent == "claude")' "$hist" | tac)
-    [ ${#sids[@]} -gt 0 ] || { echo "apod: nothing to resume in $dir (no stopped Claude session there with a saved conversation)" >&2; exit 2; }
+      if [ -z "$home" ]; then skip "its profile is gone"; continue; fi
+      case $agent in
+        claude)
+          tr=$(compgen -G "$home/.claude/projects/*/$sid.jsonl" | head -n1 || true)
+          if [ -z "$tr" ]; then skip "it has no saved conversation"; continue; fi
+          # From the start of the conversation: the first prompt (its first line), and the first
+          # slash command. A message that begins with a tag (a command, its output) is no prompt.
+          # (|| true: a line being written, or a pipe closed early, would fail it, and end apod.)
+          prompt= command=
+          { IFS= read -r prompt; IFS= read -r command; } < <(head -n 400 "$tr" | jq -Rnr '[inputs | fromjson?
+            | select(.type == "user" and (.isMeta | not)) | .message.content
+            | if type == "string" then . elif type == "array" then (map(select(.type == "text").text) | join(" ")) else "" end] as $t
+            | ([$t[] | select(test("^\\s*<") | not) | split("\n")[] | select(test("\\S"))][0] // "" | gsub("^\\s+|\\s+$"; "")),
+              ([$t[] | capture("<command-name>(?<n>[^<]*)</command-name>").n][0] // "")' 2>/dev/null || true) || true
+          # No prompt and no answer (only commands, a name, or nothing): no conversation.
+          if [ -z "$prompt" ] && ! grep -qE '"type": ?"assistant"' "$tr"; then skip "it has no conversation"; continue; fi
+          # Label: the /rename title if any, else the first prompt, else the first command.
+          title=$(jq -Rr 'fromjson? | select(.type == "custom-title") | .customTitle' "$tr" 2>/dev/null | tail -n1) || true
+          title=${title:-${prompt:-$command}}
+          when=$(date -r "$tr" '+%m-%d %H:%M') ;;
+        opencode)
+          ocdb=$home/.local/share/opencode/opencode.db
+          rc=0; info=$(oc_session "$ocdb" "$sid") || rc=$?
+          if [ "$rc" = 3 ]; then unread[$ocdb]=1; skip "opencode's database couldn't be read"; continue; fi
+          if [ "$rc" != 0 ]; then skip "it has no conversation"; continue; fi
+          title=${info#*$'\t'}; when=$(date -d "@${info%%$'\t'*}" '+%m-%d %H:%M') ;;
+        *) skip "apod can't resume $agent"; continue ;;
+      esac
+      sids+=("$sid"); lines+=("$line"); panes+=("$(jq -r '.pane // empty' <<< "$line")"); profs+=("${opts[0]}")
+      labels+=("$when  ${opts[0]}  $(printf '%-8s' "$agent")  ${title:0:70}")
+    done
+    for db in "${!unread[@]}"; do echo "apod: couldn't read opencode's sessions in $db: they aren't listed" >&2; done
+    [ -z "$why" ] || echo "apod: the latest launch here ($latest) isn't listed: $why" >&2
+    [ ${#sids[@]} -gt 0 ] || { echo "apod: nothing to resume in $dir (no stopped Claude or opencode session there with a saved conversation)" >&2; exit 2; }
+    # This tab's newest session (before the reordering below, which would put an older one of the
+    # latest launch's profile first).
+    hi=
+    if [ "$mode" = ask ] && [ -n "$here_pane" ]; then
+      for i in "${!panes[@]}"; do [ "${panes[$i]}" != "$here_pane" ] || { hi=$i; break; }; done
+    fi
+    # The latest launch's profile first, so that the default keeps it.
+    order=()
+    for i in "${!sids[@]}"; do [ "${profs[$i]}" != "$lprof" ] || order+=("$i"); done
+    for i in "${!sids[@]}"; do [ "${profs[$i]}" = "$lprof" ] || order+=("$i"); done
+    for v in sids lines labels panes profs; do
+      declare -n arr=$v; tmp=(); for i in "${order[@]}"; do tmp+=("${arr[$i]}"); done; arr=("${tmp[@]}"); unset -n arr
+    done
     n=
     if [ "$mode" = latest ]; then n=1
-    elif [ "$mode" = ask ] && [ -n "$here_pane" ]; then
-      for i in "${!panes[@]}"; do
-        if [ "${panes[$i]}" = "$here_pane" ]; then n=$((i + 1)); echo "apod: this tab ($here_pane) launched it (apod resume --list to choose another)" >&2; break; fi
+    elif [ -n "$hi" ]; then
+      for i in "${!order[@]}"; do
+        if [ "${order[$i]}" = "$hi" ]; then n=$((i + 1)); echo "apod: this tab ($here_pane) launched it (apod resume --list to choose another)" >&2; break; fi
       done
     fi
     if [ -z "$n" ]; then
       for i in "${!labels[@]}"; do printf '%2d) %s\n' "$((i + 1))" "${labels[$i]}" >&2; done
-      read -rp "Resume which? [1] " n < /dev/tty; n=${n:-1}
+      # The default is said with its profile when it isn't the latest launch's.
+      dflt=1; [ "${profs[0]}" = "$lprof" ] || dflt="1, profile ${profs[0]}"
+      read -rp "Resume which? [$dflt] " n < /dev/tty; n=${n:-1}
       # No leading 0: bash reads 08 as octal, and $((n - 1)) would fail.
       [[ $n =~ ^[1-9][0-9]*$ ]] && [ "$n" -le ${#sids[@]} ] || { echo "apod: no such choice" >&2; exit 2; }
     fi
-    mapfile -t opts < <(jq -r '.opts[]' <<< "${lines[$((n - 1))]}")
+    line=${lines[$((n - 1))]}; sid=${sids[$((n - 1))]}
+    mapfile -t opts < <(jq -r '.opts[]' <<< "$line")
     shown=; [ ${#more[@]} -eq 0 ] || printf -v shown ' %q' "${more[@]}"
     echo "apod: resuming ${labels[$((n - 1))]}${shown:+, adding$shown}" >&2
     merge; [ -z "$osc7577_token" ] || export OSC7577_TOKEN=$osc7577_token
-    exec "$0" "${ropts[@]}" "$dir" -- --resume "${sids[$((n - 1))]}" ;;
+    # The session's agent: -a is among the recorded options (a launch without it was claude's).
+    case $(jq -r '.agent // "claude"' <<< "$line") in
+      opencode) exec "$0" "${ropts[@]}" "$dir" -- --session "$sid" ;;
+      *)        exec "$0" "${ropts[@]}" "$dir" -- --resume "$sid" ;;
+    esac ;;
   new)
     # A wizard for a new profile: the GitHub account, git identity, signing, ssh, Radicle,
     # notifications, role, scope, mounts and image. It shows the profile.toml it would write, and
@@ -764,26 +858,14 @@ if [ -n "$sname" ]; then
   case $agent in
     claude)   cmd+=(--name "$sname") ;;
     # opencode can't name a session from its command line (--session takes a session id), and
-    # only titles a session itself while it has none: in the pod, create the session with the name
-    # as its title (opencode api, on a private server too), then open it. If that fails, opencode
-    # starts as without -n. Not with a session of the agent's arguments (--session, --continue).
+    # only titles a session itself while it has none: in the pod, create the session, with the id
+    # apod gives it (see Session id below) and the name as its title (opencode api, on a private
+    # server too), then open it. If that fails, opencode starts as without -n. Not with a session
+    # of the agent's arguments (--session, --continue).
     opencode)
-      named=1
-      for a in "$@"; do case $a in -s|--session|--session=*|-c|--continue) named= ;; esac; done
-      if [ -z "$named" ]; then
-        echo "apod: -n names a new opencode session; ignored with --session or --continue" >&2
-      else
-        # In the pod: sh -c SCRIPT apod-opencode TITLE-JSON NAME [agent args...].
-        read -r -d '' ocnamed <<'EOF' || true
-id=$(opencode api --standalone session.create -d "$1" 2>/dev/null |
-  sed -n 's/.*"id" *: *"\(ses[^"]*\)".*/\1/p' | head -n 1)
-n=$2; shift 2
-[ -z "$id" ] || exec opencode --auto --standalone --session "$id" "$@"
-echo "apod: could not create the opencode session $n: starting without a name" >&2
-exec opencode --auto --standalone "$@"
-EOF
-        cmd=(sh -c "$ocnamed" apod-opencode "$(jq -cn --arg t "$sname" '{title: $t}')" "$sname")
-      fi ;;
+      ocname=1
+      for a in "$@"; do case $a in -s|--session|--session=*|-c|--continue) ocname= ;; esac; done
+      [ -n "$ocname" ] || echo "apod: -n names a new opencode session; ignored with --session or --continue" >&2 ;;
     *)        echo "apod: -n only applies to claude and opencode; ignored for $agent" >&2 ;;
   esac
 fi
@@ -864,37 +946,69 @@ if [[ " ${clocal[*]} " == *" google-docs-mcp "* ]]; then
       env: {GOOGLE_MCP_SCOPES: $scopes, MCP_LAZY_TOOLS: "1"}}}}')")
 fi
 
-# Session id for the history and apod resume: a new Claude run gets its own (--session-id), a
+# Session id for the history and apod resume. Claude: a new run gets its own (--session-id), a
 # --resume <id> run keeps that id; --continue, a bare --resume or one given a search term (not
-# a session id), --fork-session (a new session, whose id apod doesn't know) and other agents
-# record none.
-session=
-if [ "$agent" = claude ]; then
-  prev=; explicit=; resumed=; fork=; newid=
-  for a in "$@"; do
-    case $a in --continue|-c|--resume|-r|--resume=*) explicit=1; resumed=1 ;; --session-id|--session-id=*) explicit=1 ;; --fork-session) fork=1 ;; esac
-    case $prev in --resume|-r) [[ ! $a =~ $uuid_re ]] || session=$a ;; --session-id) [[ ! $a =~ $uuid_re ]] || newid=$a ;; esac
-    case $a in
-      --resume=*) [[ ! ${a#*=} =~ $uuid_re ]] || session=${a#*=} ;;
-      --session-id=*) [[ ! ${a#*=} =~ $uuid_re ]] || newid=${a#*=} ;;
-    esac
-    prev=$a
-  done
-  [ -z "$fork" ] || session=
-  # A new session with the id given (not a resume nor a fork, whose state apod can't tell).
-  [ -n "$resumed" ] || [ -z "$newid" ] || session=$newid
-  session=${session,,}  # as Claude writes it (the hook's), for the history and the work log
-  if [ -z "$explicit" ]; then session=$(uuidgen); cmd+=(--session-id "$session"); fi
-fi
+# a session id), --fork-session (a new session, whose id apod doesn't know) record none.
+# opencode: --session/-s ID is the session (opencode continues it, or creates it with that id),
+# else a new run gets its own, made as opencode makes them, and passed with --session;
+# --continue records none. bash records none.
+session= resumed=
+case $agent in
+  claude)
+    prev=; explicit=; fork=; newid=
+    for a in "$@"; do
+      case $a in --continue|-c|--resume|-r|--resume=*) explicit=1; resumed=1 ;; --session-id|--session-id=*) explicit=1 ;; --fork-session) fork=1 ;; esac
+      case $prev in --resume|-r) [[ ! $a =~ $uuid_re ]] || session=$a ;; --session-id) [[ ! $a =~ $uuid_re ]] || newid=$a ;; esac
+      case $a in
+        --resume=*) [[ ! ${a#*=} =~ $uuid_re ]] || session=${a#*=} ;;
+        --session-id=*) [[ ! ${a#*=} =~ $uuid_re ]] || newid=${a#*=} ;;
+      esac
+      prev=$a
+    done
+    [ -z "$fork" ] || session=
+    # A new session with the id given (not a resume nor a fork, whose state apod can't tell).
+    [ -n "$resumed" ] || [ -z "$newid" ] || session=$newid
+    session=${session,,}  # as Claude writes it (the hook's), for the history and the work log
+    if [ -z "$explicit" ]; then session=$(uuidgen); cmd+=(--session-id "$session"); fi ;;
+  opencode)
+    prev=; explicit=
+    for a in "$@"; do
+      case $a in --continue|-c|--session|-s|--session=*) explicit=1 ;; esac
+      case $a in --session=*) session=${a#--session=} ;; esac
+      case $prev in --session|-s) session=$a ;; esac
+      prev=$a
+    done
+    if [ -z "$explicit" ]; then
+      # ses_, 12 hex digits from the time in ms (complemented, so that the newest sorts first),
+      # 14 base62 characters (here from uuidgen's random bytes): opencode's own format.
+      b62=0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz; rnd=$(uuidgen | tr -d -); tail=
+      for ((i = 0; i < 14; i++)); do tail+=${b62:$(( 16#${rnd:i*2:2} % 62 )):1}; done
+      printf -v session 'ses_%012x%s' $(( ~($(date +%s%3N) * 4096 + 1) & 0xffffffffffff )) "$tail"
+      if [ -n "${ocname:-}" ]; then
+        # In the pod: sh -c SCRIPT apod-opencode BODY NAME --session ID [agent args...].
+        read -r -d '' ocnamed <<'EOF' || true
+out=$(opencode api --standalone session.create -d "$1" 2>/dev/null) || out=
+case $out in *"\"$4\""*) ;; *) echo "apod: could not create the opencode session $2: starting without a name" >&2 ;; esac
+shift 2
+exec opencode --auto --standalone "$@"
+EOF
+        cmd=(sh -c "$ocnamed" apod-opencode "$(jq -cn --arg id "$session" --arg t "$sname" '{id: $id, title: $t}')" "$sname")
+      fi
+      cmd+=(--session "$session")
+    fi ;;
+esac
 # The session's state, for the resume report: new (nothing to resume yet: Claude can't resume a
 # session without a message), saved (a --resume <id> launch), or unknown (empty: the hook says).
 sstate=
 if [ -n "$session" ]; then if [ -z "$resumed" ]; then sstate=new; else sstate=saved; fi; fi
 
 # Work log: a folder per session on the host (worklog/<id>/), mounted read-write, where the agent
-# keeps notes on what it did, for reviews and work reports across sessions. A resumed Claude
-# session keeps its log (same id); other launches start a new one.
-worklog=${session:-$(uuidgen)}
+# keeps notes on what it did, for reviews and work reports across sessions. A resumed session
+# (Claude or opencode) keeps its log (same id); other launches start a new one. An id that isn't
+# a plain name (-n or --session take any: a /, .. or : would put the folder, mounted with :z,
+# elsewhere or break the mount) gets a new log too.
+worklog=$session
+[[ $worklog =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] || worklog=$(uuidgen)
 wdir=$(P .worklog)/$worklog
 if ! { mkdir -p "$wdir" && touch "$wdir/worklog.md"; }; then
   echo "apod: couldn't create the work log in $(P .worklog)" >&2; exit 2

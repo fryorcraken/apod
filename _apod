@@ -16,7 +16,7 @@ _apod_first() {
         'presets:list presets: pod settings and scope any profile can launch with (-p)'
         'google-auth:sign a profile in to Google for google-docs-mcp'
         'images:list the images (apod, and images/Containerfile.NAME), or rebuild them'
-        'resume:resume a stopped Claude session started in a folder (this pane'"'"'s, or pick)'
+        'resume:resume a stopped Claude or opencode session started in a folder (this pane'"'"'s, or pick)'
         'history:folders and profiles launched, most recent first'
         'ps:running pods with their profile, folder and session'
         'broker:the broker: approvals, request log, sessions, keys'
@@ -132,9 +132,9 @@ case ${words[2]} in
               '3:profile or option:{[[ $words[3] == --layout ]] && _path_files -W "${APOD_ROOT:-$HOME/.agent-pod}" -/; compadd -- --yes}' \
               '4:option:(--yes)'; return ;;
   resume)   _arguments '1: :(resume)' '(--latest --claude)--list[always list and ask]' \
-              '(--list --claude)--latest[resume the newest without asking]' \
+              '(--list --claude)--latest[resume the first listed without asking]' \
               '(--list --latest)--claude[use Claude'"'"'s own session picker]' '2:folder:_directories' \
-              ${launchopts:#-a\[*}; return ;;
+              ${${launchopts:#-a\[*}:#\(-n --name\)*}; return ;;
   profiles|presets|history|ps) return ;;
   selinux)  _arguments '1: :(selinux)' '2:action:(install remove status)'; return ;;
   broker|gh)

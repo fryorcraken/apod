@@ -688,13 +688,13 @@ default_level = { gh = "maintain", gh-project = "write" }   # every gh entry wit
 
 **Roles** are named sets of default levels, for a kind of job:
 
-| Role         | For                            | Default levels                                                                                    |
-| ------------ | ------------------------------ | ------------------------------------------------------------------------------------------------- |
-| `reader`     | Reviewing, answering questions | `gh` read, `rad` read.                                                                            |
-| `dev`        | Coding                         | `gh` write, `rad` write, `git-local` sign: the kinds' own defaults.                               |
-| `maintainer` | Landing work                   | `gh` maintain, `gh-owner` create, `rad` maintain, `git-local` sign.                               |
-| `pm`         | Project boards, triage         | `gh` triage, `gh-project` admin, `rad` read.                                                      |
-| `ops`        | Hosts                          | `gh` and `rad` read, `git-local` sign; signs in every repository in scope (`allow`).              |
+| Role         | For                            | Default levels                                                                       |
+| ------------ | ------------------------------ | ------------------------------------------------------------------------------------ |
+| `reader`     | Reviewing, answering questions | `gh` read, `rad` read.                                                               |
+| `dev`        | Coding                         | `gh` write, `rad` write, `git-local` sign: the kinds' own defaults.                  |
+| `maintainer` | Landing work                   | `gh` maintain, `gh-owner` create, `rad` maintain, `git-local` sign.                  |
+| `pm`         | Project boards, triage         | `gh` triage, `gh-project` admin, `rad` read.                                         |
+| `ops`        | Hosts                          | `gh` and `rad` read, `git-local` sign; signs in every repository in scope (`allow`). |
 
 A role sets only the kinds it names; the others keep their default (so `dev`'s `gh-project`
 entries are `read`). A profile names one with `role =`, and `--role` picks one for a launch
@@ -1217,8 +1217,8 @@ step: a dated heading (`## 2026-11-11`), then what it did, decided or found, wha
 what's next, with links to PRs, issues and commits. The logs outlive their pods, so an agent can
 review a week's work across every session, for a status update for example.
 
-The id is the Claude session id, so `apod resume` carries on with the same log; other launches
-(`--continue`, opencode, bash) start a new one. The `worklog` field of each launch in
+The id is the session's id (Claude's, or opencode's), so `apod resume` carries on with the same
+log; other launches (`--continue`, bash) start a new one. The `worklog` field of each launch in
 `history.jsonl` names its log, with the profile, folder and time it was started.
 
 Treat the logs as the agent's account, not as a record: the pod can write anything in them. The
@@ -1245,15 +1245,29 @@ aren't covered: they're elsewhere in the home.
 
 ## History, resume and herdr
 
-Every launch is recorded in `~/.local/state/apod/history.jsonl`: profile, folder, options, Claude session
-id and terminal tab. Each new Claude run gets its own session id, and pods are labelled with
-profile, folder and session. `apod history` lists folders and profiles, most recent first.
+Every launch is recorded in `~/.local/state/apod/history.jsonl`: profile, agent, folder, options,
+session id and terminal tab. Each new Claude or opencode run gets its own session id (opencode's
+in opencode's own format, passed with `--session`; with `-n NAME`, the pod first creates the
+session under that id with the name as its title), and pods are
+labelled with profile, folder and session. `apod history` lists folders and profiles, most recent
+first.
 
-`apod resume` offers only sessions that aren't running and have a saved conversation, and
-relaunches with the same profile and options. If the current tab launched one of them, it resumes
-that one; otherwise it lists them and asks. The tab id is the first set variable among
-`$APOD_PANE_ENV` (default `HERDR_PANE_ID HC_SCOPE`). `--list` always asks, `--latest` takes the
-newest, and `--claude` opens Claude's own picker.
+`apod resume` offers Claude and opencode sessions that aren't running and have a conversation (a
+prompt or an answer: one with only slash commands has none), and relaunches each with its own
+agent, profile and options (`-- --resume ID` for Claude, `-a opencode -- --session ID` for
+opencode). The list says each one's agent and profile, and its title (Claude's `/rename`, or
+opencode's), else its first prompt. The latest launch's profile's sessions come first, so the
+default doesn't switch profile; if the default is another profile's, the question says so. If
+the latest launch in the folder isn't listed, resume says why (a bash shell or a `--continue`
+records no session; or it's still running, or has no conversation). If the current tab launched
+one of them, it resumes that one; otherwise it lists them and asks. The tab id is the first set
+variable among `$APOD_PANE_ENV` (default `HERDR_PANE_ID HC_SCOPE`). `--list` always asks,
+`--latest` takes the first in the list, and `--claude` opens Claude's own picker for the latest
+Claude launch's profile.
+
+opencode keeps its sessions in a database in the profile's home
+(`.local/share/opencode/opencode.db`), which resume reads (Python's `sqlite3`); opencode launches
+from before apod recorded their id aren't offered.
 
 To carry on with more than the session was launched with, give launch options to `apod resume`
 (all but `-a`). They go after the recorded ones, as if typed after them: `--scope`, `--ro`,
@@ -1270,8 +1284,9 @@ apod resume --role maintainer                               # maintainer's defau
 
 The relaunch is recorded with its options, so the next `apod resume` keeps them; giving the same
 ones again doesn't repeat them. To go back to fewer, launch the session yourself, with its
-folder: `apod <profile> [options] <dir> -- --resume <session id>` (the id is the `session` of its
-launches in `history.jsonl`).
+folder: `apod <profile> [options] <dir> -- --resume <session id>`, or
+`apod <profile> -a opencode [options] <dir> -- --session <session id>` (the id is the `session`
+of its launches in `history.jsonl`).
 
 [herdr](https://herdr.dev) is a terminal multiplexer for coding agents, and apod is built to run
 in its panes:
