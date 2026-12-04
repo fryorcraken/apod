@@ -2095,7 +2095,8 @@ def main(argv, script):
                 # For completion: KIND<TAB>levels (space-separated, - if none)<TAB>description
                 for k in SCOPES.values():
                     if k.entry:
-                        print(f"{k.prefix}\t{' '.join(k.levels) if k.leveled else '-'}\t{(k.help or '').split(' (')[0]}")
+                        desc = ' '.join((k.help or '').split(' (')[0].split())  # one line, no tabs
+                        print(f"{k.prefix}\t{' '.join(k.levels) if k.leveled else '-'}\t{desc}")
                 return 0
             if args:
                 k = SCOPES.get(args[0].rstrip(":"))
