@@ -235,7 +235,8 @@ levels. Yours go in `~/.config/apod/extensions/`
 
 [herdr](https://herdr.dev) is a terminal multiplexer for coding agents, and apod is built for its
 panes: herdr sees the agent inside the pod (working, blocked, idle), and after a herdr restart
-`apod resume` in a restored pane goes back to that tab's session. See
+`apod resume` in a restored pane goes back to that tab's session. A terminal that implements
+OSC 7577 (the Program Resume Protocol) can even bring the session back itself. See
 [History, resume and herdr](docs/guides.md#history-resume-and-herdr).
 
 ## Security

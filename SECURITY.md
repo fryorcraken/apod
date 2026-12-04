@@ -94,7 +94,9 @@ do and leaves a record of what it did.
   and its presets' (yours, by name: apod passes `-e NAME` and podman reads the value, so it's in
   neither the profile's file nor podman's command line). Whatever is passed is in the pod: an API
   key passed this way is the agent's to use, whichever profile launches with that preset, so keep
-  an account's keys in its profile.
+  an account's keys in its profile. The terminal's resume token (`OSC7577_TOKEN`) is never
+  passed, not even when `env_from` names it: with it, a program in the pod could make the
+  terminal run a command on the host after a restart.
 - **A preset's scope is the command line's.** A preset (`-p`) sets `[pod]` keys (image, mounts,
   network, volumes, environment) and, optionally, a `scope`, which apod passes to the broker as
   `--scope`: a launch with a preset may do what the same launch with that option may. Its scope

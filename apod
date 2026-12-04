@@ -11,6 +11,13 @@
 # environment), and a scope for the broker, as --scope gives.
 set -euo pipefail
 
+# The terminal's token for the Program Resume Protocol (OSC 7577, see resume_report): kept here and
+# taken out of the environment, so that nothing apod starts gets it (the broker, ssh-agent, podman,
+# and through [pod] env_from, the pod), as the protocol asks of a program that reports for what it
+# starts. apod resume gives it back to the launch it becomes.
+osc7577_token=${OSC7577_TOKEN:-}
+unset OSC7577_TOKEN
+
 usage() {
   echo "usage: apod <profile> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]" >&2
   echo "       apod new [profile] | migrate [profile|--all] | migrate --layout [profile] | resume [--list|--latest|--claude] [launch options] [dir] | history | ps | profiles | presets | images [list|rebuild [--dry-run]] [--system|--user] [IMAGE...] [-- podman build args...] | token <profile> [--rm] | google-auth <profile>" >&2
@@ -336,7 +343,8 @@ case ${1:-} in
     mapfile -t opts < <(jq -r '.opts[]' <<< "${lines[$((n - 1))]}")
     shown=; [ ${#more[@]} -eq 0 ] || printf -v shown ' %q' "${more[@]}"
     echo "apod: resuming ${labels[$((n - 1))]}${shown:+, adding$shown}" >&2
-    merge; exec "$0" "${ropts[@]}" "$dir" -- --resume "${sids[$((n - 1))]}" ;;
+    merge; [ -z "$osc7577_token" ] || export OSC7577_TOKEN=$osc7577_token
+    exec "$0" "${ropts[@]}" "$dir" -- --resume "${sids[$((n - 1))]}" ;;
   new)
     # A wizard for a new profile: the GitHub account, git identity, signing, ssh, Radicle,
     # notifications, role, scope, mounts and image. It shows the profile.toml it would write, and
@@ -1168,6 +1176,54 @@ printf '%s\0' "${recopts[@]}" | jq -cRs --argjson ts "$(date +%s)" --arg profile
     session: (if $session == "" then null else $session end), worklog: $worklog, pane: (if $pane == "" then null else $pane end),
     opts: (split("\u0000") | .[:-1])}' \
   >> "$hist" || echo "apod: couldn't record this launch in the history" >&2
+
+# Program Resume Protocol (OSC 7577, https://www.superlogical.com/rex/docs/build/program-resume): in
+# a terminal that gave a token (OSC7577_TOKEN), tell it how to bring this Claude session back after
+# the terminal restarts: this launch again, with --resume and the session id (the options apod
+# resume would use), owned by this process. Only for a Claude run whose session id apod knows (not
+# --continue or a bare --resume). The report proves it knows the token with a hash (mac) and never
+# carries it. APOD_OSC7577=0 turns it off.
+osc7577() {  # osc7577 clear | osc7577 argv ARG...: send one report to the terminal
+  local body a enc=() mac
+  body="pid=$$:time=$(date +%s)"
+  if [ "$1" = clear ]; then body+=:clear=1
+  else
+    shift
+    for a in "$@"; do enc+=("$(printf '%s' "$a" | base64 | tr -d '\n')"); done
+    body+=":argv=$(IFS=,; echo "${enc[*]}"):cwd=$(printf '%s' "$PWD" | base64 | tr -d '\n')"
+  fi
+  # The token goes to the hash on stdin (printf is bash's own: it isn't on a command line).
+  mac=$(printf '%s:%s' "$body" "$osc7577_token" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)
+  # Longer than terminals must take (2048 bytes in all): clear first, so that a terminal that
+  # ignores it doesn't keep an earlier report in its place.
+  if [ "$1" != clear ] && [ $((${#body} + 78)) -gt 2048 ]; then osc7577 clear; fi
+  { printf '\e]7577;%s:mac=%s\e\\' "$body" "$mac" > /dev/tty; } 2>/dev/null || true
+}
+reported=
+resume_report() {
+  [ -n "$osc7577_token" ] && [ "${APOD_OSC7577:-1}" != 0 ] && [ "$agent" = claude ] && [ -n "$session" ] || return 0
+  local me a
+  # apod itself: the name, if PATH finds this one under it (where the terminal runs the command,
+  # PATH is the user's shell's); else this script's path.
+  me=$(realpath "${BASH_SOURCE[0]}")
+  if a=$(command -v apod) && [ "$(realpath "$a" 2>/dev/null)" = "$me" ]; then me=apod; fi
+  local resume=("$me" "${recopts[@]}" "$proj" -- --resume "$session")
+  # An argument or folder with a control character (a newline...) can't be reported: clear what an
+  # earlier report of this process said instead.
+  for a in "${resume[@]}" "$PWD"; do
+    if [[ $a == *[[:cntrl:]]* ]]; then osc7577 clear; return 0; fi
+  done
+  osc7577 argv "${resume[@]}"
+  reported=1
+}
+# Once the pod has ended, unless the terminal hung up or apod was stopped (then the session is
+# what the terminal should bring back): the user ended it, so there is nothing left to resume.
+resume_clear() {
+  [ -n "$reported" ] || return 0
+  case $1 in 129|143) return 0 ;; esac  # the pod got SIGHUP or SIGTERM
+  osc7577 clear
+}
+
 if [ -n "$bsid" ]; then
   # Start the git forwarder and put its URL where the broker's git config says {forward}, so
   # GitHub and Radicle remotes go through the broker.
@@ -1180,8 +1236,12 @@ exec "$@"'
 else
   cmdline=("$image" bash -lc 'gh auth setup-git >/dev/null 2>&1 || true; exec "$@"' _ "${cmd[@]}" "$@")
 fi
-[ -n "$sshkey" ] || [ -n "$bsid" ] || exec "${run[@]}" "${cmdline[@]}"
-if [ -z "$sshkey" ]; then "${run[@]}" "${cmdline[@]}"; exit; fi
+if [ -z "$sshkey" ]; then
+  resume_report
+  # (Not exec'd after a resume report: apod stays, to clear it when the pod ends.)
+  [ -n "$bsid" ] || [ -n "$reported" ] || exec "${run[@]}" "${cmdline[@]}"
+  st=0; "${run[@]}" "${cmdline[@]}" || st=$?; resume_clear "$st"; exit "$st"
+fi
 
 # Dedicated ssh-agent for this run: asks for the key's passphrase here, drops the key after
 # the key TTL (default 4h), confirms each use if [ssh-agent] confirm is true, and is
@@ -1200,4 +1260,6 @@ agentpid=$SSH_AGENT_PID
 addopts=(-t "$keyttl"); [ "$(pget .ssh_agent.confirm)" = true ] && addopts+=(-c)
 SSH_AUTH_SOCK=$sock ssh-add -q "${addopts[@]}" "$sshkey"
 amount=$(P .profile.ssh_agent_mount); amount+=:$amount; [ -n "$seltype" ] && amount+=:z
-"${run[@]}" -v "$amount" -e SSH_AUTH_SOCK="$sock" "${sockopts[@]}" "${cmdline[@]}"
+resume_report
+st=0; "${run[@]}" -v "$amount" -e SSH_AUTH_SOCK="$sock" "${sockopts[@]}" "${cmdline[@]}" || st=$?
+resume_clear "$st"; exit "$st"

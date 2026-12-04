@@ -58,7 +58,9 @@ STUB_PODMAN = textwrap.dedent("""\
       run) { printf 'podman'; printf '\\n%s' "$@"; printf '\\n--end--\\n'; } >> "$STUB_LOG"
            # STUB_SESSIONS: the broker's saved sessions while the pod runs, to $STUB_DIR/sessions.snap.
            [ -z "${STUB_SESSIONS:-}" ] || cat "$STUB_SESSIONS"/*.json > "$STUB_DIR/sessions.snap"
-           exit 0 ;;
+           # STUB_ENV_SEEN: whether the variable it names reached podman, to $STUB_DIR/env-seen.
+           [ -z "${STUB_ENV_SEEN:-}" ] || { [ -n "${!STUB_ENV_SEEN+x}" ] && echo yes || echo no; } > "$STUB_DIR/env-seen"
+           exit "${STUB_EXIT:-0}" ;;
       build) { printf 'podman'; printf '\\n%s' "$@"; printf '\\n--end--\\n'; } >> "$STUB_LOG"
              [ -z "${STUB_FAIL_BUILD:-}" ] || [[ " $* " != *" -t $STUB_FAIL_BUILD "* ]]; exit ;;
       ps) [ -z "${STUB_PS:-}" ] || echo "$STUB_PS"; exit 0 ;;
@@ -142,7 +144,8 @@ class Launcher:
                        APOD_BROKER_ASK_TIMEOUT="3", PATH=f"{cls.bin}:{os.environ['PATH']}")
         cls.P = paths.Layout(cls.env)
         for k in list(cls.env):
-            if k in ("GH_REPO", "SSH_AUTH_SOCK", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HC_SCOPE", "HC_TERMINAL_ID", "APOD_IMAGE") or k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_", "GIT_CONFIG")):
+            if k in ("GH_REPO", "SSH_AUTH_SOCK", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HC_SCOPE", "HC_TERMINAL_ID", "APOD_IMAGE",
+                     "OSC7577_TOKEN", "APOD_OSC7577") or k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_", "GIT_CONFIG")):
                 cls.env.pop(k)
         cls.addClassCleanup(lambda: subprocess.run([sys.executable, HERE / "apod-broker", "stop"], env=cls.env,
                                                    capture_output=True))
@@ -1287,6 +1290,131 @@ class ResumeTest(Launcher, unittest.TestCase):
         # What the launch refuses, it refuses.
         _, err = self.resume("--latest", "--rw", str(self.m / "missing"), str(self.proj), expect=2)
         self.assertIn(f"apod: no such path: {self.m}/missing", err)
+
+
+class ProgramResumeTest(Launcher, unittest.TestCase):
+    """OSC 7577 (the Program Resume Protocol): in a terminal that gives a token, a Claude launch
+    reports how to resume its session, signed with the token, which nothing apod starts gets; and
+    clears the report when the pod ends, unless the terminal hung up."""
+    LAYOUT = "xdg"
+    SID = "00000000-0000-4000-8000-000000000001"
+    TOKEN = "Tok_en-0123456789abcdefghij"
+
+    @classmethod
+    def make_profiles(cls):
+        cls.toml_profile("bot", '[gh]\nuser = "agentbot"\n[git]\nname = "Bot"\nemail = "bot@example.org"\n')
+        cls.toml_profile("nob", 'broker = false\n[pod]\nenv_from = ["OSC7577_TOKEN"]\n')
+        cls.toml_profile("key", f'broker = false\n[ssh-agent]\nkey = "{cls.tmp / "key"}"\n')
+
+    def setUp(self):
+        self.P.history.unlink(missing_ok=True)
+
+    def run_in_terminal(self, *args, cmd=None, token=TOKEN, extra_env=None, expect=0):
+        """Run apod on a pty of its own (its controlling terminal, /dev/tty); returns the OSC 7577
+        reports it wrote there, as (body, mac) pairs, and stderr."""
+        import fcntl
+        import pty
+        import termios
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        env = dict(self.env, STUB_ENV_SEEN="OSC7577_TOKEN", **(extra_env or {}))
+        if token is not None:
+            env["OSC7577_TOKEN"] = token
+        (self.tmp / "uuid-count").unlink(missing_ok=True)
+        (self.tmp / "env-seen").unlink(missing_ok=True)
+        self.log.write_text("")
+
+        def ctty():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        p = subprocess.Popen(cmd or [APOD, *args, str(self.proj)], env=env, cwd=self.proj, stdin=slave,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=ctty)
+        os.close(slave)
+        out = b""
+        while True:  # until apod and all it started have closed the pty
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+        _, err = p.communicate(timeout=120)
+        self.assertEqual(p.returncode, expect, err)
+        reports = re.findall(rb"\x1b\]7577;([^\x07\x1b]*):mac=([0-9a-f]{64})\x1b\\", out)
+        return [(b.decode(), m.decode()) for b, m in reports], err
+
+    def decode(self, body, mac, token=TOKEN):
+        """A report's keys, its argv and cwd decoded, after checking its mac and time."""
+        import base64
+        import hashlib
+        import time
+        self.assertEqual(hashlib.sha256(f"{body}:{token}".encode()).hexdigest(), mac)
+        keys = dict(pair.split("=", 1) for pair in body.split(":"))
+        self.assertLess(abs(int(keys["time"]) - time.time()), 60)
+        self.assertRegex(keys["pid"], r"^[1-9][0-9]*$")
+        for k in ("argv", "cwd"):
+            if k in keys:
+                keys[k] = [base64.b64decode(e).decode() for e in keys[k].split(",")]
+        return keys
+
+    def test_a_claude_launch_reports_its_resume_command_then_clears_it(self):
+        for profile in ("bot", "nob", "key"):  # broker, no broker (apod would exec podman), ssh-agent
+            with self.subTest(profile=profile):
+                reports, _ = self.run_in_terminal(profile, "--ro", str(self.m / "ro1"))
+                self.assertEqual(len(reports), 2, reports)
+                first, last = (self.decode(*r) for r in reports)
+                self.assertEqual(first["argv"], [str(APOD), profile, "--ro", str(self.m / "ro1"), str(self.proj),
+                                                 "--", "--resume", self.SID])
+                self.assertEqual(first["cwd"], [str(self.proj)])
+                self.assertEqual(last, {"pid": first["pid"], "time": last["time"], "clear": "1"})
+                self.assertEqual((self.tmp / "env-seen").read_text(), "no\n")  # podman never got the token
+
+    def test_the_resumed_launch_reports_the_same(self):
+        """The reported command, run again, reports itself again; so does apod resume's relaunch."""
+        reports, _ = self.run_in_terminal("bot")
+        argv = self.decode(*reports[0])["argv"]
+        t = Path(self.P.profile("bot")["home"]) / ".claude/projects/-proj" / f"{self.SID}.jsonl"
+        t.parent.mkdir(parents=True, exist_ok=True)
+        t.write_text(json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n")
+        for cmd in (argv, [str(APOD), "resume", "--latest"]):
+            with self.subTest(cmd=cmd):
+                again, _ = self.run_in_terminal(cmd=cmd)
+                self.assertEqual(self.decode(*again[0])["argv"], argv)
+
+    def test_no_report(self):
+        """Without a token, with APOD_OSC7577=0, for another agent, and for a Claude run whose session
+        apod doesn't know: nothing is written."""
+        for args, kw in ((("bot",), {"token": None}), (("bot",), {"extra_env": {"APOD_OSC7577": "0"}}),
+                         (("bot", "-a", "bash"), {}), (("bot", "-a", "opencode"), {}),
+                         (("bot", str(self.proj), "--", "--continue"), {})):
+            with self.subTest(args=args, kw=kw):
+                reports, _ = self.run_in_terminal(*args, **kw)
+                self.assertEqual(reports, [])
+                self.assertEqual((self.tmp / "env-seen").read_text(), "no\n")
+
+    def test_kept_when_the_pod_was_hung_up_on(self):
+        """The pod ended by SIGHUP or SIGTERM (the terminal going away): the report stays."""
+        for code in (129, 143):
+            with self.subTest(code=code):
+                reports, _ = self.run_in_terminal("bot", extra_env={"STUB_EXIT": str(code)}, expect=code)
+                self.assertEqual([("argv" in self.decode(*r)) for r in reports], [True])
+        reports, _ = self.run_in_terminal("bot", extra_env={"STUB_EXIT": "1"}, expect=1)
+        self.assertEqual(len(reports), 2)
+
+    def test_a_report_longer_than_the_minimum_limit_clears_first(self):
+        scopes = [a for i in range(40) for a in ("--scope", f"gh:acme/a-rather-long-repository-name-{i:03}")]
+        reports, _ = self.run_in_terminal("bot", *scopes)
+        keys = [self.decode(*r) for r in reports]
+        self.assertEqual([k.get("clear") for k in keys], ["1", None, "1"])
+        self.assertEqual(keys[1]["argv"][2:-4], scopes)
+        self.assertGreater(len(reports[1][0]) + 78, 2048)
+
+    def test_an_argument_that_cant_be_reported_clears(self):
+        weird = self.m / "new\nline"
+        weird.mkdir(exist_ok=True)
+        reports, _ = self.run_in_terminal("bot", "--ro", str(weird))
+        self.assertEqual([self.decode(*r).get("clear") for r in reports], ["1"])
 
 
 class MigratedLayoutTest(Launcher, unittest.TestCase):

@@ -1303,6 +1303,19 @@ in its panes:
   the right folder. Run `apod resume` there: apod recorded the tab each session was launched from
   (`HERDR_PANE_ID`, or `HC_SCOPE`, which survives a herdr server restart), so it goes straight back
   to that tab's session.
+- **Resume after a terminal restart (OSC 7577).** In a terminal that implements the
+  [Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume) (it puts a
+  token in `OSC7577_TOKEN`, as Rex does), a Claude launch tells the terminal how to bring it back:
+  `apod <profile> [the launch's options] <dir> -- --resume <session id>`, the command `apod resume`
+  would run, from the folder you launched in. The terminal decides whether and when to run it
+  after it restarts, and the relaunch reports again. The report is signed with a hash of the token
+  and never carries it. apod takes the token out of its environment, so nothing it starts gets
+  it: not the broker or podman, and not the pod, even through `[pod] env_from`; a pod can't make
+  the terminal run a command on the host. When the pod ends, apod clears the report, unless the
+  pod got SIGHUP or SIGTERM: then the terminal went away, and the session is what it should
+  bring back. Only for Claude runs whose session id apod knows: not `--continue` or a bare
+  `--resume`. A `/clear` in Claude starts a session apod doesn't see, so the terminal would
+  bring back the one launched. `APOD_OSC7577=0` turns it off.
 - **Many agents side by side.** Claude's agent view and background sessions are off inside pods (a
   pod lives only as long as its main process). Run several pods in herdr panes instead. Each pod
   has its own `~/.claude/sessions` (Claude's list of running sessions, by process id, which pods
