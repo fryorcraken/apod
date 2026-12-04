@@ -70,7 +70,7 @@ STUB_PODMAN = textwrap.dedent("""\
                prev=$a
              done
              h=$(jq -r '.hooks.SessionStart[0].hooks[0].command' <<< "$settings")
-             h=${h//\/run\/apod-worklog/$wl}
+             h=${h//"/run/apod-worklog"/$wl}
              while IFS= read -r ev; do printf '%s' "$ev" | sh -c "$h"; sleep 0.6; done < "$STUB_HOOK_EVENTS"
            fi
            exit "${STUB_EXIT:-0}" ;;
@@ -1292,15 +1292,22 @@ class ResumeTest(Launcher, unittest.TestCase):
         self.assertIn("  bot  , adding --rw " + str(spaced).replace(" ", "\\ ") + "\n", err)
 
     def test_a_session_name(self):
-        """-n names a Claude session; opencode has no name for one (its --session takes an id)."""
+        """-n names a Claude session (claude --name). opencode can't name one from its command line:
+        in the pod, the session is created with the name as its title, then opened. Not for bash,
+        nor an opencode session of the agent's arguments."""
         argv, _ = self.launch("bot", "-n", "my feature")
         self.assertIn("--name\nmy feature", "\n".join(argv))
         self.assertNotIn("-n", self.last_opts())  # not recorded: a resume keeps the session's name
-        for agent in ("opencode", "bash"):
-            with self.subTest(agent=agent):
-                argv, err = self.launch("bot", "-a", agent, "-n", "my feature")
-                self.assertIn(f"apod: -n only applies to claude; ignored for {agent}", err)
-                self.assertNotIn("my feature", argv)
+        self.launch("bot", "-a", "opencode", "-n", "my \"feature\"")
+        log = self.log.read_text()  # (the script is several lines: not self.argv())
+        self.assertIn("\nsh\n-c\nid=$(opencode api --standalone session.create", log)
+        self.assertIn('\napod-opencode\n{"title":"my \\"feature\\""}\nmy "feature"\n', log)
+        _, err = self.launch("bot", "-a", "opencode", "-n", "x", self.proj, "--", "--continue")
+        self.assertIn("apod: -n names a new opencode session; ignored with --session or --continue", err)
+        self.assertNotIn("apod-opencode", self.argv())
+        argv, err = self.launch("bot", "-a", "bash", "-n", "my feature")
+        self.assertIn("apod: -n only applies to claude and opencode; ignored for bash", err)
+        self.assertNotIn("my feature", argv)
 
     def test_refused(self):
         self.launched()

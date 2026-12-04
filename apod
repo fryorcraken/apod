@@ -629,7 +629,7 @@ role=      # broker role for this run (--role: its default levels), else the pro
 nobroker=  # --no-broker: no broker for this run, even with a broker.toml
 ghuser=    # --gh-user: the host gh account the broker acts as for this run, over [gh] user
 scopes=()     # extra broker scope for this run (--scope)
-sname=        # -n/--name: session name, forwarded to claude (--name)
+sname=        # -n/--name: session name (claude --name; opencode: a session with this title)
 presets=()    # presets for this run (-p), merged (a collision is an error) over the profile's [pod] and scope
 recopts=("$profile")  # profile and options of this launch, for the history and apod resume
 while [ $# -gt 0 ]; do
@@ -741,9 +741,28 @@ esac
 if [ -n "$sname" ]; then
   case $agent in
     claude)   cmd+=(--name "$sname") ;;
-    # opencode has no name for a session: its --session takes a session id ("ses_..."), and
-    # refuses anything else.
-    *)        echo "apod: -n only applies to claude; ignored for $agent" >&2 ;;
+    # opencode can't name a session from its command line (--session takes a session id), and
+    # only titles a session itself while it has none: in the pod, create the session with the name
+    # as its title (opencode api, on a private server too), then open it. If that fails, opencode
+    # starts as without -n. Not with a session of the agent's arguments (--session, --continue).
+    opencode)
+      named=1
+      for a in "$@"; do case $a in -s|--session|--session=*|-c|--continue) named= ;; esac; done
+      if [ -z "$named" ]; then
+        echo "apod: -n names a new opencode session; ignored with --session or --continue" >&2
+      else
+        # In the pod: sh -c SCRIPT apod-opencode TITLE-JSON NAME [agent args...].
+        read -r -d '' ocnamed <<'EOF' || true
+id=$(opencode api --standalone session.create -d "$1" 2>/dev/null |
+  sed -n 's/.*"id" *: *"\(ses[^"]*\)".*/\1/p' | head -n 1)
+n=$2; shift 2
+[ -z "$id" ] || exec opencode --auto --standalone --session "$id" "$@"
+echo "apod: could not create the opencode session $n: starting without a name" >&2
+exec opencode --auto --standalone "$@"
+EOF
+        cmd=(sh -c "$ocnamed" apod-opencode "$(jq -cn --arg t "$sname" '{title: $t}')" "$sname")
+      fi ;;
+    *)        echo "apod: -n only applies to claude and opencode; ignored for $agent" >&2 ;;
   esac
 fi
 
