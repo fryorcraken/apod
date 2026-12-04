@@ -213,7 +213,7 @@ class ScopeKind:
 
     def __init__(self, prefix, provider="", parse=None, covers=None, grant=None, label=None, entry=True, help="",
                  remote=None, levels=None, actions=None, default=None, setting=True, project=None, implied=None,
-                 levels_of=None, level=None):
+                 levels_of=None, level=None, former_levels=()):
         self.prefix, self.provider, self.entry, self.help, self.remote = prefix, provider, entry, help, remote
         self._parse, self._covers, self._grant, self._label = parse, covers, grant, label
         # A kind without levels has one, unnamed: in scope allows its actions.
@@ -224,6 +224,7 @@ class ScopeKind:
         self.default = default or self.levels[0]
         self.setting, self.project, self.implied = setting, project, implied
         self.levels_of, self.level = levels_of, level
+        self.former_levels = [lv.lower() for lv in former_levels]
 
     @property
     def table(self):
@@ -261,7 +262,7 @@ LEVEL_ADDS = collections.defaultdict(list)  # prefix -> [(level, actions)], adde
 
 def scope_kind(prefix, *, parse=None, covers=None, grant=None, label=None, entry=True, help="", provider="",
                remote=None, levels=None, actions=None, default=None, setting=True, project=None, implied=None,
-               levels_of=None, level=None):
+               levels_of=None, level=None, former_levels=()):
     """Declare a scope kind, written PREFIX:VALUE[:LEVEL] in a profile's scope list and --scope. A
     request's target (PREFIX, value) is in scope when an entry covers it: covers(entry, value),
     by default a shell-style pattern match, case-insensitive.
@@ -275,7 +276,9 @@ def scope_kind(prefix, *, parse=None, covers=None, grant=None, label=None, entry
     the entry PREFIX alone (the project entry) covers for this launch; implied(cfg): whether
     every pod has it. levels_of: share another kind's levels (for entry=False kinds);
     level(sess, value) -> a level or None: a target's level besides what the entries give (the
-    only one for entry=False kinds, which aren't written in the scope).
+    only one for entry=False kinds, which aren't written in the scope). former_levels: levels the
+    kind no longer has, still accepted in an entry and ignored (it then gets the kind's default),
+    so that profiles and saved approvals written with them keep working.
 
     parse(value) normalizes an entry as written; grant(value) -> (prefix, value) is the entry
     that approving a target for the session adds (default: the target itself); label(value) is
@@ -295,7 +298,7 @@ def scope_kind(prefix, *, parse=None, covers=None, grant=None, label=None, entry
     if levels and actions:
         raise BrokerError(f"scope kind {prefix}: a kind with levels lists its actions in them")
     SCOPES[prefix] = k = ScopeKind(prefix, provider, parse, covers, grant, label, entry, help, remote, levels,
-                                   actions, default, setting, project, implied, levels_of, level)
+                                   actions, default, setting, project, implied, levels_of, level, former_levels)
     for lv, acts in LEVEL_ADDS.pop(prefix, []):
         level_actions(prefix, lv, acts)
     return k
@@ -478,7 +481,7 @@ def matches(action, patterns):
 def parse_scope(entry):
     """A scope entry as the user wrote it, KIND[:VALUE][:LEVEL] -> (prefix, value, level or None);
     value "" is the kind's project entry. The text after the last ":" is the level when it's a
-    word: one of the kind's levels, else an error. Raises BrokerError."""
+    word: one of the kind's levels (or a former one, dropped), else an error. Raises BrokerError."""
     e = entry.strip()
     prefix, _, rest = e.partition(":")
     k = SCOPES.get(prefix.lower())
@@ -489,11 +492,15 @@ def parse_scope(entry):
     level = None
     head, colon, tail = rest.rpartition(":")
     # A word after the last ":" is a level, unless what's before has a ":" too (an IPv6 address).
-    if colon and tail and (tail.lower() in k.levels or re.fullmatch(r"[a-z][a-z-]*", tail.lower()) and ":" not in head):
-        if tail.lower() not in k.levels:
+    if colon and tail and (tail.lower() in k.levels or tail.lower() in k.former_levels or
+                           re.fullmatch(r"[a-z][a-z-]*", tail.lower()) and ":" not in head):
+        if tail.lower() in k.former_levels and tail.lower() not in k.levels:
+            rest = head  # a level the kind no longer has: dropped
+        elif tail.lower() not in k.levels:
             raise BrokerError(f"scope entry {e!r}: {k.prefix} has no level {tail}" +
                               (f" (its levels: {', '.join(k.levels)})" if k.leveled else " (it has no levels)"))
-        rest, level = head, tail.lower()
+        else:
+            rest, level = head, tail.lower()
     if not rest.strip():
         if not k.project:
             raise BrokerError(f"scope entry {e!r}: {k.prefix} needs a value ({k.help or k.prefix + ':VALUE'})")
@@ -561,10 +568,14 @@ class Session:
     def default_of(self, prefix):
         """The level of this session's entries of a kind written without one."""
         k = SCOPES.get(prefix)
-        return self.defaults.get(prefix) or (k.default if k else "")
+        lv = self.defaults.get(prefix)
+        # A level the kind no longer has (saved before it changed): the kind's own default.
+        return lv if lv and (not k or lv in k.table.levels) else (k.default if k else "")
 
     def entry_level(self, prefix, v):
-        return self.levels.get(prefix, {}).get(v) or self.default_of(prefix)
+        k = SCOPES.get(prefix)
+        lv = self.levels.get(prefix, {}).get(v)
+        return lv if lv and (not k or lv in k.table.levels) else self.default_of(prefix)
 
     def level_of(self, t):
         """Target t's level in this session, None when it's out of scope. Of the entries that
@@ -1935,6 +1946,7 @@ def role_actions(name, raw=None):
     for k in SCOPES.values():
         if k.entry:
             lv = r.get("default_level", {}).get(k.prefix, k.default)
+            lv = lv if lv in k.levels or lv not in k.former_levels else k.default
             if lv in k.levels:
                 acts += [a for x in k.levels[:k.rank(lv) + 1] for a in k.acts[x]]
     return list(dict.fromkeys(acts + list(r.get("allow", []))))
@@ -1957,7 +1969,8 @@ def roles_text(only=None, width=None):
             out += [bold(name), f"  {r['error']}", ""]
             continue
         out += [bold(name)] + textwrap.wrap(r.get("description", ""), width, initial_indent="  ", subsequent_indent="  ")
-        lv = r.get("default_level", {})
+        lv = {k: v for k, v in r.get("default_level", {}).items()
+              if k not in SCOPES or SCOPES[k].leveled}  # not a kind that has no levels (any more)
         out += pack([f"{k} {v}" for k, v in lv.items()], dim("  default levels: "), "    ", width) if lv else \
             [dim("  default levels: each kind's own")]
         for key, label in (("allow", "on anything in scope (allow): "), ("deny", "never (deny): ")):

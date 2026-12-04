@@ -235,7 +235,7 @@ The broker turns each request into actions and targets, and checks them before a
 
 - **Anything on a host a pod can ssh to.** An ssh login gives the pod a shell: it can run any
   command there, as that account, and the broker sees none of it. Adding a host to a pod's scope
-  at `login` (or approving a login) hands it everything that account can do there; only the list of hosts (and users) is
+  (or approving a login) hands it everything that account can do there; only the list of hosts (and users) is
   enforced. Use an unprivileged account per host, and scope pods to the hosts their job needs.
 - **Damage within the scope.** Anything a target's level allows happens without asking. Examples:
   at `write`, the default, a pod can push branches, open PRs and edit issues in those
@@ -324,8 +324,8 @@ The broker turns each request into actions and targets, and checks them before a
   when it's a one-off.
 - Give pods their own worktrees, or their own clones where the main checkout must stay out of
   reach, and set `core.hooksPath` on the host for repositories that pods write to.
-- Use a dedicated host account for agent ssh logins, and `ssh:USER@HOST` scope entries, at
-  `login` only where the pod must log in without asking.
+- Use a dedicated host account for agent ssh logins, and `ssh:USER@HOST` scope entries, only
+  for the hosts a pod must log in to.
 - Use a separate key for pods' commit signatures, and a separate Radicle identity if pods
   shouldn't publish as you.
 - Keep apod's folders (`~/.config/apod`, with your extensions, `~/.local/share/apod`,

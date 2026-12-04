@@ -9,9 +9,9 @@ destination before connecting.
 Actions: ssh:connect, ssh:login. Targets: ("ssh", "USER@NAME"), NAME as in the scope
 ("devbox", "root@nas", "key:SHA256:..."); "@NAME" for a connection (no user yet). A scope entry
 NAME covers logins as the user the host's ssh config gives NAME (its User, else yours) only;
-USER@NAME, as USER only. Levels: connect (ssh:connect, the default) and login (ssh:login):
-scope = ["ssh:NAME:login"]. On for a pod with an [ssh] key and hosts in scope (scope = ["ssh:NAME"]
-or --scope ssh:NAME); the key is asked for at launch only when an entry's level allows ssh:login."""
+USER@NAME, as USER only. No levels: a host in scope allows both (an entry written with the
+former levels, ssh:NAME:login or :connect, is the same entry). On for a pod with an [ssh] key and
+hosts in scope (scope = ["ssh:NAME"] or --scope ssh:NAME)."""
 import base64
 import fnmatch
 import hashlib
@@ -375,9 +375,8 @@ def _ssh_covers(p, v):
 
 
 scope_kind("ssh", provider="ssh", covers=_ssh_covers,
-           levels=[("connect", "connect to it (through the host)", ["ssh:connect"]),
-                   ("login", "log in: a shell on the host", ["ssh:login"])],
-           default="connect",
+           actions=["ssh:connect", "ssh:login"],  # in scope: connect to it and log in; no levels
+           former_levels=["connect", "login"],  # ssh:HOST:login, as profiles and approvals wrote it
            grant=lambda v: ("ssh", v[1:] if v.startswith("@") else v),  # a connection: that host, as its configured user
            label=lambda v: f"ssh:{v[1:] if v.startswith('@') else v}",
            help="ssh:HOST (as the user the host's ssh config gives HOST) or ssh:USER@HOST (as USER), "

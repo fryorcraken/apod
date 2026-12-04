@@ -75,8 +75,8 @@ anything for a pod is decided at each launch, by the same rules for every extens
    and asks for anything out of scope.
 4. Its keys are asked for at launch only when an entry's level (or the profile's `allow`)
    allows something that uses them: with `gh` and `rad` at `read`, the signing key and the
-   Radicle key aren't asked for, nor the ssh key with every host at `connect`. If you approve
-   such a request anyway, `apod broker keys` loads the key, then retry it.
+   Radicle key aren't asked for. If you approve such a request anyway, `apod broker keys` loads
+   the key, then retry it.
 
 At startup, the agent is told which extensions are off for its pod, and why.
 What each one counts as an action and a target is under
@@ -110,7 +110,7 @@ key = "~/.ssh/id_apod_broker_sign"
 key = "~/.ssh/id_apod_broker"
 ```
 
-with the hosts in its `scope`, next to the rest: `scope = ["gh:fryorcraken:read", "ssh:devbox:login", "ssh:root@nas"]`
+with the hosts in its `scope`, next to the rest: `scope = ["gh:fryorcraken:read", "ssh:devbox", "ssh:root@nas"]`
 (before the first table).
 
 ```sh
@@ -479,7 +479,7 @@ route to them.
 3. **The profile:**
 
    ```toml
-   scope = ["ssh:devbox:login", "ssh:deploy@nas"]  # NAME: as your ssh config's User for it; USER@NAME: as USER
+   scope = ["ssh:devbox", "ssh:deploy@nas"]  # NAME: as your ssh config's User for it; USER@NAME: as USER
 
    [ssh]
    key = "~/.ssh/id_apod_broker"   # or keys = [...]
@@ -493,19 +493,18 @@ route to them.
    another user, name it: `root@devbox` allows root (and only root). In the pod, `ssh devbox`
    logs in as the same user your ssh would.
 
-   **Which level.** A host at `connect`, the default, lets a connection through the host, but
-   every login waits for you, since a login is a shell there. At `login` (`ssh:devbox:login`, or
-   the `ops` role, whose default it is), the pod logs in without asking. `--scope ssh:HOST` adds
-   a host for one launch. Another host waits for you whatever the levels.
+   **No levels.** A host in scope is one the pod may connect to and log in to without asking,
+   whatever the role: putting it in the scope is the decision. `--scope ssh:HOST` adds a host
+   for one launch. Another host waits for you. (Entries written with the former levels,
+   `ssh:devbox:login` or `:connect`, still work, as `ssh:devbox`.)
 
    **No hosts, no ssh.** A pod with no hosts in scope (no `ssh:` entry in its `scope`, no `--scope ssh:`) gets
    no ssh from the broker, so an `[ssh]` key in `~/.config/apod/config.toml` costs nothing to the
-   profiles that don't name hosts. The launch asks for the key's passphrase only when a host is
-   at `login` (or the profile's `allow` has `ssh:login`).
+   profiles that don't name hosts.
 4. **Check it** in a pod: `ssh devbox true` logs in; `ssh some-other-host true` waits.
 
 Only port 22 or the host's configured ssh port goes through without asking; another port is a
-tunnel (`ssh:connect port`), in no level: it waits for you unless the profile's `allow` has it.
+tunnel (`ssh:connect port`): it waits for you unless the profile's `allow` has it.
 Once logged in, the agent can do anything that account can.
 
 **Without the broker's ssh extension** (no broker, or no `[ssh]` key): a profile's `[ssh-agent]` `key` names a passphrase-protected private key kept
@@ -625,7 +624,7 @@ does the [reference](reference.md#scope-kinds)):
 - **`rad:`**, a Radicle repository; default `write`: `read` fetches; `write` pushes
   branches and patches (force too) and signs; `maintain` pushes the default branch and tags, and
   deletes refs ([Radicle](#radicle)).
-- **`ssh:`**, a host; default `connect`: `connect` connects to it through the host; `login` logs
+- **`ssh:`**, a host, has no levels: in scope, the pod connects to it through the host and logs
   in, a shell there ([SSH](#ssh)).
 - **`git-local:`**, a repository with no GitHub or Radicle remote, by its folder; default
   `sign`: `sign` signs commits and tags.
@@ -695,7 +694,7 @@ default_level = { gh = "maintain", gh-project = "write" }   # every gh entry wit
 | `dev`        | Coding                         | `gh` write, `rad` write, `git-local` sign: the kinds' own defaults.                               |
 | `maintainer` | Landing work                   | `gh` maintain, `gh-owner` create, `rad` maintain, `git-local` sign.                               |
 | `pm`         | Project boards, triage         | `gh` triage, `gh-project` admin, `rad` read.                                                      |
-| `ops`        | Hosts                          | `gh` and `rad` read, `ssh` login, `git-local` sign; signs in every repository in scope (`allow`). |
+| `ops`        | Hosts                          | `gh` and `rad` read, `git-local` sign; signs in every repository in scope (`allow`).              |
 
 A role sets only the kinds it names; the others keep their default (so `dev`'s `gh-project`
 entries are `read`). A profile names one with `role =`, and `--role` picks one for a launch
@@ -711,7 +710,7 @@ level holds, `deny` for what a level holds that the profile mustn't do.
 # ~/.config/apod/profiles/work.toml
 allow = ["notify:send"]          # on top of the levels
 deny = ["github:push force"]     # never, for this profile
-scope = ["ssh:nuc:login"]
+scope = ["ssh:nuc"]
 
 [ssh]
 key = "~/.ssh/id_apod_broker"
@@ -831,7 +830,7 @@ tokens no profile launches with. For each profile:
 1. Log the token's GitHub account in to the host's `gh`, once per account ([GitHub](#github)).
 2. In its `profile.toml`, remove `broker = false` and add `[gh] user`, any extra scope and, if the
    default levels don't fit, a `role` (top-level keys first). For a profile with an `[ssh-agent]`
-   key, an `[ssh]` table with the key, and the hosts as `scope = ["ssh:HOST:login"]` entries,
+   key, an `[ssh]` table with the key, and the hosts as `scope = ["ssh:HOST"]` entries,
    replaces `[ssh-agent]` and, if that was only for ssh, `[pod] network`. A profile still in the
    old files: `apod migrate PROFILE` first.
 3. Relaunch, check `gh auth status` and a push in the pod, then remove what the broker made

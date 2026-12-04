@@ -1391,6 +1391,15 @@ class BrokerTest(unittest.TestCase):
             # Saved before there were levels at all: its role's, never the kinds' own (write).
             old = core.Session(dict(d, levels=None, defaults=None, role="reader"))
             assert old.level_of(("gh", "acme/widget")) == "read", old.defaults
+            # Saved when ssh had levels (connect, login): the host is in scope, at its only level.
+            old = core.Session(dict(d, scope=dict(d["scope"], ssh=["root@nas"]),
+                                    levels=dict(d["levels"], ssh={{"root@nas": "login"}}),
+                                    defaults=dict(d["defaults"], ssh="connect")))
+            assert old.level_of(("ssh", "root@nas")) == "", old.levels
+            assert core.parse_scope("ssh:nas:login") == ("ssh", "nas", None)
+            assert core.parse_scope("ssh:root@key:SHA256:abc:login") == ("ssh", "root@key:SHA256:abc", None)
+            assert core.parse_scope("ssh:fe80::1:connect") == ("ssh", "fe80::1", None)
+            assert {{"ssh:connect", "ssh:login"}} <= set(core.role_actions("dev")), core.role_actions("dev")
             """)
         p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                            env=dict(os.environ, **self.layout_env))
@@ -1741,10 +1750,14 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("ssh", sess["providers"])
         self.assertEqual([s for s in sess["scope"] if s.startswith("ssh:")], ["ssh:devbox", "ssh:root@nas"])
         self.assertEqual(sess["env"]["SSH_AUTH_SOCK"], f"{sess['pod_dir']}/agent.sock")
-        # A role that can't log in (dev: each login waits for you): on, its key not asked for.
-        sess = self.register("dev", ["ssh:devbox"], toml='[ssh]\n')
+        # ssh has no levels: a host in scope is logged in to whatever the role, so its key is
+        # asked for. An entry written with a former level (ssh:HOST:login) is the same entry.
+        w = []
+        sess = self.register("reader", ["ssh:devbox:login", "ssh:root@nas:connect"], toml='[ssh]\n', warnings=w)
         self.assertIn("ssh", sess["providers"])
-        self.assertFalse([k for k in sess["need_keys"] if k["path"].endswith("userkey")])
+        self.assertEqual([s for s in sess["scope"] if s.startswith("ssh:")], ["ssh:devbox", "ssh:root@nas"])
+        self.assertNotIn("has no level", w[0])
+        self.assertIn("ssh: ssh:connect, ssh:login", sess["text"])
         # A profile's table merges over the global one: its hosts, the global key.
         sess = self.register("ops", ["ssh:devbox"], toml='[ssh]\n')
         self.assertEqual(sess["role"], "ops")
@@ -1811,7 +1824,7 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("role dev: gh: a role has", r.stderr)
 
     def test_ssh_agent_signs_only_for_hosts_in_scope(self):
-        sess = self.register("ops", ["ssh:devbox"], toml=f'[ssh]\nkey = "{self.tmp}/userkey"\n')
+        sess = self.register("reader", ["ssh:devbox"], toml=f'[ssh]\nkey = "{self.tmp}/userkey"\n')
         sock = Path(sess["dir"]) / "agent.sock"
         user = blob_of(self.tmp / "userkey.pub")
         a = Agent(sock)

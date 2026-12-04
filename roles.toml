@@ -30,6 +30,6 @@ description = "Project boards: read, move and add items, add fields; triage issu
 default_level = { gh = "triage", gh-project = "admin", rad = "read" }
 
 [roles.ops]
-description = "ssh to the hosts in scope, sign commits; read GitHub and Radicle"
-default_level = { gh = "read", rad = "read", ssh = "login", git-local = "sign" }
+description = "Read GitHub and Radicle, sign commits (ssh to the hosts in scope, as every role)"
+default_level = { gh = "read", rad = "read", git-local = "sign" }
 allow = ["git-sign:commit", "git-sign:tag"]

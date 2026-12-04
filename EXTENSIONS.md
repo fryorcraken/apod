@@ -464,8 +464,8 @@ A route's handler is `handler(h, sess, method)`:
 
 **`scope_kind(prefix, *, provider="", parse=None, covers=None, grant=None, label=None, entry=True,
 help="", remote=None, levels=None, actions=None, default=None, setting=True, project=None,
-implied=None, levels_of=None, level=None)`** declares a kind, written `PREFIX:VALUE[:LEVEL]` in a
-scope. `prefix` is lowercase letters, digits and `-`, declared once (a second declaration fails
+implied=None, levels_of=None, level=None, former_levels=())`** declares a kind, written
+`PREFIX:VALUE[:LEVEL]` in a scope. `prefix` is lowercase letters, digits and `-`, declared once (a second declaration fails
 that extension's load). Declare kinds before calling `provider()`.
 
 By default, a target `(prefix, value)` is in scope when one of the session's `prefix:` entries
@@ -489,6 +489,7 @@ implied project entry, then the highest level wins. The arguments change that:
 | `label(value)`         | How the TUI and log show a target. Default `prefix:value`.                                                                                                                                                |
 | `entry=False`          | A target kind users don't write. Give it `levels_of` and a `level` hook, which looks at other kinds' entries: gh's `gh-projects-of:OWNER` (`project list`) takes the level of `gh-project:OWNER`.         |
 | `levels_of`            | Another kind whose levels this one shares (for `entry=False` kinds).                                                                                                                                      |
+| `former_levels`        | Levels the kind no longer has: an entry written with one still parses, at the kind's default (ssh's `connect`, `login`), which may allow more than the level it named.                                    |
 | `help`                 | The line `apod broker scopes` shows.                                                                                                                                                                      |
 | `remote(url)`          | The value this kind gives a git remote URL, or `None` if it's not one of its own. `gh:` turns `git@github.com:acme/widget.git` into `acme/widget`.                                                        |
 

@@ -472,15 +472,10 @@ case ${1:-} in
     [ -z "$signkey" ] || offer "sign commits" git-sign:commit git-sign:tag
 
     section "SSH"
-    note "Hosts the agent may reach, through the broker, by their names in your ~/.ssh/config."
+    note "Hosts the agent may log in to, through the broker, by their names in your ~/.ssh/config."
     h=""; ask h "Hosts, separated by spaces or commas (empty: none):"; read -ra hosts <<< "${h//,/ }"
     sshkey=
     [ ${#hosts[@]} -eq 0 ] || while [ -z "$sshkey" ]; do keypath sshkey "Key it logs in with (a private key):"; done
-    sshlevel=  # the hosts' level: login, when the role doesn't log in and you say so
-    if [ -n "$sshkey" ] && ! role_has ssh:login; then
-      if confirm "Role $role doesn't log in over ssh without asking. Let it log in to these hosts (ssh:HOST:login)?" y; then sshlevel=:login
-      else note "Then each login waits for your approval."; fi
-    fi
 
     rad=
     if command -v rad >/dev/null; then
@@ -539,7 +534,7 @@ case ${1:-} in
     if [ -n "$broker" ]; then
       toml+="role = $(tq "$role")"$'\n'
       [ ${#extra[@]} -eq 0 ] || toml+="allow = $(tlist "${extra[@]}")   # on top of the role, for this profile"$'\n'
-      for h in "${hosts[@]}"; do scope+=("ssh:$h$sshlevel"); done  # the ssh hosts are scope entries too
+      for h in "${hosts[@]}"; do scope+=("ssh:$h"); done  # the ssh hosts are scope entries too
       [ ${#scope[@]} -eq 0 ] || toml+="scope = $(tlist "${scope[@]}")"$'\n'
     else
       toml+="broker = false"$'\n'

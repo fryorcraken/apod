@@ -106,7 +106,7 @@ launchopts=(
   '--role[use the broker with this role'"'"'s default levels (default: from profile.toml)]:role:_apod_roles'
   '--no-broker[no broker for this run, even for a profile that uses it]'
   '--gh-user[use the broker, acting on GitHub as this host gh account]:account:'
-  '*--scope[use the broker, adding to its scope: KIND:VALUE:LEVEL (VALUE and LEVEL optional): gh:OWNER/REPO:read, gh:OWNER, gh-owner:OWNER, gh-project:OWNER/N, gh-search:OWNER, rad:RID, ssh:HOST:login, git-local:PATH]:scope:_apod_scope'
+  '*--scope[use the broker, adding to its scope: KIND:VALUE:LEVEL (VALUE and LEVEL optional): gh:OWNER/REPO:read, gh:OWNER, gh-owner:OWNER, gh-project:OWNER/N, gh-search:OWNER, rad:RID, ssh:HOST, git-local:PATH]:scope:_apod_scope'
 )
 
 _apod_buildable() {
