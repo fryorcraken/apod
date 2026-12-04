@@ -1278,6 +1278,17 @@ class ResumeTest(Launcher, unittest.TestCase):
         self.assertEqual(argv[argv.index("--resume") + 1], self.SID)
         self.assertIn("  bot  , adding --rw " + str(spaced).replace(" ", "\\ ") + "\n", err)
 
+    def test_a_session_name(self):
+        """-n names a Claude session; opencode has no name for one (its --session takes an id)."""
+        argv, _ = self.launch("bot", "-n", "my feature")
+        self.assertIn("--name\nmy feature", "\n".join(argv))
+        self.assertNotIn("-n", self.last_opts())  # not recorded: a resume keeps the session's name
+        for agent in ("opencode", "bash"):
+            with self.subTest(agent=agent):
+                argv, err = self.launch("bot", "-a", agent, "-n", "my feature")
+                self.assertIn(f"apod: -n only applies to claude; ignored for {agent}", err)
+                self.assertNotIn("my feature", argv)
+
     def test_refused(self):
         self.launched()
         for args, msg in ((["-a", "bash"], "apod: resume relaunches a Claude session: -a doesn't apply"),

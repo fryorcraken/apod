@@ -97,7 +97,7 @@ _apod_connectors() {
 # the word starts with -).
 launchopts=(
   '-a[agent to run]:agent:(claude opencode bash)'
-  '(-n --name)'{-n,--name}'[session name, forwarded to claude or opencode]:name:'
+  '(-n --name)'{-n,--name}'[session name, forwarded to claude]:name:'
   '*'{-p,--preset}'[a preset: image, mounts, network, volumes, env, scope]:presets:_apod_presets'
   '(-i --image)'{-i,--image}'[container image for this run]:image:_apod_images'
   '*'{-c,--connectors}'[enable claude.ai connectors for this run]:connectors:_apod_connectors'

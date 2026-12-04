@@ -629,7 +629,7 @@ role=      # broker role for this run (--role: its default levels), else the pro
 nobroker=  # --no-broker: no broker for this run, even with a broker.toml
 ghuser=    # --gh-user: the host gh account the broker acts as for this run, over [gh] user
 scopes=()     # extra broker scope for this run (--scope)
-sname=        # -n/--name: session name, forwarded to the agent (claude -n, opencode --session)
+sname=        # -n/--name: session name, forwarded to claude (--name)
 presets=()    # presets for this run (-p), merged (a collision is an error) over the profile's [pod] and scope
 recopts=("$profile")  # profile and options of this launch, for the history and apod resume
 while [ $# -gt 0 ]; do
@@ -741,8 +741,9 @@ esac
 if [ -n "$sname" ]; then
   case $agent in
     claude)   cmd+=(--name "$sname") ;;
-    opencode) cmd+=(--session "$sname") ;;
-    *)        echo "apod: -n only applies to claude and opencode; ignored for $agent" >&2 ;;
+    # opencode has no name for a session: its --session takes a session id ("ses_..."), and
+    # refuses anything else.
+    *)        echo "apod: -n only applies to claude; ignored for $agent" >&2 ;;
   esac
 fi
 
