@@ -1203,16 +1203,16 @@ class ResumeTest(Launcher, unittest.TestCase):
             entries.append({"type": "assistant", "message": {"content": [{"type": "text", "text": "done"}]}})
         t.write_text("".join(json.dumps(e, separators=(",", ":")) + "\n" for e in entries))
 
-    def oc_session(self, profile, sid, title=None, prompts=("tidy the gadget",)):
+    def oc_session(self, profile, sid, title=None, prompts=("tidy the gadget",), updated=1796021361864):
         """An opencode session in opencode's database in the profile's home (the columns apod reads)."""
         import sqlite3
         db = Path(self.P.profile(profile)["home"]) / ".local/share/opencode/opencode.db"
         db.parent.mkdir(parents=True, exist_ok=True)
         c = sqlite3.connect(db)
-        c.execute("CREATE TABLE IF NOT EXISTS session_v2 (id text PRIMARY KEY, title text, time_updated integer NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS session_v2 (id text PRIMARY KEY, title text, time_updated integer)")
         c.execute("CREATE TABLE IF NOT EXISTS session_message (id text PRIMARY KEY, session_id text NOT NULL,"
                   " type text NOT NULL, seq integer NOT NULL, data text NOT NULL)")
-        c.execute("INSERT OR REPLACE INTO session_v2 VALUES (?, ?, ?)", (sid, title, 1796021361864))
+        c.execute("INSERT OR REPLACE INTO session_v2 VALUES (?, ?, ?)", (sid, title, updated))
         for i, p in enumerate(prompts):
             c.execute("INSERT INTO session_message VALUES (?, ?, ?, ?, ?)", (f"{sid}-{i}", sid, "user", i, json.dumps({"text": p})))
         c.commit()
@@ -1381,6 +1381,17 @@ class ResumeTest(Launcher, unittest.TestCase):
         argv, sid = launch(str(self.proj), "--", "--continue")
         self.assertEqual((sid, argv.count("--session")), (None, 0))
         self.assertEqual(self.history()[-1]["worklog"][:8], "00000000")  # a new log, as a bash launch
+        # A subcommand has its own sessions, or none: no --session, none recorded, -n ignored.
+        for args in (["--", "run", "fix it"], ["--", "--log-level", "debug", "serve"]):
+            with self.subTest(args=args):
+                argv, sid = launch(str(self.proj), *args)
+                self.assertEqual((sid, argv.count("--session")), (None, 0))
+        _, err = self.launch("bot", "-a", "opencode", "-n", "x", self.proj, "--", "run", "hi")
+        self.assertIn("apod: -n names a new opencode session; ignored with opencode run", err)
+        self.assertNotIn("apod-opencode", self.argv())
+        # The folder to start in is no subcommand.
+        argv, sid = launch(str(self.proj), "--", str(self.proj))
+        self.assertEqual(argv[argv.index("--session") + 1], sid)
 
     def test_opencode(self):
         """A stopped opencode session: listed by agent, with its title or else its first prompt,
@@ -1390,7 +1401,8 @@ class ResumeTest(Launcher, unittest.TestCase):
         _, err = self.resume("--latest", str(self.proj), expect=2)
         self.assertIn("(opencode, ", err)
         self.assertIn("isn't listed: it has no conversation", err)
-        for title, label in (("Tidy the gadget", "Tidy the gadget"), ("New session - 2026-12-04", "tidy the gadget"), (None, "tidy the gadget")):
+        for title, label in (("Tidy the gadget", "Tidy the gadget"), ("New session - 2026-12-04T10:31:02.123Z", "tidy the gadget"),
+                             (None, "tidy the gadget"), ("New session handling", "New session handling")):
             with self.subTest(title=title):
                 self.oc_session("bot", sid, title)
                 argv, err = self.resume("--latest", str(self.proj))
@@ -1403,6 +1415,12 @@ class ResumeTest(Launcher, unittest.TestCase):
                 self.assertEqual(last["opts"], ["bot", "-a", "opencode", "--ro", str(self.m / "ro1")])
                 self.P.history.write_text(self.P.history.read_text().splitlines(keepends=True)[0])
                 Path(self.P.profile("bot")["home"], ".local/share/opencode/opencode.db").unlink()
+        # A row without its time of last change: not listed, said, and no traceback.
+        self.oc_session("bot", sid, "Tidy the gadget", updated=None)
+        _, err = self.resume("--latest", str(self.proj), expect=2)
+        self.assertIn("isn't listed: opencode's database couldn't be read", err)
+        self.assertNotIn("Traceback", err)
+        Path(self.P.profile("bot")["home"], ".local/share/opencode/opencode.db").unlink()
 
     def test_the_latest_launch_s_profile_first(self):
         """The latest launch's profile's sessions come first, even when another profile's is newer;

@@ -336,11 +336,11 @@ case ${1:-} in
     done < <(podman ps --filter label=apod.session --format json |
       jq -r '.[].Labels | [.["apod.session"] // "", .["apod.worklog"] // ""] | @tsv')
     # An opencode session, from opencode's database in the profile's home: prints "<last change,
-    # epoch s>\t<its title, else its first prompt>" if it has a conversation; exits 1 if it has
+    # MM-DD HH:MM>\t<its title, else its first prompt>" if it has a conversation; exits 1 if it has
     # none, 3 if the database can't be read.
     oc_session() {
       python3 -I - "$1" "$2" <<'EOF'
-import json, sys
+import json, re, sys, time
 from pathlib import Path
 db, sid = sys.argv[1:]
 if not Path(db).is_file():
@@ -354,8 +354,12 @@ except Exception:
     sys.exit(3)
 if not row or not msgs:
     sys.exit(1)
-title = (row[0] or "").strip()
-if title.startswith(("New session", "Child session")):  # opencode's titles until it names one
+if not isinstance(row[1], (int, float)):  # no time of last change: a row apod can't read
+    sys.exit(3)
+title = row[0].strip() if isinstance(row[0], str) else ""
+# opencode's titles until it names one (it may leave none): "New session - <ISO time>", or
+# "Child session - ..."; a title of the user's that begins with those words is kept.
+if re.fullmatch(r"(New|Child) session( - \d{4}-\d{2}-\d{2}T[\d:.]+Z)?", title):
     title = ""
 for kind, data in msgs if not title else ():
     try:
@@ -366,7 +370,11 @@ for kind, data in msgs if not title else ():
     if lines:
         title = lines[0]
         break
-print(f"{row[1] // 1000}\t{' '.join(title.split())}")
+try:
+    when = time.strftime("%m-%d %H:%M", time.localtime(int(row[1]) // 1000))
+except (OverflowError, OSError, ValueError):  # a time out of range: a row apod can't read
+    sys.exit(3)
+print(f"{when}\t{' '.join(title.split())}")
 EOF
     }
     # The sessions launched here, newest first: those with an id that aren't running and have a
@@ -382,7 +390,7 @@ EOF
       first=
       if [ -z "$latest" ]; then
         first=1; lprof=${opts[0]:-}
-        latest="$agent, $(date -d "@$(jq -r .ts <<< "$line")" '+%m-%d %H:%M'), profile $lprof"
+        latest="$agent, $(jq -r '.ts | strflocaltime("%m-%d %H:%M")' <<< "$line"), profile $lprof"
       fi
       if [ -z "$sid" ]; then skip "it recorded no session"; continue; fi
       [ -z "${seen[$sid]+x}" ] || continue
@@ -414,7 +422,7 @@ EOF
           rc=0; info=$(oc_session "$ocdb" "$sid") || rc=$?
           if [ "$rc" = 3 ]; then unread[$ocdb]=1; skip "opencode's database couldn't be read"; continue; fi
           if [ "$rc" != 0 ]; then skip "it has no conversation"; continue; fi
-          title=${info#*$'\t'}; when=$(date -d "@${info%%$'\t'*}" '+%m-%d %H:%M') ;;
+          title=${info#*$'\t'}; when=${info%%$'\t'*} ;;
         *) skip "apod can't resume $agent"; continue ;;
       esac
       sids+=("$sid"); lines+=("$line"); panes+=("$(jq -r '.pane // empty' <<< "$line")"); profs+=("${opts[0]}")
@@ -854,6 +862,20 @@ case $agent in
   bash)     cmd=(bash -l) ;;
   *) usage ;;
 esac
+# opencode's subcommand in the agent's arguments, if any (run, serve, auth...): their own
+# sessions, or none, so apod gives it no --session, and -n doesn't apply (run has --title).
+ocsub= ocname=
+if [ "$agent" = opencode ]; then
+  prev=
+  for a in "$@"; do
+    case $prev in --prompt|--server|--session|-s|--log-level|--completions) prev=; continue ;; esac
+    case $a in -*) prev=$a; continue ;; esac
+    case $a in
+      upgrade|update|uninstall|acp|api|debug|auth|mcp|plugin|models|stats|mini|run|session|service|reload|machine|pair|serve) ocsub=$a ;;
+    esac
+    break  # the first word: a subcommand, or the folder to start in
+  done
+fi
 if [ -n "$sname" ]; then
   case $agent in
     claude)   cmd+=(--name "$sname") ;;
@@ -865,7 +887,10 @@ if [ -n "$sname" ]; then
     opencode)
       ocname=1
       for a in "$@"; do case $a in -s|--session|--session=*|-c|--continue) ocname= ;; esac; done
-      [ -n "$ocname" ] || echo "apod: -n names a new opencode session; ignored with --session or --continue" >&2 ;;
+      [ -n "$ocname" ] || echo "apod: -n names a new opencode session; ignored with --session or --continue" >&2
+      if [ -n "$ocname" ] && [ -n "$ocsub" ]; then
+        ocname=; echo "apod: -n names a new opencode session; ignored with opencode $ocsub" >&2
+      fi ;;
     *)        echo "apod: -n only applies to claude and opencode; ignored for $agent" >&2 ;;
   esac
 fi
@@ -951,7 +976,7 @@ fi
 # a session id), --fork-session (a new session, whose id apod doesn't know) record none.
 # opencode: --session/-s ID is the session (opencode continues it, or creates it with that id),
 # else a new run gets its own, made as opencode makes them, and passed with --session;
-# --continue records none. bash records none.
+# --continue and a subcommand (opencode run...) record none. bash records none.
 session= resumed=
 case $agent in
   claude)
@@ -978,13 +1003,15 @@ case $agent in
       case $prev in --session|-s) session=$a ;; esac
       prev=$a
     done
-    if [ -z "$explicit" ]; then
+    if [ -n "$ocsub" ]; then session=
+    elif [ -z "$explicit" ]; then
       # ses_, 12 hex digits from the time in ms (complemented, so that the newest sorts first),
       # 14 base62 characters (here from uuidgen's random bytes): opencode's own format.
       b62=0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz; rnd=$(uuidgen | tr -d -); tail=
       for ((i = 0; i < 14; i++)); do tail+=${b62:$(( 16#${rnd:i*2:2} % 62 )):1}; done
-      printf -v session 'ses_%012x%s' $(( ~($(date +%s%3N) * 4096 + 1) & 0xffffffffffff )) "$tail"
-      if [ -n "${ocname:-}" ]; then
+      ms=$(date +%s%3N); [[ $ms =~ ^[0-9]+$ ]] || ms=$(($(date +%s) * 1000))  # %3N: GNU date only
+      printf -v session 'ses_%012x%s' $(( ~(ms * 4096 + 1) & 0xffffffffffff )) "$tail"
+      if [ -n "$ocname" ]; then
         # In the pod: sh -c SCRIPT apod-opencode BODY NAME --session ID [agent args...].
         read -r -d '' ocnamed <<'EOF' || true
 out=$(opencode api --standalone session.create -d "$1" 2>/dev/null) || out=

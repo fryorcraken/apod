@@ -1258,9 +1258,10 @@ agent, profile and options (`-- --resume ID` for Claude, `-a opencode -- --sessi
 opencode). The list says each one's agent and profile, and its title (Claude's `/rename`, or
 opencode's), else its first prompt. The latest launch's profile's sessions come first, so the
 default doesn't switch profile; if the default is another profile's, the question says so. If
-the latest launch in the folder isn't listed, resume says why (a bash shell or a `--continue`
-records no session; or it's still running, or has no conversation). If the current tab launched
-one of them, it resumes that one; otherwise it lists them and asks. The tab id is the first set
+the latest launch in the folder isn't listed, resume says why (a bash shell, a `--continue` or
+an opencode subcommand such as `run` records no session; or it's still running, or has no
+conversation). If the current tab launched one of them, it resumes that one; otherwise it lists
+them and asks. The tab id is the first set
 variable among `$APOD_PANE_ENV` (default `HERDR_PANE_ID HC_SCOPE`). `--list` always asks,
 `--latest` takes the first in the list, and `--claude` opens Claude's own picker for the latest
 Claude launch's profile.
