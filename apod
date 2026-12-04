@@ -219,7 +219,9 @@ case ${1:-} in
     done
     [ "$sub" = rebuild ] || exit 0
     for n in "${sel[@]}"; do
-      cmd=(podman build -t "$n" -f "${img_file[$n]}" ${extra[@]+"${extra[@]}"} "${img_ctx[$n]}")
+      # The built-in image gets CLIENTS_REV (see its Containerfile): a fresh Claude Code and opencode.
+      bust=(); [ "$n" != apod ] || bust=(--build-arg "CLIENTS_REV=$(date +%s)")
+      cmd=(podman build -t "$n" -f "${img_file[$n]}" ${bust[@]+"${bust[@]}"} ${extra[@]+"${extra[@]}"} "${img_ctx[$n]}")
       printf '+'; printf ' %q' "${cmd[@]}"; echo
       [ -n "$dry" ] || "${cmd[@]}" || { echo "apod: images: $n failed; not building the rest" >&2; exit 1; }
     done

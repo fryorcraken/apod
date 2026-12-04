@@ -1104,6 +1104,14 @@ class RebuildTest(Launcher, unittest.TestCase):
         self.assertEqual(built[0][3], ["build", "-t", "go", "-f", str(self.P.images / "Containerfile.go"),
                                        "--no-cache", "--pull=newer", str(self.P.images)])
 
+    def test_only_apod_gets_a_fresh_clients_rev(self):
+        _, built = self.rebuild("--", "--no-cache")
+        args = built[0][3]
+        i = args.index("--build-arg")
+        self.assertRegex(args[i + 1], r"^CLIENTS_REV=\d+$")
+        self.assertLess(i, args.index("--no-cache"))
+        self.assertNotIn("--build-arg", built[1][3])
+
     def test_list_and_dry_run_build_nothing(self):
         self.log.write_text("")
         for args in (["images"], ["images", "list"]):

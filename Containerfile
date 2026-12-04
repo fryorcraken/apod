@@ -10,8 +10,13 @@ RUN dnf install -y git gh jq ripgrep python3 nodejs npm which procps-ng findutil
 
 RUN useradd -m -u 1000 -d /home/agent agent
 
+# The clients go last, behind a changing ARG, so a build reuses the cached layers above but always
+# fetches the latest Claude Code and opencode. `apod images rebuild` sets it to the current time;
+# a plain `podman build` reuses the cached install unless you pass --build-arg CLIENTS_REV=$(date +%s).
+ARG CLIENTS_REV=0
 # Claude Code native binary, copied out of root's home so a mounted /home/agent can't hide it.
-RUN curl -fsSL https://claude.ai/install.sh | bash \
+RUN echo "clients rev $CLIENTS_REV" >/dev/null \
+    && curl -fsSL https://claude.ai/install.sh | bash \
     && cp -L /root/.local/bin/claude /usr/local/bin/claude \
     && rm -rf /root/.local /root/.claude /root/.claude.json
 

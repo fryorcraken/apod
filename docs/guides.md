@@ -1056,8 +1056,12 @@ those (`apod images rebuild apod go`), `--system` or `--user` for one kind, `--d
 commands. It lists the images it is about to build first. It doesn't read `FROM` lines: an image built on
 another of yours is built in name order, so run the parent first (`apod images rebuild zig`) if the
 order is wrong. Everything after `--` goes to `podman build` as it is, for `--no-cache` or
-`--pull=newer`: a rebuild without them reuses cached layers, which is what keeps Claude Code and
-opencode from updating. It stops at the first image that fails.
+`--pull=newer`. The `apod` image's Claude Code and opencode installs are its last steps, behind a
+`CLIENTS_REV` build argument that `apod images rebuild` sets to the current time: every rebuild
+fetches the latest of both and still reuses the cached layers before them (so the dnf packages
+stay as they were: `-- --no-cache` or `--pull=newer` refreshes those; old client layers stay as dangling
+images, `podman image prune` clears them). (A plain `podman build`
+reuses the cached install unless you pass `--build-arg CLIENTS_REV=$(date +%s)`.) It stops at the first image that fails.
 
 To work on apod itself, an image with what CI runs:
 
