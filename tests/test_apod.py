@@ -59,6 +59,8 @@ STUB_PODMAN = textwrap.dedent("""\
            # STUB_SESSIONS: the broker's saved sessions while the pod runs, to $STUB_DIR/sessions.snap.
            [ -z "${STUB_SESSIONS:-}" ] || cat "$STUB_SESSIONS"/*.json > "$STUB_DIR/sessions.snap"
            exit 0 ;;
+      build) { printf 'podman'; printf '\\n%s' "$@"; printf '\\n--end--\\n'; } >> "$STUB_LOG"
+             [ -z "${STUB_FAIL_BUILD:-}" ] || [[ " $* " != *" -t $STUB_FAIL_BUILD "* ]]; exit ;;
       ps) [ -z "${STUB_PS:-}" ] || echo "$STUB_PS"; exit 0 ;;
       inspect) [ -z "${STUB_INSPECT:-}" ] || echo "$STUB_INSPECT"; exit 0 ;;
     esac
@@ -1059,6 +1061,66 @@ class PresetTest(Launcher, unittest.TestCase):
         self.assertEqual(lines[2].split(None, 1)[1], "image secondimage, 2 variables")
         self.assertEqual(lines[3].split(None, 1)[1], "image toolsimage, network host, 2 mounts, 1 volume, 3 variables  "
                                                      "(the tools)")
+
+
+class RebuildTest(Launcher, unittest.TestCase):
+    """apod rebuild: podman build of `apod` and of images/Containerfile.NAME, args after -- as they are."""
+    LAYOUT = "xdg"
+
+    @classmethod
+    def make_profiles(cls):
+        d = cls.P.images
+        d.mkdir(parents=True)
+        for n in ("go", "zig"):
+            (d / f"Containerfile.{n}").write_text("FROM localhost/apod\n")
+        (d / "notes.txt").write_text("not an image")
+
+    def rebuild(self, *args, expect=0, extra_env=None):
+        self.log.write_text("")
+        r = subprocess.run([APOD, "rebuild", *args], env={**self.env, **(extra_env or {})}, cwd=self.tmp,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(r.returncode, expect, r.stderr)
+        built = [b.split("\n") for b in self.log.read_text().split("\n--end--\n") if b.strip()]
+        return r, [(b[b.index("-t") + 1], b[b.index("-f") + 1], b[-1], b[1:]) for b in built]
+
+    def test_all_images_apod_first(self):
+        _, built = self.rebuild()
+        self.assertEqual([b[0] for b in built], ["apod", "go", "zig"])
+        self.assertEqual(built[0][1:3], (str(HERE / "Containerfile"), str(HERE)))
+        self.assertEqual(built[1][1:3], (str(self.P.images / "Containerfile.go"), str(self.P.images)))
+
+    def test_names_and_kinds(self):
+        self.assertEqual([b[0] for b in self.rebuild("zig", "apod")[1]], ["apod", "zig"])
+        self.assertEqual([b[0] for b in self.rebuild("--user")[1]], ["go", "zig"])
+        self.assertEqual([b[0] for b in self.rebuild("--system")[1]], ["apod"])
+        r, _ = self.rebuild("nope", expect=2)
+        self.assertIn("no image nope (known: apod go zig)", r.stderr)
+        self.rebuild("--system", "--user", expect=2)
+
+    def test_args_after_dashes_go_to_podman(self):
+        _, built = self.rebuild("go", "--", "--no-cache", "--pull=newer")
+        self.assertEqual(built[0][3], ["build", "-t", "go", "-f", str(self.P.images / "Containerfile.go"),
+                                       "--no-cache", "--pull=newer", str(self.P.images)])
+
+    def test_list_and_dry_run_build_nothing(self):
+        r, built = self.rebuild("--list")
+        self.assertEqual(built, [])
+        self.assertEqual([l.split("\t")[0] for l in r.stdout.splitlines()], ["apod", "go", "zig"])
+        r, built = self.rebuild("--dry-run", "go")
+        self.assertEqual(built, [])
+        self.assertIn("podman build -t go -f", r.stdout)
+
+    def test_stops_at_the_first_failure(self):
+        r, built = self.rebuild(expect=1, extra_env={"STUB_FAIL_BUILD": "go"})
+        self.assertEqual([b[0] for b in built], ["apod", "go"])
+        self.assertIn("go failed; not building the rest", r.stderr)
+
+    def test_a_user_apod_image_is_refused(self):
+        f = self.P.images / "Containerfile.apod"
+        f.write_text("FROM scratch\n")
+        self.addCleanup(f.unlink)
+        r, built = self.rebuild(expect=2)
+        self.assertEqual(built, [])
 
 
 class ResumeTest(Launcher, unittest.TestCase):

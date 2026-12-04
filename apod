@@ -13,7 +13,7 @@ set -euo pipefail
 
 usage() {
   echo "usage: apod <profile> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]" >&2
-  echo "       apod new [profile] | migrate [profile|--all] | migrate --layout [profile] | resume [--list|--latest|--claude] [launch options] [dir] | history | ps | profiles | presets | token <profile> [--rm] | google-auth <profile>" >&2
+  echo "       apod new [profile] | migrate [profile|--all] | migrate --layout [profile] | resume [--list|--latest|--claude] [launch options] [dir] | history | ps | profiles | presets | rebuild [--list|--dry-run] [--system|--user] [IMAGE...] [-- podman build args...] | token <profile> [--rm] | google-auth <profile>" >&2
   echo "       apod broker [ui]|log [-f] [-n N]|pending|allow ID [--session|--profile]|deny ID|sessions|roles|grants|scopes [KIND]|keys|restart|stop" >&2
   echo "       apod selinux [install|remove|status]" >&2
   exit 2
@@ -71,6 +71,9 @@ if [ "${1:-}" = --list-roles ]; then python3 "$apoddir/apod-broker" roles --plai
 if [ "${1:-}" = --list-scopes ]; then python3 "$apoddir/apod-broker" scopes --plain 2>/dev/null; exit 0; fi
 if [ "${1:-}" = --list-profiles ]; then python3 "$apoddir/apod-broker" paths --json 2>/dev/null | jq -r '.all_profiles | keys[]'; exit 0; fi
 if [ "${1:-}" = --list-presets ]; then python3 "$apoddir/apod-broker" paths --json 2>/dev/null | jq -r '.all_presets | keys[]'; exit 0; fi
+if [ "${1:-}" = --list-buildable ]; then
+  load_paths; { echo apod; for f in "$(P .images)"/Containerfile.*; do [ -f "$f" ] && echo "${f##*/Containerfile.}"; done; } 2>/dev/null; exit 0
+fi
 if [ "${1:-}" = --list-connectors ]; then printf '%s\n' "${!connector_servers[@]}" "${local_mcps[@]}" | sort; exit 0; fi
 
 # Subcommands: manage a profile's GitHub token (podman secret gh-<profile>) and Google login,
@@ -160,6 +163,59 @@ case ${1:-} in
     # Each preset (presets/NAME.toml in the config folder): what it sets, and its description.
     need_python
     shift; exec python3 "$apoddir/apod-broker" presets "$@" ;;
+  rebuild)
+    # Rebuild images with podman build: `apod`, from this checkout's Containerfile, and one per
+    # images/Containerfile.NAME in the config folder (tagged NAME, that folder the context).
+    # Everything after -- goes to podman build as it is.
+    need_python; load_paths; imgdir=$(P .images)
+    shift
+    list= dry= want_sys=1 want_user=1; names=(); extra=()
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --list) list=1 ;;
+        --dry-run) dry=1 ;;
+        --system) want_user= ;;
+        --user) want_sys= ;;
+        --) shift; extra=("$@"); break ;;
+        -*) echo "apod: rebuild: unknown option $1" >&2; exit 2 ;;
+        *) names+=("$1") ;;
+      esac
+      shift
+    done
+    if [ -z "$want_sys" ] && [ -z "$want_user" ]; then echo "apod: rebuild: --system and --user exclude each other" >&2; exit 2; fi
+    # Each image as NAME<TAB>Containerfile<TAB>context, `apod` first.
+    declare -A img_file=() img_ctx=(); order=()
+    if [ -n "$want_sys" ] || [ "${#names[@]}" -gt 0 ]; then
+      img_file[apod]=$apoddir/Containerfile; img_ctx[apod]=$apoddir; order+=(apod)
+    fi
+    if [ -d "$imgdir" ]; then
+      for f in "$imgdir"/Containerfile.*; do
+        [ -f "$f" ] || continue
+        n=${f##*/Containerfile.}
+        if [ "$n" = apod ]; then echo "apod: rebuild: $f would replace the built-in apod image: rename it" >&2; exit 2; fi
+        img_file[$n]=$f; img_ctx[$n]=$imgdir; order+=("$n")
+      done
+    fi
+    sel=(); declare -A want=()
+    if [ "${#names[@]}" -gt 0 ]; then
+      for n in "${names[@]}"; do
+        [ -n "${img_file[$n]:-}" ] || { echo "apod: rebuild: no image $n (known: ${order[*]})" >&2; exit 2; }
+        want[$n]=1
+      done
+      for n in "${order[@]}"; do [ -z "${want[$n]:-}" ] || sel+=("$n"); done
+    else
+      for n in "${order[@]}"; do
+        if [ "$n" = apod ]; then [ -z "$want_sys" ] || sel+=("$n"); else [ -z "$want_user" ] || sel+=("$n"); fi
+      done
+    fi
+    [ "${#sel[@]}" -gt 0 ] || { echo "apod: rebuild: no images (user images: $imgdir/Containerfile.NAME)" >&2; exit 1; }
+    for n in "${sel[@]}"; do
+      cmd=(podman build -t "$n" -f "${img_file[$n]}" "${extra[@]}" "${img_ctx[$n]}")
+      if [ -n "$list" ]; then printf '%s\t%s\n' "$n" "${img_file[$n]}"; continue; fi
+      printf '+'; printf ' %q' "${cmd[@]}"; echo
+      [ -n "$dry" ] || "${cmd[@]}" || { echo "apod: rebuild: $n failed; not building the rest" >&2; exit 1; }
+    done
+    exit ;;
   resume)
     # Resume a stopped Claude session started in a folder (one launched by apod, with a saved
     # conversation), with the same profile and options. In a herdr pane that launched one of them,

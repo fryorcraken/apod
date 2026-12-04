@@ -1024,8 +1024,8 @@ gives pods IPv6 only, so IPv4-only destinations such as Tailscale hosts are unre
 `[pod] network = "host"` shares the host's network instead, its localhost services
 included.
 
-**Images.** `Containerfile` builds the base `apod` image (Fedora, Claude Code, opencode, gh, git,
-Node 22 and pnpm, Rust stable with rustfmt and clippy, gcc, Python). A profile's `[pod] image`, a
+**Images.** `Containerfile` builds the base `apod` image: Fedora, Claude Code, opencode, git, gh and
+a few tools (jq, ripgrep, Python, Node 22 for opencode), and no toolchain. A profile's `[pod] image`, a
 preset's (below), `-i IMAGE` or `APOD_IMAGE` picks another. To add a project's toolchain, build on
 it:
 
@@ -1038,7 +1038,7 @@ USER agent
 ```
 
 ```sh
-podman build -t go -f ~/.config/apod/images/Containerfile.go ~/.config/apod/images
+apod rebuild go    # podman build -t go -f ~/.config/apod/images/Containerfile.go ~/.config/apod/images
 ```
 
 ```toml
@@ -1047,8 +1047,29 @@ podman build -t go -f ~/.config/apod/images/Containerfile.go ~/.config/apod/imag
 image = "go"
 ```
 
-Put tools under `/opt`, not the home folder, so the mounted home can't hide them. Rebuild
-derived images after rebuilding `apod`.
+Put tools under `/opt`, not the home folder, so the mounted home can't hide them.
+
+**Rebuilding.** `apod rebuild` builds `apod` from the checkout's `Containerfile`, then every
+`~/.config/apod/images/Containerfile.NAME` as image `NAME` (the `images` folder is the context), in
+that order, so images built `FROM localhost/apod` get the fresh one. Name images to rebuild only
+those (`apod rebuild apod go`), `--system` or `--user` for one kind, `--list` or `--dry-run` to see
+what it would do. Everything after `--` goes to `podman build` as it is, for `--no-cache` or
+`--pull=newer`: a rebuild without them reuses cached layers, which is what keeps Claude Code and
+opencode from updating. It stops at the first image that fails.
+
+To work on apod itself, an image with what CI runs:
+
+```dockerfile
+# ~/.config/apod/images/Containerfile.apod-dev
+FROM localhost/apod
+USER root
+RUN dnf install -y zsh ShellCheck && dnf clean all
+USER agent
+```
+
+**Changed:** the `apod` image used to carry Rust (rustup, rustfmt, clippy), gcc, cmake, make,
+pkgconf, openssl-devel and pnpm, and the repository had a `Containerfile.dev`. They are gone: put
+what you need in an image of your own, as above, and rebuild.
 
 **Presets.** The image, mounts, network, volumes and environment belong to a kind of job more
 than to an identity: the same toolchain and source trees serve your own profile and a bot's. Rather

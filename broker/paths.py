@@ -8,7 +8,8 @@ The layout follows the XDG Base Directory specification, on macOS too:
 
     config   $APOD_CONFIG_DIR, else ${XDG_CONFIG_HOME:-~/.config}/apod       what you write; versionable
              config.toml, roles.toml, extensions/, profiles/NAME.toml,
-             profiles/NAME.google-credentials.json, presets/NAME.toml
+             profiles/NAME.google-credentials.json, presets/NAME.toml,
+             images/Containerfile.NAME (apod rebuild)
     data     $APOD_DATA_DIR, else ${XDG_DATA_HOME:-~/.local/share}/apod      what you'd back up
              profiles/NAME/home/ (a pod's $HOME), worklog/<session>/
     state    $APOD_STATE_DIR, else ${XDG_STATE_HOME:-~/.local/state}/apod    what the tools write
@@ -145,6 +146,7 @@ class Layout:
             self.profiles = r
             self.homes = r  # <profile>/home: each profile's
             self.presets = None  # presets are the new layout's only
+            self.images = r / "images"
             self.guarded = [("apod's folder", r)]
             self._names = lambda: [d.name for d in sorted(r.iterdir()) if d.is_dir()] if r.is_dir() else []
             self._profile = lambda n, pid: {
@@ -164,6 +166,7 @@ class Layout:
             self.profiles = self.config / "profiles"
             self.homes = self.data / "profiles"  # <profile>/home: each profile's
             self.presets = self.config / "presets"
+            self.images = self.config / "images"
             self.guarded = [("apod's config folder", self.config), ("apod's data folder", self.data),
                             ("apod's state folder", self.state), ("apod's runtime folder", self.runtime),
                             # (legacy) the old apod's, while one runs beside this one: its settings and logins
@@ -264,7 +267,7 @@ class Layout:
             return {k: s(x) for k, x in v.items()} if isinstance(v, dict) else str(v) if isinstance(v, Path) else v
         out = {k: getattr(self, k) for k in (
             "layout", "legacy", "notice", "config", "data", "state", "runtime", "config_file", "roles", "extensions",
-            "profiles", "presets", "worklog", "history", "broker", "selinux", "log", "grants", "sessions_state",
+            "profiles", "presets", "images", "worklog", "history", "broker", "selinux", "log", "grants", "sessions_state",
             "sessions_run", "admin_sock", "agent_sock")}
         out["legacy_root"] = self.legacy_root
         out["all_profiles"] = {n: self.profile(n) for n in self.profile_names()}

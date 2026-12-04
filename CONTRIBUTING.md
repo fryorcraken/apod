@@ -8,6 +8,7 @@ agents alike.
 
 | Path                     | What it is                                                                                                                                                                               |
 | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Containerfile`          | The base `apod` image, built by `apod rebuild`. To run CI's checks in a pod, add zsh and ShellCheck in an image of your own (`docs/guides.md`, Rebuilding).                                |
 | `apod`                   | The launcher (bash): profiles, mounts, the pod's command line, `apod history`, `apod resume`.                                                                                            |
 | `_apod`                  | zsh completion for `apod`.                                                                                                                                                               |
 | `apod-broker`, `broker/` | The broker: `core.py` (sessions, scope and levels, roles, approvals, admin commands), `api.py` (what extensions may import), `gitwire.py`, `tui.py`, `pod-shim` (the pod-side commands). |
