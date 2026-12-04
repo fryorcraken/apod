@@ -32,6 +32,8 @@ apod.profile=brk
 apod.project=@TMP@/proj
 --label
 apod.session=00000000-0000-4000-8000-000000000001
+--label
+apod.worklog=@TMP@/apod/worklog/00000000-0000-4000-8000-000000000001
 --security-opt
 label=disable
 --label

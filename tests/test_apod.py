@@ -62,6 +62,8 @@ STUB_PODMAN = textwrap.dedent("""\
            [ -z "${STUB_ENV_SEEN:-}" ] || { [ -n "${!STUB_ENV_SEEN+x}" ] && echo yes || echo no; } > "$STUB_DIR/env-seen"
            # STUB_HOOK_EVENTS: a file of hook inputs (JSON lines), given in turn to Claude's SessionStart
            # hook from --settings, as Claude in the pod would, with the work log at its host folder.
+           # STUB_KILL_PARENT: send that signal to apod, then run until stopped.
+           [ -z "${STUB_KILL_PARENT:-}" ] || { kill -s "$STUB_KILL_PARENT" "$PPID"; exec sleep 20; }
            if [ -n "${STUB_HOOK_EVENTS:-}" ]; then
              prev=; settings=; wl=
              for a in "$@"; do
@@ -1202,6 +1204,32 @@ class ResumeTest(Launcher, unittest.TestCase):
     def has_broker(self, argv):
         return any(a.endswith(":/run/apod-broker") for a in argv)
 
+    def test_not_a_session_a_running_pod_is_in(self):
+        """A running pod's session isn't offered: the one its hook last said Claude is in (after
+        /clear, /resume or --continue), else the one it was launched with."""
+        a, b = "00000000-0000-4000-8000-0000000000a1", "00000000-0000-4000-8000-0000000000b2"
+        home = Path(self.P.profile("bot")["home"]) / ".claude/projects/-proj"
+        home.mkdir(parents=True, exist_ok=True)
+        lines = []
+        for i, sid in enumerate((a, b)):
+            (home / f"{sid}.jsonl").write_text(json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n")
+            lines.append(json.dumps({"ts": i, "profile": "bot", "agent": "claude", "project": str(self.proj),
+                                     "session": sid, "worklog": sid, "pane": None, "opts": ["bot"]}))
+        self.P.history.parent.mkdir(parents=True, exist_ok=True)
+        self.P.history.write_text("\n".join(lines) + "\n")
+        wl = self.tmp / "running-worklog"
+        wl.mkdir(exist_ok=True)
+        ps = json.dumps([{"Labels": {"apod.session": a, "apod.worklog": str(wl)}}])
+        argv, _ = self.resume("--latest", str(self.proj), extra_env={"STUB_PS": ps})
+        self.assertEqual(argv[argv.index("--resume") + 1], b)  # launched with a: b is free
+        (wl / ".apod-session").write_text(f"{b} saved\n")
+        argv, _ = self.resume("--latest", str(self.proj), extra_env={"STUB_PS": ps})
+        self.assertEqual(argv[argv.index("--resume") + 1], a)  # it went on to b: a is free
+        (wl / ".apod-session").unlink()
+        os.mkfifo(wl / ".apod-session")  # what the pod put there can't hold apod up
+        argv, _ = self.resume("--latest", str(self.proj), extra_env={"STUB_PS": ps})
+        self.assertEqual(argv[argv.index("--resume") + 1], b)
+
     def test_the_options_it_was_launched_with(self):
         self.launched("--ro", str(self.m / "ro1"))
         argv, err = self.resume("--latest", str(self.proj))
@@ -1474,8 +1502,8 @@ class ProgramResumeTest(Launcher, unittest.TestCase):
         for args in (("--resume", self.SID.upper()), (f"--resume={self.SID}",), ("-r", self.SID)):
             with self.subTest(args=args):
                 reports, _ = self.run_in_terminal("bot", str(self.proj), "--", *args)
-                sid = self.decode(*reports[0])["argv"][-1]
-                self.assertEqual(sid.lower(), self.SID)
+                self.assertEqual(self.decode(*reports[0])["argv"][-1], self.SID)  # as Claude writes it
+                self.assertEqual(json.loads(self.P.history.read_text().splitlines()[-1])["session"], self.SID)
                 self.assertNotIn("--session-id", self.argv())
 
     def test_no_hash_tool_no_report(self):
@@ -1494,14 +1522,37 @@ class ProgramResumeTest(Launcher, unittest.TestCase):
         self.assertIn("apod: OSC7577_TOKEN ([pod] env_from) is never passed to the pod", err)
         self.assertNotIn("-e OSC7577_TOKEN", " ".join(self.argv()))
 
-    def test_kept_when_the_pod_was_hung_up_on(self):
-        """The pod ended by SIGHUP or SIGTERM (the terminal going away): the report stays."""
-        for code in (129, 143):
+    def test_kept_when_apod_is_hung_up_on(self):
+        """apod gets SIGHUP or SIGTERM (the terminal going away): it stops the pod, and the report
+        stays. A pod that ends by itself, whatever its status (podman stop: 143), is cleared."""
+        import time
+        for profile in ("bot", "nob"):
+            for sig in ("HUP", "TERM"):
+                with self.subTest(profile=profile, sig=sig):
+                    t = time.monotonic()
+                    reports, _ = self.run_in_terminal(profile, extra_env={"STUB_KILL_PARENT": sig}, expect=130)
+                    self.assertLess(time.monotonic() - t, 15)  # the pod was stopped, not waited for
+                    self.assertEqual([("argv" in self.decode(*r)) for r in reports], [True])
+        for code in (1, 129, 143):
             with self.subTest(code=code):
                 reports, _ = self.run_in_terminal("bot", extra_env={"STUB_EXIT": str(code)}, expect=code)
-                self.assertEqual([("argv" in self.decode(*r)) for r in reports], [True])
-        reports, _ = self.run_in_terminal("bot", extra_env={"STUB_EXIT": "1"}, expect=1)
-        self.assertEqual(len(reports), 2)
+                self.assertEqual([self.decode(*r).get("clear") for r in reports], [None, "1"])
+
+    def test_a_session_id_given(self):
+        """--session-id: a new session with that id, recorded, and reported as the launch."""
+        sid = "00000000-0000-4000-8000-0000000000CC"
+        reports, _ = self.run_in_terminal("bot", str(self.proj), "--", "--session-id", sid)
+        self.assertEqual(self.decode(*reports[0])["argv"], [str(APOD), "bot", str(self.proj)])
+        self.assertEqual(self.argv().count("--session-id"), 1)
+        self.assertEqual(json.loads(self.P.history.read_text().splitlines()[-1])["session"], sid.lower())
+
+    def test_the_name_until_the_first_message(self):
+        """-n: the relaunch of a session with no message yet is named too; a resume keeps its name."""
+        env = self.hook_events({"session_id": self.SID, "hook_event_name": "UserPromptSubmit", "prompt": "go"})
+        reports, _ = self.run_in_terminal("bot", "-n", "auth fix", extra_env=env)
+        self.assertEqual([self.decode(*r).get("argv") for r in reports],
+                         [[str(APOD), "bot", "-n", "auth fix", str(self.proj)],
+                          [str(APOD), "bot", str(self.proj), "--", "--resume", self.SID], None])
 
     def test_a_report_longer_than_the_minimum_limit_clears_first(self):
         scopes = [a for i in range(40) for a in ("--scope", f"gh:acme/a-rather-long-repository-name-{i:03}")]

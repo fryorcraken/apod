@@ -20,6 +20,8 @@ apod.profile=sshkey
 apod.project=@TMP@/proj
 --label
 apod.session=
+--label
+apod.worklog=@TMP@/apod/worklog/00000000-0000-4000-8000-000000000001
 -v
 @TMP@/apod/sshkey/agent:@TMP@/apod/sshkey/agent
 --security-opt

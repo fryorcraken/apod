@@ -1308,7 +1308,7 @@ in its panes:
   token in `OSC7577_TOKEN`, as Rex does), a Claude launch tells the terminal how to bring it back:
   `apod <profile> [the launch's options] <dir> -- --resume <session id>`, the command `apod resume`
   would run, from the folder you launched in; or, while the session has no message yet (Claude
-  can't resume one), the launch itself. The terminal decides whether and when to run it after it
+  can't resume one), the launch itself, with its `-n` name. The terminal decides whether and when to run it after it
   restarts, and the relaunch reports again. The report is signed with a hash of the token and
   never carries it.
 
@@ -1319,10 +1319,12 @@ in its panes:
   the session Claude is in to the work log folder (`.apod-session`): apod reports again when the
   first prompt is sent, after a `/clear` (a new session) or a `/resume` in Claude, and after
   `--continue`, once Claude says which session it went on with. It takes from that file only a
-  session id and a state, and records a session it didn't know in the history, for `apod resume`.
+  session id and a state, and records a session it didn't know in the history, for `apod resume`,
+  which then doesn't offer the session a running pod's Claude is in.
 
-  When the pod ends, apod clears the report, unless the pod got SIGHUP or SIGTERM: then the
-  terminal went away, and the session is what it should bring back. `APOD_OSC7577=0` turns it off.
+  When the pod ends, apod clears the report: you ended it, from Claude or with `podman stop`. When
+  apod itself gets SIGHUP or SIGTERM, the terminal went away: apod stops the pod and keeps the
+  report, since the session is what the terminal should bring back. `APOD_OSC7577=0` turns it off.
 - **Many agents side by side.** Claude's agent view and background sessions are off inside pods (a
   pod lives only as long as its main process). Run several pods in herdr panes instead. Each pod
   has its own `~/.claude/sessions` (Claude's list of running sessions, by process id, which pods
