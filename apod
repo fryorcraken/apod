@@ -784,6 +784,29 @@ else
        hooks: {PreToolUse: [{matcher: "mcp__claude_ai_.*", hooks: [{type: "command", command: $hook}]}]}}' \
     --args "${denied[@]}")
 fi
+# Resume after a terminal restart (OSC 7577, see osc7577): for a Claude run, in a terminal that gave
+# a token. Claude in the pod doesn't get the token, so apod reports for it; to follow the session
+# Claude is in (/clear, /resume, --continue...), a hook in the pod writes "<session id> <state>" to
+# the work log folder, at each session start (new: started or /clear; saved: resumed or compacted)
+# and each prompt (saved), and apod reads it (resume_watch).
+resume_on=
+if [ -n "$osc7577_token" ] && [ "${APOD_OSC7577:-1}" != 0 ] && [ "$agent" = claude ]; then
+  resume_on=1
+  read -r -d '' sessionhook <<'EOF' || true
+i=$(cat); case $i in *'"agent_id"'*) exit 0 ;; esac
+v() { printf '%s\n' "$i" | sed -n "s/.*\"$1\" *: *\"\([^\"]*\)\".*/\1/p" | head -n 1; }
+case $(v hook_event_name):$(v source) in
+  SessionStart:startup|SessionStart:clear) st=new ;;
+  SessionStart:*|UserPromptSubmit:*) st=saved ;;
+  *) exit 0 ;;
+esac
+f=/run/apod-worklog/.apod-session
+{ printf '%s %s\n' "$(v session_id)" "$st" > "$f.tmp" && mv -f "$f.tmp" "$f"; } 2>/dev/null
+exit 0
+EOF
+  csettings=$(jq -c --arg h "$sessionhook" '.hooks += {SessionStart: [{hooks: [{type: "command", command: $h}]}],
+    UserPromptSubmit: [{hooks: [{type: "command", command: $h}]}]}' <<< "$csettings")
+fi
 case $agent in
   claude) cmd+=(--settings "$csettings") ;;
   *) [ ${#connectors[@]} -eq 0 ] || echo "apod: -c only applies to claude; ignored for $agent" >&2; clocal=() ;;
@@ -817,6 +840,10 @@ if [ "$agent" = claude ]; then
   [ -z "$fork" ] || session=
   if [ -z "$explicit" ]; then session=$(uuidgen); cmd+=(--session-id "$session"); fi
 fi
+# The session's state, for the resume report: new (nothing to resume yet: Claude can't resume a
+# session without a message), saved (a --resume <id> launch), or unknown (empty: the hook says).
+sstate=
+if [ -n "$session" ]; then if [ -z "$explicit" ]; then sstate=new; else sstate=saved; fi; fi
 
 # Work log: a folder per session on the host (worklog/<id>/), mounted read-write, where the agent
 # keeps notes on what it did, for reviews and work reports across sessions. A resumed Claude
@@ -963,6 +990,7 @@ bsid=; binfo=; bproviders=; agentpid=
 podopts=(); startcmds=  # from the broker's extensions: podman options, commands run in the pod first
 # Set before registering, so that a Ctrl-C at a passphrase prompt doesn't leave the session behind.
 cleanup() {
+  [ -z "${watchpid:-}" ] || kill "$watchpid" 2>/dev/null
   [ -z "$agentpid" ] || kill "$agentpid" 2>/dev/null
   [ -z "${sock:-}" ] || rm -f "$sock"
   [ -z "$bsid" ] || python3 "$apoddir/apod-broker" unregister "$bsid" 2>/dev/null || true
@@ -1176,21 +1204,23 @@ run=(podman run --rm "${tty[@]}" --userns=keep-id
 run+=("${volumes[@]}" --label apod.profile="$profile" --label apod.project="$proj" --label apod.session="$session")
 [ ${#presets[@]} -eq 0 ] || run+=(--label apod.preset="$(IFS=,; echo "${presets[*]}")")
 
-# Remember this launch (apod history, apod resume).
+# Remember this launch (apod history, apod resume); again with each session Claude goes on to.
 hist=$(P .history); mkdir -p "$(dirname "$hist")"
-printf '%s\0' "${recopts[@]}" | jq -cRs --argjson ts "$(date +%s)" --arg profile "$profile" \
-  --arg agent "$agent" --arg project "$proj" --arg session "$session" --arg worklog "$worklog" --arg pane "$(pane_id)" \
-  '{ts: $ts, profile: $profile, agent: $agent, project: $project,
-    session: (if $session == "" then null else $session end), worklog: $worklog, pane: (if $pane == "" then null else $pane end),
-    opts: (split("\u0000") | .[:-1])}' \
-  >> "$hist" || echo "apod: couldn't record this launch in the history" >&2
+record_launch() {  # record_launch SESSION
+  printf '%s\0' "${recopts[@]}" | jq -cRs --argjson ts "$(date +%s)" --arg profile "$profile" \
+    --arg agent "$agent" --arg project "$proj" --arg session "$1" --arg worklog "$worklog" --arg pane "$(pane_id)" \
+    '{ts: $ts, profile: $profile, agent: $agent, project: $project,
+      session: (if $session == "" then null else $session end), worklog: $worklog, pane: (if $pane == "" then null else $pane end),
+      opts: (split("\u0000") | .[:-1])}' \
+    >> "$hist" || echo "apod: couldn't record this launch in the history" >&2
+}
+record_launch "$session"
 
 # Program Resume Protocol (OSC 7577, https://www.superlogical.com/rex/docs/build/program-resume): in
-# a terminal that gave a token (OSC7577_TOKEN), tell it how to bring this Claude session back after
-# the terminal restarts: this launch again, with --resume and the session id (the options apod
-# resume would use), owned by this process. Only for a Claude run whose session id apod knows (not
-# --continue or a bare --resume). The report proves it knows the token with a hash (mac) and never
-# carries it. APOD_OSC7577=0 turns it off.
+# a terminal that gave a token (OSC7577_TOKEN; resume_on), tell it how to bring this Claude session
+# back after the terminal restarts: this launch again, with --resume and the session id (what apod
+# resume would run), or without it while the session has no message yet; owned by this process.
+# The report proves it knows the token with a hash (mac) and never carries it.
 osc7577() {  # osc7577 clear | osc7577 argv ARG...: send one report to the terminal
   local kind=$1 body a enc=() mac
   shift
@@ -1208,28 +1238,54 @@ osc7577() {  # osc7577 clear | osc7577 argv ARG...: send one report to the termi
   if [ "$kind" != clear ] && [ $((${#body} + 78)) -gt 2048 ]; then osc7577 clear; fi
   { printf '\e]7577;%s:mac=%s\e\\' "$body" "$mac" > /dev/tty; } 2>/dev/null || true
 }
-reported=
-resume_report() {
-  [ -n "$osc7577_token" ] && [ "${APOD_OSC7577:-1}" != 0 ] && [ "$agent" = claude ] && [ -n "$session" ] || return 0
-  local me a
+resume_report() {  # resume_report SESSION new|saved
+  local me a resume
   # apod itself: the name, if PATH finds this one under it (where the terminal runs the command,
   # PATH is the user's shell's); else this script's path.
   me=$(realpath "${BASH_SOURCE[0]}")
   if a=$(command -v apod) && [ "$(realpath "$a" 2>/dev/null)" = "$me" ]; then me=apod; fi
-  local resume=("$me" "${recopts[@]}" "$proj" -- --resume "$session")
+  resume=("$me" "${recopts[@]}" "$proj")
+  [ "$2" != saved ] || resume+=(-- --resume "$1")
   # An argument or folder with a control character (a newline...) can't be reported: clear what an
   # earlier report of this process said instead.
   for a in "${resume[@]}" "$PWD"; do
     if [[ $a == *[[:cntrl:]]* ]]; then osc7577 clear || true; return 0; fi
   done
-  osc7577 argv "${resume[@]}" && reported=1 || true
+  osc7577 argv "${resume[@]}" || true
 }
-# Once the pod has ended, unless the terminal hung up or apod was stopped (then the session is
-# what the terminal should bring back): the user ended it, so there is nothing left to resume.
-resume_clear() {
-  [ -n "$reported" ] || return 0
-  case $1 in 129|143) return 0 ;; esac  # the pod got SIGHUP or SIGTERM
-  osc7577 clear || true
+# In the background while the pod runs: report again each time the hook in the pod says Claude is in
+# another session, or that its session now has a message; and record a session apod hadn't recorded,
+# for apod resume. What the pod wrote is only taken if it is a session id and a state.
+watchpid=
+resume_watch() {
+  trap - EXIT INT TERM HUP
+  local f=$wdir/.apod-session last="$session $sstate" seen=" $session " sid st
+  while sleep "${APOD_OSC7577_POLL:-1}"; do  # seconds (the tests' is shorter)
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    sid=; st=
+    IFS=' ' read -r sid st _ < "$f" 2>/dev/null || [ -n "$st" ] || continue
+    [ "$sid $st" != "$last" ] && [[ $sid =~ $uuid_re ]] && [[ $st == new || $st == saved ]] || continue
+    last="$sid $st"
+    if [ "$st" = saved ] && [[ $seen != *" $sid "* ]]; then seen+="$sid "; record_launch "$sid"; fi
+    resume_report "$sid" "$st"
+  done
+}
+# The pod (podman run ARGS...), then exit with its status. With resume_on: the report before, the
+# watch while it runs, and once it has ended, unless the terminal hung up or apod was stopped (then
+# the session is what the terminal should bring back), a clear: the user ended it.
+run_pod() {
+  local st=0
+  if [ -n "$resume_on" ]; then
+    rm -f "$wdir/.apod-session" 2>/dev/null || true  # a session of an earlier run in this work log
+    [ -z "$sstate" ] || resume_report "$session" "$sstate"
+    resume_watch & watchpid=$!
+  fi
+  "$@" || st=$?
+  if [ -n "$resume_on" ]; then
+    kill "$watchpid" 2>/dev/null || true; wait "$watchpid" 2>/dev/null || true; watchpid=
+    case $st in 129|143) ;; *) osc7577 clear || true ;; esac  # 129, 143: the pod got SIGHUP or SIGTERM
+  fi
+  exit "$st"
 }
 
 if [ -n "$bsid" ]; then
@@ -1245,10 +1301,9 @@ else
   cmdline=("$image" bash -lc 'gh auth setup-git >/dev/null 2>&1 || true; exec "$@"' _ "${cmd[@]}" "$@")
 fi
 if [ -z "$sshkey" ]; then
-  resume_report
-  # (Not exec'd after a resume report: apod stays, to clear it when the pod ends.)
-  [ -n "$bsid" ] || [ -n "$reported" ] || exec "${run[@]}" "${cmdline[@]}"
-  st=0; "${run[@]}" "${cmdline[@]}" || st=$?; resume_clear "$st"; exit "$st"
+  # (Not exec'd with resume_on: apod stays, to follow the session and clear the report.)
+  [ -n "$bsid" ] || [ -n "$resume_on" ] || exec "${run[@]}" "${cmdline[@]}"
+  run_pod "${run[@]}" "${cmdline[@]}"
 fi
 
 # Dedicated ssh-agent for this run: asks for the key's passphrase here, drops the key after
@@ -1268,6 +1323,4 @@ agentpid=$SSH_AGENT_PID
 addopts=(-t "$keyttl"); [ "$(pget .ssh_agent.confirm)" = true ] && addopts+=(-c)
 SSH_AUTH_SOCK=$sock ssh-add -q "${addopts[@]}" "$sshkey"
 amount=$(P .profile.ssh_agent_mount); amount+=:$amount; [ -n "$seltype" ] && amount+=:z
-resume_report
-st=0; "${run[@]}" -v "$amount" -e SSH_AUTH_SOCK="$sock" "${sockopts[@]}" "${cmdline[@]}" || st=$?
-resume_clear "$st"; exit "$st"
+run_pod "${run[@]}" -v "$amount" -e SSH_AUTH_SOCK="$sock" "${sockopts[@]}" "${cmdline[@]}"

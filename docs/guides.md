@@ -1307,15 +1307,22 @@ in its panes:
   [Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume) (it puts a
   token in `OSC7577_TOKEN`, as Rex does), a Claude launch tells the terminal how to bring it back:
   `apod <profile> [the launch's options] <dir> -- --resume <session id>`, the command `apod resume`
-  would run, from the folder you launched in. The terminal decides whether and when to run it
-  after it restarts, and the relaunch reports again. The report is signed with a hash of the token
-  and never carries it. apod takes the token out of its environment, so nothing it starts gets
-  it: not the broker or podman, and not the pod, even through `[pod] env_from`; a pod can't make
-  the terminal run a command on the host. When the pod ends, apod clears the report, unless the
-  pod got SIGHUP or SIGTERM: then the terminal went away, and the session is what it should
-  bring back. Only for Claude runs whose session id apod knows: not `--continue`, a `--resume`
-  without an id (bare, or a search term) or `--fork-session`. A `/clear` in Claude starts a session apod doesn't see, so the terminal would
-  bring back the one launched. `APOD_OSC7577=0` turns it off.
+  would run, from the folder you launched in; or, while the session has no message yet (Claude
+  can't resume one), the launch itself. The terminal decides whether and when to run it after it
+  restarts, and the relaunch reports again. The report is signed with a hash of the token and
+  never carries it.
+
+  Claude in the pod doesn't get the token: apod takes it out of its environment, so nothing it
+  starts gets it, not the broker or podman, and not the pod, even through `[pod] env_from`. With
+  it, a program in the pod could make the terminal run any command on the host. So apod reports
+  for Claude, and a hook it gives Claude in the pod (`SessionStart` and `UserPromptSubmit`) writes
+  the session Claude is in to the work log folder (`.apod-session`): apod reports again when the
+  first prompt is sent, after a `/clear` (a new session) or a `/resume` in Claude, and after
+  `--continue`, once Claude says which session it went on with. It takes from that file only a
+  session id and a state, and records a session it didn't know in the history, for `apod resume`.
+
+  When the pod ends, apod clears the report, unless the pod got SIGHUP or SIGTERM: then the
+  terminal went away, and the session is what it should bring back. `APOD_OSC7577=0` turns it off.
 - **Many agents side by side.** Claude's agent view and background sessions are off inside pods (a
   pod lives only as long as its main process). Run several pods in herdr panes instead. Each pod
   has its own `~/.claude/sessions` (Claude's list of running sessions, by process id, which pods

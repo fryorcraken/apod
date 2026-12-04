@@ -60,6 +60,19 @@ STUB_PODMAN = textwrap.dedent("""\
            [ -z "${STUB_SESSIONS:-}" ] || cat "$STUB_SESSIONS"/*.json > "$STUB_DIR/sessions.snap"
            # STUB_ENV_SEEN: whether the variable it names reached podman, to $STUB_DIR/env-seen.
            [ -z "${STUB_ENV_SEEN:-}" ] || { [ -n "${!STUB_ENV_SEEN+x}" ] && echo yes || echo no; } > "$STUB_DIR/env-seen"
+           # STUB_HOOK_EVENTS: a file of hook inputs (JSON lines), given in turn to Claude's SessionStart
+           # hook from --settings, as Claude in the pod would, with the work log at its host folder.
+           if [ -n "${STUB_HOOK_EVENTS:-}" ]; then
+             prev=; settings=; wl=
+             for a in "$@"; do
+               [ "$prev" != --settings ] || settings=$a
+               case $a in *:/run/apod-worklog|*:/run/apod-worklog:*) wl=${a%%:/run/apod-worklog*} ;; esac
+               prev=$a
+             done
+             h=$(jq -r '.hooks.SessionStart[0].hooks[0].command' <<< "$settings")
+             h=${h//\/run\/apod-worklog/$wl}
+             while IFS= read -r ev; do printf '%s' "$ev" | sh -c "$h"; sleep 0.6; done < "$STUB_HOOK_EVENTS"
+           fi
            exit "${STUB_EXIT:-0}" ;;
       build) { printf 'podman'; printf '\\n%s' "$@"; printf '\\n--end--\\n'; } >> "$STUB_LOG"
              [ -z "${STUB_FAIL_BUILD:-}" ] || [[ " $* " != *" -t $STUB_FAIL_BUILD "* ]]; exit ;;
@@ -1328,7 +1341,7 @@ class ProgramResumeTest(Launcher, unittest.TestCase):
         import termios
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
-        env = dict(self.env, STUB_ENV_SEEN="OSC7577_TOKEN", **(extra_env or {}))
+        env = dict(self.env, STUB_ENV_SEEN="OSC7577_TOKEN", APOD_OSC7577_POLL="0.2", **(extra_env or {}))
         if token is not None:
             env["OSC7577_TOKEN"] = token
         (self.tmp / "uuid-count").unlink(missing_ok=True)
@@ -1376,35 +1389,76 @@ class ProgramResumeTest(Launcher, unittest.TestCase):
                 reports, _ = self.run_in_terminal(profile, "--ro", str(self.m / "ro1"))
                 self.assertEqual(len(reports), 2, reports)
                 first, last = (self.decode(*r) for r in reports)
-                self.assertEqual(first["argv"], [str(APOD), profile, "--ro", str(self.m / "ro1"), str(self.proj),
-                                                 "--", "--resume", self.SID])
+                # A new session: nothing to resume yet, so the launch again.
+                self.assertEqual(first["argv"], [str(APOD), profile, "--ro", str(self.m / "ro1"), str(self.proj)])
                 self.assertEqual(first["cwd"], [str(self.proj)])
                 self.assertEqual(last, {"pid": first["pid"], "time": last["time"], "clear": "1"})
                 self.assertEqual((self.tmp / "env-seen").read_text(), "no\n")  # podman never got the token
 
     def test_the_resumed_launch_reports_the_same(self):
-        """The reported command, run again, reports itself again; so does apod resume's relaunch."""
+        """The reported command, run again, reports itself again: the launch, and apod resume's
+        relaunch with --resume."""
         reports, _ = self.run_in_terminal("bot")
         argv = self.decode(*reports[0])["argv"]
+        again, _ = self.run_in_terminal(cmd=argv)
+        self.assertEqual(self.decode(*again[0])["argv"], argv)
         t = Path(self.P.profile("bot")["home"]) / ".claude/projects/-proj" / f"{self.SID}.jsonl"
         t.parent.mkdir(parents=True, exist_ok=True)
         t.write_text(json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n")
-        for cmd in (argv, [str(APOD), "resume", "--latest"]):
-            with self.subTest(cmd=cmd):
-                again, _ = self.run_in_terminal(cmd=cmd)
-                self.assertEqual(self.decode(*again[0])["argv"], argv)
+        resumed, _ = self.run_in_terminal(cmd=[str(APOD), "resume", "--latest"])
+        argv = self.decode(*resumed[0])["argv"]
+        self.assertEqual(argv, [str(APOD), "bot", str(self.proj), "--", "--resume", self.SID])
+        again, _ = self.run_in_terminal(cmd=argv)
+        self.assertEqual(self.decode(*again[0])["argv"], argv)
+
+    def hook_events(self, *events):
+        f = self.tmp / "hook-events"
+        f.write_text("".join(json.dumps(e) + "\n" for e in events))
+        return {"STUB_HOOK_EVENTS": str(f)}
+
+    def test_the_hook_follows_the_session(self):
+        """The hook in the pod tells apod the session Claude is in: the first prompt makes it one to
+        resume; /clear starts a new one, which has nothing to resume until its own first prompt, and
+        is recorded for apod resume. What isn't a session id is left alone."""
+        sid2 = "00000000-0000-4000-8000-0000000000aa"
+        ss = lambda sid, src: {"session_id": sid, "hook_event_name": "SessionStart", "source": src}
+        prompt = lambda sid: {"session_id": sid, "hook_event_name": "UserPromptSubmit", "prompt": "go"}
+        env = self.hook_events(ss(self.SID, "startup"), prompt(self.SID), prompt(self.SID), ss(sid2, "clear"),
+                               prompt("../../etc/passwd"), {"session_id": sid2, "hook_event_name": "SessionStart",
+                                                           "source": "startup", "agent_id": "a1"},
+                               prompt(sid2))
+        reports, _ = self.run_in_terminal("bot", extra_env=env)
+        plain = [str(APOD), "bot", str(self.proj)]
+        self.assertEqual([self.decode(*r).get("argv") for r in reports],
+                         [plain, plain + ["--", "--resume", self.SID], plain, plain + ["--", "--resume", sid2], None])
+        self.assertEqual([json.loads(l)["session"] for l in self.P.history.read_text().splitlines()],
+                         [self.SID, sid2])
+
+    def test_the_hook_tells_a_session_apod_didnt_know(self):
+        """--continue: no report until the hook says which session Claude went on with."""
+        sid = "00000000-0000-4000-8000-0000000000bb"
+        env = self.hook_events({"session_id": sid, "hook_event_name": "SessionStart", "source": "resume"})
+        reports, _ = self.run_in_terminal("bot", str(self.proj), "--", "--continue", extra_env=env)
+        self.assertEqual([self.decode(*r).get("argv") for r in reports],
+                         [[str(APOD), "bot", str(self.proj), "--", "--resume", sid], None])
+        self.assertEqual([json.loads(l)["session"] for l in self.P.history.read_text().splitlines()], [None, sid])
 
     def test_no_report(self):
         """Without a token, with APOD_OSC7577=0, for another agent, and for a Claude run whose session
         apod doesn't know: nothing is written."""
         for args, kw in ((("bot",), {"token": None}), (("bot",), {"extra_env": {"APOD_OSC7577": "0"}}),
-                         (("bot", "-a", "bash"), {}), (("bot", "-a", "opencode"), {}),
-                         (("bot", str(self.proj), "--", "--continue"), {}),
+                         (("bot", "-a", "bash"), {}), (("bot", "-a", "opencode"), {})):
+            with self.subTest(args=args, kw=kw):
+                reports, _ = self.run_in_terminal(*args, **kw)
+                self.assertEqual(reports, [])
+                self.assertEqual((self.tmp / "env-seen").read_text(), "no\n")
+        # Until the hook says which session it is: only the clear at the end.
+        for args, kw in ((("bot", str(self.proj), "--", "--continue"), {}),
                          (("bot", str(self.proj), "--", "--resume", "auth bug"), {}),  # a search, not an id
                          (("bot", str(self.proj), "--", "--resume", self.SID, "--fork-session"), {})):
             with self.subTest(args=args, kw=kw):
                 reports, _ = self.run_in_terminal(*args, **kw)
-                self.assertEqual(reports, [])
+                self.assertEqual([self.decode(*r).get("clear") for r in reports], ["1"])
                 self.assertEqual((self.tmp / "env-seen").read_text(), "no\n")
                 if "--" in args:  # nor a session in the history
                     self.assertIsNone(json.loads(self.P.history.read_text().splitlines()[-1])["session"])
@@ -1447,14 +1501,14 @@ class ProgramResumeTest(Launcher, unittest.TestCase):
         reports, _ = self.run_in_terminal("bot", *scopes)
         keys = [self.decode(*r) for r in reports]
         self.assertEqual([k.get("clear") for k in keys], ["1", None, "1"])
-        self.assertEqual(keys[1]["argv"][2:-4], scopes)
+        self.assertEqual(keys[1]["argv"][2:-1], scopes)
         self.assertGreater(len(reports[1][0]) + 78, 2048)
 
     def test_an_argument_that_cant_be_reported_clears(self):
         weird = self.m / "new\nline"
         weird.mkdir(exist_ok=True)
         reports, _ = self.run_in_terminal("bot", "--ro", str(weird))
-        self.assertEqual([self.decode(*r).get("clear") for r in reports], ["1"])
+        self.assertEqual([self.decode(*r).get("clear") for r in reports], ["1", "1"])  # and at the end
 
 
 class MigratedLayoutTest(Launcher, unittest.TestCase):
