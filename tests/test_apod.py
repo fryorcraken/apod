@@ -489,6 +489,31 @@ class ProfileTomlTest(Launcher, unittest.TestCase):
         self.assertIsNone(pane(APOD_HERDR="0"))
         self.assertIsNone(pane(HERDR_SOCKET_PATH=""))
 
+    def test_commits_are_signed_by_default_only_in_the_project_and_rw_repositories(self):
+        """git-sign: commit.gpgsign is on through includeIf gitdir: for the project's repository and
+        the repositories mounted read-write whose level signs (by their origin), not for the whole
+        pod: a scratch repository in it doesn't sign, nor ask the broker."""
+        self.toml_profile("signer", f"""\
+            role = "dev"
+            scope = ["gh:acme/*"]
+            [gh]
+            user = "agentbot"
+            [git]
+            name = "S"
+            email = "s@example.org"
+            [git-sign]
+            key = "{self.tmp / "key"}"
+            """)
+        for name, origin in (("sign-in", "git@github.com:acme/widget.git"), ("sign-out", "https://github.com/evil/x")):
+            subprocess.run(["git", "init", "-q", self.m / name], check=True)
+            subprocess.run(["git", "-C", self.m / name, "remote", "add", "origin", origin], check=True)
+        argv, _ = self.launch("signer", "--rw", str(self.m / "sign-in"), "--rw", str(self.m / "sign-out"),
+                              "--rw", str(self.m / "more"))
+        keys = [a.split("=", 1)[1] for a in argv if a.startswith("-e GIT_CONFIG_KEY_")]
+        self.assertEqual([k for k in keys if k.startswith("includeIf")],
+                         ["includeIf.gitdir:@TMP@/proj/.git.path", "includeIf.gitdir:@TMP@/mounts/sign-in/.git.path"])
+        self.assertNotIn("commit.gpgsign", keys)
+
     def test_a_herdr_app_terminal_is_passed_to_the_broker(self):
         """Launched from a Herdr app terminal (HC_TERMINAL_ID), the broker gets the terminal's
         device, to write its status as blocked while a request waits: for claude, from a terminal;

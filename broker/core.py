@@ -2008,13 +2008,16 @@ def main(argv, script):
         return 0
     try:
         if cmd == "register":
-            # register --id ID --profile P [--profile-file F | --profile-dir DIR] --project DIR [--role R] [--gh-user U] [--scope S]... [--remote URL]... [--origin URL]
-            r = {"scope": [], "remotes": []}
+            # register --id ID --profile P [--profile-file F | --profile-dir DIR] --project DIR [--role R] [--gh-user U] [--scope S]... [--remote URL]... [--origin URL] [--repo DIR ORIGIN]...
+            # --repo: a repository mounted read-write, and its origin's URL (empty: none).
+            r = {"scope": [], "remotes": [], "repos": []}
             it = iter(args)
             for a in it:
                 k = a.lstrip("-").replace("-", "_")
                 if k in ("scope", "remote"):
                     r["scope" if k == "scope" else "remotes"].append(next(it))
+                elif k == "repo":
+                    r["repos"].append([next(it), next(it)])
                 else:
                     r[k] = next(it)
             ensure(script)

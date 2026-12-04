@@ -351,8 +351,8 @@ patch.message="test"` opens a patch (`write` may).
 
 ## Signing commits
 
-With this set up, git in the pod signs commits and tags (`git commit -S`, or every commit when
-the project's level signs), and GitHub shows them as "Verified". The pod never holds the signing key: the
+With this set up, git in the pod signs commits and tags (`git commit -S`, or every commit in the
+project's repository when its level signs), and GitHub shows them as "Verified". The pod never holds the signing key: the
 broker signs with it on the host, and only for the repositories in the pod's scope. This is the
 `git-sign` extension (it was called `sign`; a `[sign]` table and `sign:` actions in `allow` still
 work, with a warning).
@@ -403,7 +403,7 @@ belongs to the GitHub account that has the key.
    [git-sign]
    key = "~/.ssh/id_apod_broker_sign"   # its .pub next to it
    confirm = true                       # optional: confirm each signature on the host (needs openssh-askpass)
-   auto = false                         # optional: don't turn on commit.gpgsign, even where the level signs
+   auto = false                         # optional: sign only with git commit -S, even where the level signs
    ```
 
 3. **Nothing else, usually.** The scope and levels you already have decide the rest:
@@ -413,12 +413,16 @@ belongs to the GitHub account that has the key.
      repositories with no remote, when the folder is a git repository. Launched elsewhere, a pod
      gets no signing.
    - **Level:** signing is `write` (or above) on `gh:` and `rad:`, as pushing is, and `sign` on
-     `git-local:`, the default. Every commit and tag is signed when the project's own repository
-     signs (its `origin`, else its folder). Below that (`gh::read`, or the `reader` and `pm`
+     `git-local:`, the default. Every commit and tag is signed in the project's own repository
+     when its level signs (by its `origin`, else its folder), and likewise in each repository
+     mounted read-write (`--rw`, `[pod] rw`) whose level signs. Below that (`gh::read`, or the `reader` and `pm`
      roles), `git commit -S` waits for your approval, and, when no entry signs, the launch
      doesn't ask for the key's passphrase: after approving, `apod broker keys` loads it.
    - **Waits for you:** another repository, or a commit whose author or committer isn't the
      profile's identity (`git-sign:as other`).
+   - **Elsewhere, no signature by default:** in any other repository (one a test makes in
+     `/tmp`, a clone made in the pod, one nested in the project), `git commit` doesn't sign and
+     doesn't ask the broker; `git commit -S` (`git tag -s`) does, and is checked as above.
 
 **Example.** A profile with a `[git-sign] key` and the default levels, launched in a clone of
 `github.com/acme/widget`:
@@ -430,9 +434,16 @@ cd ~/src/widget && apod work   # scope: gh (acme/widget, its origin) at write, g
 | In the pod, `git commit` in                               | The broker checks                             | Result                                         |
 | --------------------------------------------------------- | --------------------------------------------- | ---------------------------------------------- |
 | `~/src/widget`                                            | the target `gh:acme/widget` (where it pushes) | signed                                         |
-| `~/src/widget/scratch`, a `git init` with no remote       | the target `git-local:~/src/widget/scratch`   | signed                                         |
-| `~/src/widget/other`, a clone of `acme/other`             | the target `gh:acme/other`, out of scope      | waits (or launch with `--scope gh:acme/other`) |
+| `~/src/widget/scratch`, a `git init` with no remote       | nothing: not the project's own repository     | not signed                                     |
+| `~/src/widget/scratch`, with `-S`                         | the target `git-local:~/src/widget/scratch`   | signed                                         |
+| `/tmp/test-repo`, a test's, with `-S`                     | the target `git-local:/tmp/test-repo`         | waits                                          |
+| `~/src/widget/other`, a clone of `acme/other`, with `-S`  | the target `gh:acme/other`, out of scope      | waits (or launch with `--scope gh:acme/other`) |
 | `~/src/widget`, with `--author "Someone <s@example.com>"` | the action `git-sign:as other`, in no level   | waits                                          |
+
+Signing by default is git's `includeIf "gitdir:..."` for those repositories' git directories (a
+linked worktree's is in its main repository's `.git/worktrees/`), read from their `.git` at
+launch. The pod can rewrite its `.git` file and so move where git signs by default, but not what
+the broker signs: it checks every signature against the scope.
 
 ### Check it
 

@@ -187,6 +187,9 @@ The broker turns each request into actions and targets, and checks them before a
   repositories in scope, unless you approve otherwise. The broker sees the identity in the object
   it signs, but it learns the repository from the pod: a hostile agent can name an in-scope
   repository and use the signed commit elsewhere. Pushing it is still checked against the scope.
+  Which repositories sign by default (git's `includeIf "gitdir:..."`, from their `.git` at launch)
+  is a convenience, not a boundary: the pod can rewrite its `.git` file, but that changes only
+  where git asks for a signature, not what the broker signs.
 - **ssh:** the agent signs a login only for a host in scope. The broker identifies the host by the
   host key OpenSSH binds to the session (`session-bind@openssh.com`, verified by the real agent),
   matched against your `known_hosts`. Connections go through the broker, which connects only to

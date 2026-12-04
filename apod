@@ -1212,6 +1212,12 @@ if [ -n "$usebroker" ]; then
   while read -r _ url; do regargs+=(--remote "$url"); done < <(git -C "$proj" config --get-regexp '^remote\..*\.(url|pushurl)$' 2>/dev/null || true)
   # gh alone (the project entry) is origin's repository and its forks.
   if origin=$(git -C "$proj" config --get remote.origin.url 2>/dev/null); then regargs+=(--origin "$origin"); fi
+  # The repositories mounted read-write, and their origins: git-sign signs by default in those
+  # its level signs for.
+  for p in "${rwmounts[@]}"; do
+    [ -e "$p/.git" ] || continue
+    regargs+=(--repo "$p" "$(git -C "$p" config --get remote.origin.url 2>/dev/null || true)")
+  done
   bsid=${regargs[1]}
   binfo=$(python3 "$apoddir/apod-broker" register "${regargs[@]}") || exit 2
   bproviders=" $(jq -r '.providers | join(" ")' <<< "$binfo") "
@@ -1312,7 +1318,9 @@ if [ -n "$binfo" ]; then
   # The broker's git config (its remotes' insteadOf, with {forward} filled in by the pod's wrapper,
   # signing) instead of the rewrites to HTTPS above; and its environment.
   gitkv=()
-  while IFS=$'\t' read -r k v; do gitkv+=("$k" "$v"); done < <(jq -r '.git_config[] | @tsv' <<< "$binfo")
+  # NUL-separated, not @tsv, which escapes the backslashes in includeIf.gitdir: patterns.
+  while IFS= read -r -d '' k && IFS= read -r -d '' v; do gitkv+=("$k" "$v"); done < <(
+    jq -j '.git_config[] | "\(.[0])\u0000\(.[1])\u0000"' <<< "$binfo")
   while IFS=$'\t' read -r k v; do benv+=(-e "$k=$v"); done < <(jq -r '.env | to_entries[] | [.key, .value] | @tsv' <<< "$binfo")
 fi
 # The git identity: the profile's [git], else your host's global git config (not the project's

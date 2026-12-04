@@ -15,6 +15,7 @@ import base64
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -108,17 +109,27 @@ class SignProvider(Provider):
 
     def configure(self, sess, cfg, reg, out):
         """[git-sign] key: git in the pod can sign. Commits and tags are signed by default
-        (commit.gpgsign, tag.gpgsign) when the project's own repository (its origin remote, else
-        its folder) allows git-sign:commit / git-sign:tag at its level; otherwise git commit -S
-        still works, and waits for approval."""
+        (commit.gpgsign, tag.gpgsign) in the repositories whose level signs (git-sign:commit /
+        git-sign:tag, by their origin remote, else their folder): the project's own, and those
+        mounted read-write. Only there, through includeIf.gitdir:, so that a scratch repository
+        (in /tmp, a test's) doesn't sign, nor ask. Elsewhere git commit -S still works, and asks."""
         if not cfg.get("key"):
             return False
-        own = remote_target(reg.get("origin") or "") or ("git-local", (reg.get("project") or "").rstrip("/"))
-        signs = {a: allowed(sess, f"git-sign:{a}", own) for a in ("commit", "tag")}
+        proj = (reg.get("project") or "").rstrip("/")
+        repos = [(proj, reg.get("origin") or "")] + [(str(p).rstrip("/"), o or "") for p, o in reg.get("repos", [])]
+        auto = []  # (folder, git directory, the actions it signs by default)
+        for path, origin in repos if cfg.get("auto", True) else ():
+            target = remote_target(origin) or ("git-local", path)
+            acts = tuple(a for a in ("commit", "tag") if allowed(sess, f"git-sign:{a}", target))
+            gd = git_dir(path) if path and acts else None
+            if gd and (path, gd, acts) not in auto:
+                auto.append((path, gd, acts))
+        own = remote_target(reg.get("origin") or "") or ("git-local", proj)
         try:
-            # Asked for at launch only when the project's own repository signs: not to read.
+            # Asked for at launch when a repository signs by default (git commit there needs it),
+            # else only when the project's own repository signs: not to read.
             line, blob = need_key(sess, out, cfg["key"], cfg.get("confirm", False), "signing commits",
-                                  actions=["git-sign:commit", "git-sign:tag"], target=own)
+                                  actions=None if auto else ["git-sign:commit", "git-sign:tag"], target=own)
         except BrokerError as e:
             out["context"].append(f"Commit signing is unavailable: {e}.")
             return False
@@ -131,17 +142,55 @@ class SignProvider(Provider):
         sess.dir.mkdir(parents=True, exist_ok=True)
         (sess.dir / "allowed_signers").write_text("".join(f'{e} namespaces="git" {line}\n' for e in emails))
         out["git_config"].append(["gpg.ssh.allowedSignersFile", f"{POD_DIR}/allowed_signers"])
-        if cfg.get("auto", True):
-            out["git_config"] += [[f"{a}.gpgsign", "true"] for a in ("commit", "tag") if signs[a]]
-        on = " and ".join(f"{a}s" for a in ("commit", "tag") if signs[a])
+        for path, gd, acts in auto:
+            name = "sign.gitconfig" if len(acts) == 2 else f"sign-{acts[0]}.gitconfig"
+            (sess.dir / name).write_text("".join(f"[{a}]\n\tgpgsign = true\n" for a in acts))
+            out["git_config"].append([f"includeIf.gitdir:{glob_escape(gd)}.path", f"{POD_DIR}/{name}"])
+        if auto:
+            where = "; ".join(f"{path} ({' and '.join(f'{a}s' for a in acts)})" for path, _, acts in auto)
+            lead = (f"git signs by default only in {where}: elsewhere (a repository in /tmp or "
+                    "a scratchpad, a test's, a clone made here) git commit doesn't sign unless you pass -S "
+                    "(git tag: -s), which goes through the broker. The broker signs")
+        else:
+            lead = ("git doesn't sign by default here" + ("" if cfg.get("auto", True) else " ([git-sign] auto = false)")
+                    + ": git commit -S (git tag -s) goes through the broker, which signs")
         out["context"].append(
-            (f"git {on} are signed by the broker" if on else f"This project's level doesn't sign: git commit -S asks "
-             f"the user, through the broker") +
-            " with an SSH key held on the host (gpg.format=ssh), in the repositories in scope (by the remote the "
-            f"branch pushes to; a repository without a remote, by its folder: only under {sess.project}) and as "
-            "the profile's git identity; anything else needs approval. To test signing, commit in a repository "
-            f"under {sess.project}, not one in /tmp or a scratchpad.")
+            f"{lead} with an SSH key held on the host (gpg.format=ssh), in the repositories in scope (by the remote "
+            f"the branch pushes to; a repository without a remote, by its folder: only under {sess.project}) and "
+            "as the profile's git identity; anything else waits for the user's approval. To test signing, commit "
+            f"with -S in a repository under {sess.project}, not in /tmp or a scratchpad.")
         return True
+
+
+def git_dir(path):
+    """The git directory of the repository at path, as git finds it: path/.git, or the folder its
+    .git file names (a linked worktree's is <main>/.git/worktrees/NAME). Read, never asked of git:
+    the pod can write the repository's config, which git on the host would act on (core.fsmonitor).
+    The pod can also rewrite its .git file, and so move where git signs by default: not a
+    boundary, since the broker checks every signature against the scope."""
+    dot = Path(path) / ".git"
+    try:
+        if dot.is_dir():
+            gd = os.path.realpath(dot)
+        elif dot.is_file():
+            # Non-blocking, and a regular file only: the pod can swap .git for a FIFO meanwhile.
+            with os.fdopen(os.open(dot, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    return None
+                first = f.read(4096).decode("utf-8", "replace").split("\n")[0].rstrip()
+            if not first.startswith("gitdir: "):
+                return None
+            gd = os.path.realpath(os.path.join(path, first[len("gitdir: "):]))
+        else:
+            return None
+    except OSError:
+        return None
+    return gd if "\n" not in gd and "\0" not in gd else None
+
+
+def glob_escape(path):
+    """A path as an includeIf gitdir: pattern that matches it alone (wildmatch: \\ escapes)."""
+    return re.sub(r"([\\*?\[])", r"\\\1", path)
 
 
 provider(SignProvider())

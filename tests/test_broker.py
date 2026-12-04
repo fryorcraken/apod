@@ -529,7 +529,8 @@ class BrokerTest(unittest.TestCase):
         e = dict(self.env, APOD_BROKER_SOCK=str(Path(sess["dir"]) / "broker.sock"), GIT_TERMINAL_PROMPT="0",
                  GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         e.update({k: v.replace(sess["pod_dir"], sess["dir"]) for k, v in sess["env"].items()})
-        cfg = [(k.replace("{forward}", forward or "x"), v.replace("/usr/local/bin/", str(self.shim_bin) + "/"))
+        cfg = [(k.replace("{forward}", forward or "x"),
+                v.replace("/usr/local/bin/", str(self.shim_bin) + "/").replace(sess["pod_dir"], sess["dir"]))
                for k, v in sess["git_config"]] + [("user.name", "Agent"), ("user.email", "agent@example.com")]
         e["GIT_CONFIG_COUNT"] = str(len(cfg))
         for i, (k, v) in enumerate(cfg):
@@ -1668,52 +1669,115 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("git-sign (nothing in scope to act on", sess["context"])
         # A role that can't sign (reader: git commit -S waits for you): on, its key not asked for.
         self.assertFalse([k for k in reader["need_keys"] if k["path"].endswith("signkey")])
-        self.assertNotIn(["commit.gpgsign", "true"], reader["git_config"])
-        self.assertIn("This project's level doesn't sign", reader["context"])
+        self.assertNotIn("includeIf", str(reader["git_config"]))
+        self.assertIn("git doesn't sign by default here", reader["context"])
         # The project's own repository at a level that doesn't sign: its key isn't asked for either.
         ro = self.register("dev", ["gh::read"], toml=toml, remotes=[origin], extra=["--origin", origin])
         self.assertFalse([k for k in ro["need_keys"] if k["path"].endswith("signkey")])
-        self.assertNotIn(["commit.gpgsign", "true"], ro["git_config"])
-        sess = self.register("dev", ["gh:acme/widget"], toml=toml)
-        self.assertIn(["commit.gpgsign", "true"], sess["git_config"])
+        self.assertNotIn("includeIf", str(ro["git_config"]))
+
+        def git(*a, env=None):
+            return subprocess.run(["git", *map(str, a)], env=env or self.env, capture_output=True, text=True)
+
+        def gpgsign(repo, e, what="commit"):
+            return git("-C", repo, "config", "--get", f"{what}.gpgsign", env=e).stdout.strip() or "unset"
+
+        # Signed by default only in the project's own repository and those mounted read-write
+        # (--repo) whose level signs: not in a scratch repository, which doesn't ask either.
+        proj, rw, rwout, scratch = (self.tmp / n for n in ("signproj", "signrw", "signrwout", "scratch"))
+        for repo, remote in ((proj, None), (rw, origin), (rwout, "https://github.com/evil/repo"), (scratch, None)):
+            git("init", "-q", repo)
+            if remote:
+                git("-C", repo, "remote", "add", "origin", remote)
+        sess = self.register("dev", ["gh:acme/widget"], toml=toml, project=proj,
+                             extra=["--repo", rw, origin, "--repo", rwout, "https://github.com/evil/repo"])
+        self.assertNotIn(["commit.gpgsign", "true"], sess["git_config"])  # not for the whole pod
+        inc = [[f"includeIf.gitdir:{os.path.realpath(r / '.git')}.path", "/run/apod-broker/sign.gitconfig"]
+               for r in (proj, rw)]
+        self.assertEqual([c for c in sess["git_config"] if c[0].startswith("includeIf")], inc)
+        self.assertEqual((Path(sess["dir"]) / "sign.gitconfig").read_text(),
+                         "[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n")
         self.assertIn(["gpg.ssh.allowedSignersFile", "/run/apod-broker/allowed_signers"], sess["git_config"])
         self.assertIn("namespaces=\"git\" ssh-", (Path(sess["dir"]) / "allowed_signers").read_text())
+        self.assertIn(f"git signs by default only in {proj} (commits and tags); {rw} (commits and tags): "
+                      "elsewhere", sess["context"])
         e = self.pod_env(sess)
+        for repo, want in ((proj, "true"), (proj / "sub", "true"), (rw, "true"), (rwout, "unset"), (scratch, "unset")):
+            (repo / "sub").mkdir(exist_ok=True)
+            self.assertEqual(gpgsign(repo, e), want, repo)
+            self.assertEqual(gpgsign(repo, e, "tag"), want, repo)
+
+        # A linked worktree (herdr's): its .git file names its git directory in the main repository's.
+        main, wt = self.tmp / "signmain", self.tmp / "signwt"
+        git("init", "-q", main)
+        git("-C", main, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init")
+        git("-C", main, "worktree", "add", "-q", wt)
+        wts = self.register("dev", [], toml=toml, project=wt)
+        gd = os.path.realpath(main / ".git/worktrees/signwt")
+        self.assertIn([f"includeIf.gitdir:{gd}.path", "/run/apod-broker/sign.gitconfig"], wts["git_config"])
+        we = self.pod_env(wts)
+        self.assertEqual(gpgsign(wt, we), "true")
+        self.assertEqual(gpgsign(main, we), "unset")  # the main repository's worktree isn't the project
+
+        # What the level allows: commits only, tags only, neither; or auto = false.
+        for deny, want in (("git-sign:tag", {"commit": "true", "tag": "unset"}),
+                           ("git-sign:commit", {"commit": "unset", "tag": "true"})):
+            s1 = self.register("dev", [], toml=f'deny = ["{deny}"]\n' + toml, project=proj)
+            e1 = self.pod_env(s1)
+            self.assertEqual({w: gpgsign(proj, e1, w) for w in want}, want)
+            name = "sign-commit.gitconfig" if want["commit"] == "true" else "sign-tag.gitconfig"
+            self.assertIn([f"includeIf.gitdir:{os.path.realpath(proj / '.git')}.path", f"/run/apod-broker/{name}"],
+                          s1["git_config"])
+        off = self.register("dev", [], toml=toml + "auto = false\n", project=proj)
+        self.assertNotIn("includeIf", str(off["git_config"]))
+        self.assertIn("git doesn't sign by default here ([git-sign] auto = false)", off["context"])
+        # Characters git's patterns treat specially match only themselves.
+        odd, oddx = self.tmp / "odd*?[x]", self.tmp / "oddy?x"
+        for r in (odd, oddx):
+            git("init", "-q", r)
+        so = self.register("dev", ["gh:acme/widget"], toml=toml, project=proj, extra=["--repo", odd, origin])
+        self.assertEqual([gpgsign(r, self.pod_env(so)) for r in (odd, oddx, scratch)], ["true", "unset", "unset"])
 
         def commit(repo, *extra, remote=None):
             if not (repo / ".git").exists():
-                subprocess.run(["git", "init", "-q", repo], check=True, env=e)
+                git("init", "-q", repo, env=e)
                 if remote:
-                    subprocess.run(["git", "-C", repo, "remote", "add", "origin", remote], check=True, env=e)
-            return subprocess.run(["git", "-C", repo, "commit", "-q", "--allow-empty", "-m", "c", *extra], env=e,
-                                  capture_output=True, text=True)
+                    git("-C", repo, "remote", "add", "origin", remote, env=e)
+            return git("-C", repo, "commit", "-q", "--allow-empty", "-m", "c", *extra, env=e)
 
         # In a repository in scope (by its push remote), as the profile's identity: signed.
-        repo = self.tmp / "signed"
-        r = commit(repo, remote="git@github.com:acme/widget.git")
+        r = commit(rw)
         self.assertEqual(r.returncode, 0, r.stderr)
-        obj = subprocess.run(["git", "-C", repo, "cat-file", "commit", "HEAD"], env=e, capture_output=True,
-                             text=True).stdout
+        obj = git("-C", rw, "cat-file", "commit", "HEAD", env=e).stdout
         self.assertIn("-----BEGIN SSH SIGNATURE-----", obj)
         allowed = self.tmp / "allowed_signers"
         allowed.write_text("agent@example.com " + (self.tmp / "signkey.pub").read_text())
-        r = subprocess.run(["git", "-C", repo, "-c", f"gpg.ssh.allowedSignersFile={allowed}", "verify-commit", "HEAD"],
-                           env=e, capture_output=True, text=True)
+        r = git("-C", rw, "-c", f"gpg.ssh.allowedSignersFile={allowed}", "verify-commit", "HEAD", env=e)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Good", r.stderr)
+        # So is a clone of it made in the pod, with -S.
+        r = commit(self.tmp / "signed", "-S", remote=origin)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("-----BEGIN SSH SIGNATURE-----", git("-C", self.tmp / "signed", "cat-file", "commit", "HEAD").stdout)
         # As someone else: git-sign:as other isn't in the role; waits, fails.
-        r = commit(repo, "--author", "Mallory <m@evil.example>")
+        r = commit(rw, "--author", "Mallory <m@evil.example>")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("not allowed by any level of what it acts on: git-sign:as other", self.admin("log", "-n", "1").stdout)
-        # In a repository out of scope: waits, fails.
+        # In a scratch repository: not signed, and the broker isn't asked.
+        before = self.admin("log", "-n", "1").stdout
         r = commit(self.tmp / "elsewhere", remote="https://github.com/evil/repo")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("SSH SIGNATURE", git("-C", self.tmp / "elsewhere", "cat-file", "commit", "HEAD").stdout)
+        self.assertEqual(self.admin("log", "-n", "1").stdout, before)
+        # With -S there, out of scope: waits, fails.
+        r = commit(self.tmp / "elsewhere", "-S")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("out of this session's scope: gh:evil/repo", self.admin("log", "-n", "1").stdout)
         # A repository without a GitHub or Radicle remote: by its path; the project folder's are in scope.
-        r = commit(self.tmp / "local")
+        r = commit(self.tmp / "local", "-S")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(f"git-local:{self.tmp}/local", self.admin("log", "-n", "1").stdout)
-        self.assertIn(f"git-local:{self.tmp}/proj/*", sess["scope"])
+        self.assertIn(f"git-local:{proj}/*", sess["scope"])
 
     # --- ssh -------------------------------------------------------------------------------
 
