@@ -37,6 +37,35 @@ _apod_roles() {
   _describe -t roles 'role' roles
 }
 
+# --scope KIND:VALUE:LEVEL. Kinds first; after KIND: the owners of the folder's GitHub remotes; after KIND:VALUE: the levels.
+_apod_scope() {
+  local kind levels desc
+  local -a kinds lv
+  local -A lvmap
+  while IFS=$'\t' read -r kind levels desc; do
+    kinds+=("${kind}\\::${desc}")
+    lvmap[$kind]=$levels
+  done < <(apod --list-scopes 2>/dev/null)
+  kind=${PREFIX%%:*}
+  if [[ $PREFIX != *:* ]]; then
+    _describe -t kinds 'scope kind' kinds -S '' && return
+    return 1
+  fi
+  lv=(${=lvmap[$kind]:#-})
+  local rest=${PREFIX#*:}
+  if [[ $rest == *:* ]]; then
+    # KIND:VALUE: -> the levels
+    (( ${#lv} )) && { compset -P '*:*:'; compadd -- $lv; }
+  elif [[ $kind == gh || $kind == gh-owner || $kind == gh-search || $kind == gh-project ]]; then
+    # KIND: -> the owners (and for gh, the repositories) of the current folder's GitHub remotes
+    local -a slugs owners
+    slugs=(${(u)${(f)"$(git remote -v 2>/dev/null | sed -nE 's#.*github\.com[:/]([^/ ]+/[^/ ]+)( .*)?$#\1#;T;s#\.git$##;p')"}})
+    owners=(${(u)${slugs%%/*}})
+    compset -P '*:'
+    if [[ $kind == gh ]]; then compadd -S '' -- $slugs $owners; else compadd -S '' -- $owners; fi
+  fi
+}
+
 _apod_images() {
   local -a images
   images=(${(f)"$(podman images --format '{{.Repository}}' 2>/dev/null | sed 's|^localhost/||' | sort -u)"})
@@ -62,7 +91,7 @@ launchopts=(
   '--role[use the broker with this role'"'"'s default levels (default: from profile.toml)]:role:_apod_roles'
   '--no-broker[no broker for this run, even for a profile that uses it]'
   '--gh-user[use the broker, acting on GitHub as this host gh account]:account:'
-  '*--scope[use the broker, adding to its scope: KIND:VALUE:LEVEL (VALUE and LEVEL optional) (gh:OWNER/REPO:read, gh:OWNER, gh-owner:OWNER, gh-project:OWNER/N, gh-search:OWNER, rad, rad:RID, ssh:HOST:login, git-local:PATH)]:scope:'
+  '*--scope[use the broker, adding to its scope: KIND:VALUE:LEVEL (VALUE and LEVEL optional)]:scope:_apod_scope'
 )
 
 case ${words[2]} in

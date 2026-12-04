@@ -2091,6 +2091,12 @@ def main(argv, script):
                 print(roles_text(args[0] if args else None), end="")
         elif cmd == "scopes":
             # The scope kinds the extensions declare (this process loads the same ones as the broker).
+            if args[:1] == ["--plain"]:
+                # For completion: KIND<TAB>levels (space-separated, - if none)<TAB>description
+                for k in SCOPES.values():
+                    if k.entry:
+                        print(f"{k.prefix}\t{' '.join(k.levels) if k.leveled else '-'}\t{(k.help or '').split(' (')[0]}")
+                return 0
             if args:
                 k = SCOPES.get(args[0].rstrip(":"))
                 if not k or not k.entry:

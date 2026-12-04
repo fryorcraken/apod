@@ -68,6 +68,7 @@ load_paths() {
 P() { jq -r "$@" <<< "$paths"; }
 # For shell completion.
 if [ "${1:-}" = --list-roles ]; then python3 "$apoddir/apod-broker" roles --plain 2>/dev/null | cut -f1; exit 0; fi
+if [ "${1:-}" = --list-scopes ]; then python3 "$apoddir/apod-broker" scopes --plain 2>/dev/null; exit 0; fi
 if [ "${1:-}" = --list-profiles ]; then python3 "$apoddir/apod-broker" paths --json 2>/dev/null | jq -r '.all_profiles | keys[]'; exit 0; fi
 if [ "${1:-}" = --list-presets ]; then python3 "$apoddir/apod-broker" paths --json 2>/dev/null | jq -r '.all_presets | keys[]'; exit 0; fi
 if [ "${1:-}" = --list-connectors ]; then printf '%s\n' "${!connector_servers[@]}" "${local_mcps[@]}" | sort; exit 0; fi
