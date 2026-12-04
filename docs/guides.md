@@ -1313,8 +1313,8 @@ in its panes:
   it: not the broker or podman, and not the pod, even through `[pod] env_from`; a pod can't make
   the terminal run a command on the host. When the pod ends, apod clears the report, unless the
   pod got SIGHUP or SIGTERM: then the terminal went away, and the session is what it should
-  bring back. Only for Claude runs whose session id apod knows: not `--continue` or a bare
-  `--resume`. A `/clear` in Claude starts a session apod doesn't see, so the terminal would
+  bring back. Only for Claude runs whose session id apod knows: not `--continue`, a `--resume`
+  without an id (bare, or a search term) or `--fork-session`. A `/clear` in Claude starts a session apod doesn't see, so the terminal would
   bring back the one launched. `APOD_OSC7577=0` turns it off.
 - **Many agents side by side.** Claude's agent view and background sessions are off inside pods (a
   pod lives only as long as its main process). Run several pods in herdr panes instead. Each pod

@@ -1327,7 +1327,8 @@ class ProgramResumeTest(Launcher, unittest.TestCase):
         def ctty():
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-        p = subprocess.Popen(cmd or [APOD, *args, str(self.proj)], env=env, cwd=self.proj, stdin=slave,
+        cmd = cmd or [APOD, *args, *([] if "--" in args else [str(self.proj)])]
+        p = subprocess.Popen(cmd, env=env, cwd=self.proj, stdin=slave,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=ctty)
         os.close(slave)
         out = b""
@@ -1387,11 +1388,39 @@ class ProgramResumeTest(Launcher, unittest.TestCase):
         apod doesn't know: nothing is written."""
         for args, kw in ((("bot",), {"token": None}), (("bot",), {"extra_env": {"APOD_OSC7577": "0"}}),
                          (("bot", "-a", "bash"), {}), (("bot", "-a", "opencode"), {}),
-                         (("bot", str(self.proj), "--", "--continue"), {})):
+                         (("bot", str(self.proj), "--", "--continue"), {}),
+                         (("bot", str(self.proj), "--", "--resume", "auth bug"), {}),  # a search, not an id
+                         (("bot", str(self.proj), "--", "--resume", self.SID, "--fork-session"), {})):
             with self.subTest(args=args, kw=kw):
                 reports, _ = self.run_in_terminal(*args, **kw)
                 self.assertEqual(reports, [])
                 self.assertEqual((self.tmp / "env-seen").read_text(), "no\n")
+                if "--" in args:  # nor a session in the history
+                    self.assertIsNone(json.loads(self.P.history.read_text().splitlines()[-1])["session"])
+
+    def test_resume_by_id(self):
+        for args in (("--resume", self.SID.upper()), (f"--resume={self.SID}",), ("-r", self.SID)):
+            with self.subTest(args=args):
+                reports, _ = self.run_in_terminal("bot", str(self.proj), "--", *args)
+                sid = self.decode(*reports[0])["argv"][-1]
+                self.assertEqual(sid.lower(), self.SID)
+                self.assertNotIn("--session-id", self.argv())
+
+    def test_no_hash_tool_no_report(self):
+        """Without sha256sum or shasum, the launch goes on without a report."""
+        nohash = self.tmp / "nohash"
+        nohash.mkdir(exist_ok=True)
+        for t in ("sha256sum", "shasum"):
+            (nohash / t).write_text("#!/bin/sh\nexit 127\n")
+            (nohash / t).chmod(0o755)
+        reports, _ = self.run_in_terminal("bot", extra_env={"PATH": f"{nohash}:{self.env['PATH']}"})
+        self.assertEqual(reports, [])
+        self.assertIn("--session-id", self.argv())  # the pod was launched
+
+    def test_env_from_never_passes_the_token(self):
+        _, err = self.run_in_terminal("nob")
+        self.assertIn("apod: OSC7577_TOKEN ([pod] env_from) is never passed to the pod", err)
+        self.assertNotIn("-e OSC7577_TOKEN", " ".join(self.argv()))
 
     def test_kept_when_the_pod_was_hung_up_on(self):
         """The pod ended by SIGHUP or SIGTERM (the terminal going away): the report stays."""

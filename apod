@@ -800,15 +800,20 @@ if [[ " ${clocal[*]} " == *" google-docs-mcp "* ]]; then
 fi
 
 # Session id for the history and apod resume: a new Claude run gets its own (--session-id), a
-# --resume <id> run keeps that id; --continue, a bare --resume and other agents record none.
+# --resume <id> run keeps that id; --continue, a bare --resume or one given a search term (not
+# a session id), --fork-session (a new session, whose id apod doesn't know) and other agents
+# record none.
 session=
 if [ "$agent" = claude ]; then
-  prev=; explicit=
+  prev=; explicit=; fork=
+  uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
   for a in "$@"; do
-    case $a in --continue|-c|--resume|-r|--session-id) explicit=1 ;; esac
-    case $prev in --resume|-r) [[ $a == -* ]] || session=$a ;; esac
+    case $a in --continue|-c|--resume|-r|--resume=*|--session-id|--session-id=*) explicit=1 ;; --fork-session) fork=1 ;; esac
+    case $prev in --resume|-r) [[ ! $a =~ $uuid_re ]] || session=$a ;; esac
+    case $a in --resume=*) [[ ! ${a#*=} =~ $uuid_re ]] || session=${a#*=} ;; esac
     prev=$a
   done
+  [ -z "$fork" ] || session=
   if [ -z "$explicit" ]; then session=$(uuidgen); cmd+=(--session-id "$session"); fi
 fi
 
@@ -1125,7 +1130,9 @@ while IFS= read -r -d '' kv; do penv+=(-e "$kv"); done < <(plist '.pod.env | to_
 # own environment, so it isn't in podman's command line). One that isn't set here (in the
 # environment, not apod's own shell variables) is left out, with a warning.
 while IFS= read -r -d '' k; do
-  if printenv "$k" >/dev/null; then penv+=(-e "$k")
+  if [ "$k" = OSC7577_TOKEN ]; then
+    echo "apod: OSC7577_TOKEN ([pod] env_from) is never passed to the pod: with it, the pod could make the terminal run a command on the host" >&2
+  elif printenv "$k" >/dev/null; then penv+=(-e "$k")
   else echo "apod: $k ([pod] env_from) isn't set in your environment: not passed to the pod" >&2; fi
 done < <(plist '.pod.env_from[] | "\(.)\u0000"')
 gitenv=(-e "GIT_CONFIG_COUNT=$((${#gitkv[@]} / 2))")
@@ -1184,19 +1191,20 @@ printf '%s\0' "${recopts[@]}" | jq -cRs --argjson ts "$(date +%s)" --arg profile
 # --continue or a bare --resume). The report proves it knows the token with a hash (mac) and never
 # carries it. APOD_OSC7577=0 turns it off.
 osc7577() {  # osc7577 clear | osc7577 argv ARG...: send one report to the terminal
-  local body a enc=() mac
+  local kind=$1 body a enc=() mac
+  shift
   body="pid=$$:time=$(date +%s)"
-  if [ "$1" = clear ]; then body+=:clear=1
+  if [ "$kind" = clear ]; then body+=:clear=1
   else
-    shift
     for a in "$@"; do enc+=("$(printf '%s' "$a" | base64 | tr -d '\n')"); done
     body+=":argv=$(IFS=,; echo "${enc[*]}"):cwd=$(printf '%s' "$PWD" | base64 | tr -d '\n')"
   fi
   # The token goes to the hash on stdin (printf is bash's own: it isn't on a command line).
-  mac=$(printf '%s:%s' "$body" "$osc7577_token" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)
+  mac=$(printf '%s:%s' "$body" "$osc7577_token" | { sha256sum 2>/dev/null || shasum -a 256 2>/dev/null; } | cut -c1-64) || mac=
+  [[ $mac =~ ^[0-9a-f]{64}$ ]] || return 1  # no sha256sum nor shasum: no report
   # Longer than terminals must take (2048 bytes in all): clear first, so that a terminal that
   # ignores it doesn't keep an earlier report in its place.
-  if [ "$1" != clear ] && [ $((${#body} + 78)) -gt 2048 ]; then osc7577 clear; fi
+  if [ "$kind" != clear ] && [ $((${#body} + 78)) -gt 2048 ]; then osc7577 clear; fi
   { printf '\e]7577;%s:mac=%s\e\\' "$body" "$mac" > /dev/tty; } 2>/dev/null || true
 }
 reported=
@@ -1211,17 +1219,16 @@ resume_report() {
   # An argument or folder with a control character (a newline...) can't be reported: clear what an
   # earlier report of this process said instead.
   for a in "${resume[@]}" "$PWD"; do
-    if [[ $a == *[[:cntrl:]]* ]]; then osc7577 clear; return 0; fi
+    if [[ $a == *[[:cntrl:]]* ]]; then osc7577 clear || true; return 0; fi
   done
-  osc7577 argv "${resume[@]}"
-  reported=1
+  osc7577 argv "${resume[@]}" && reported=1 || true
 }
 # Once the pod has ended, unless the terminal hung up or apod was stopped (then the session is
 # what the terminal should bring back): the user ended it, so there is nothing left to resume.
 resume_clear() {
   [ -n "$reported" ] || return 0
   case $1 in 129|143) return 0 ;; esac  # the pod got SIGHUP or SIGTERM
-  osc7577 clear
+  osc7577 clear || true
 }
 
 if [ -n "$bsid" ]; then
