@@ -1225,6 +1225,20 @@ class BrokerTest(unittest.TestCase):
         r = self.gh("issue", "create", "--title", "t", "--body", "b", "-R", "acme/widget", sess=sess, expect=1)
         self.assertIn("gh:issue create needs triage on gh:acme/widget, which is read", r.stderr)
 
+    def test_repo_list(self):
+        """gh repo list targets the owner (gh-owner), read by default whatever the role: the pod's own
+        account, an owner in scope with gh-owner:OWNER or gh:OWNER at read; any other owner waits."""
+        sess = self.register("reader", ["gh:acme/widget"])
+        self.assertEqual(self.ran("repo", "list", sess=sess)["argv"][:2], ["repo", "list"])  # agentbot, the pod's own
+        self.ran("repo", "list", "AgentBot", sess=sess)
+        r = self.gh("repo", "list", "acme", sess=sess, expect=1)  # one repository of acme isn't all of them
+        self.assertIn("out of this session's scope: gh-owner:acme", r.stderr)
+        for scope in (["gh-owner:acme"], ["gh:acme:read"]):
+            sess = self.register("reader", scope)
+            self.ran("repo", "list", "acme", "--limit", "5", sess=sess)
+        r = self.gh("repo", "list", "other", sess=sess, expect=1)
+        self.assertIn("out of this session's scope: gh-owner:other", r.stderr)
+
     def test_approve_for_the_profile(self):
         """Approved for the profile: the target's entry at the level the request needs, saved in
         grants.json, applied to the profile's later launches."""
