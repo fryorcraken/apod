@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# apod <profile> [-a claude|opencode|bash] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]
+# apod <profile> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]
 # Run a coding agent in a podman container as a given GitHub identity.
 # Per profile: a persistent $HOME and a profile.toml (where: broker/paths.py, through apod-broker
 # paths): git identity, extra mounts, image, environment... and either the broker (no credentials
@@ -12,7 +12,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: apod <profile> [-a claude|opencode|bash] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]" >&2
+  echo "usage: apod <profile> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]" >&2
   echo "       apod new [profile] | migrate [profile|--all] | migrate --layout [profile] | resume [--list|--latest|--claude] [launch options] [dir] | history | ps | profiles | presets | token <profile> [--rm] | google-auth <profile>" >&2
   echo "       apod broker [ui]|log [-f] [-n N]|pending|allow ID [--session|--profile]|deny ID|sessions|roles|grants|scopes [KIND]|keys|restart|stop" >&2
   echo "       apod selinux [install|remove|status]" >&2
@@ -560,11 +560,13 @@ role=      # broker role for this run (--role: its default levels), else the pro
 nobroker=  # --no-broker: no broker for this run, even with a broker.toml
 ghuser=    # --gh-user: the host gh account the broker acts as for this run, over [gh] user
 scopes=()     # extra broker scope for this run (--scope)
+sname=        # -n/--name: session name, forwarded to the agent (claude -n, opencode --session)
 presets=()    # presets for this run (-p), merged (a collision is an error) over the profile's [pod] and scope
 recopts=("$profile")  # profile and options of this launch, for the history and apod resume
 while [ $# -gt 0 ]; do
   case $1 in
     -a)         [ $# -ge 2 ] || usage; agent=$2; recopts+=("$1" "$2"); shift 2 ;;
+    -n|--name)  [ $# -ge 2 ] || usage; sname=$2; shift 2 ;;  # not recorded: a resume keeps the session's own name
     -p|--preset) [ $# -ge 2 ] || usage; IFS=, read -ra prs <<< "$2"; presets+=("${prs[@]}"); recopts+=("$1" "$2"); shift 2 ;;
     -i|--image) [ $# -ge 2 ] || usage; image=$2; recopts+=("$1" "$2"); shift 2 ;;
     -c|--connectors) [ $# -ge 2 ] || usage; IFS=, read -ra cs <<< "$2"; connectors+=("${cs[@]}"); recopts+=("$1" "$2"); shift 2 ;;
@@ -667,6 +669,13 @@ case $agent in
   bash)     cmd=(bash -l) ;;
   *) usage ;;
 esac
+if [ -n "$sname" ]; then
+  case $agent in
+    claude)   cmd+=(--name "$sname") ;;
+    opencode) cmd+=(--session "$sname") ;;
+    *)        echo "apod: -n only applies to claude and opencode; ignored for $agent" >&2 ;;
+  esac
+fi
 
 # claude.ai connectors come with the Claude account, not the pod: off unless enabled with -c or
 # the profile's [pod] connectors. -c replaces the profile's groups for the run; "none" turns off

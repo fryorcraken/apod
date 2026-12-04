@@ -35,6 +35,7 @@ Options for `apod <profile>`:
 | Option                          |                                                                                                                                                                                                                      |
 | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `-a claude\|opencode\|bash`     | The agent (default `claude`); `bash` is a shell in the pod.                                                                                                                                                          |
+| `-n`, `--name NAME`             | A session name, forwarded to the agent: `claude --name` (shown in its picker and terminal title), `opencode --session` (the session to continue, or create). Ignored, with a warning, for bash.                      |
 | `-p`, `--preset NAME`           | A [preset](#presets) for this run: its pod settings over the profile's `[pod]`, its scope as `--scope`. Comma-separated, repeatable, merged (two that set the same thing differently are an error).                  |
 | `-i`, `--image IMAGE`           | The image, over the presets', the profile's `[pod] image` and `APOD_IMAGE` (default `apod`).                                                                                                                         |
 | `-c`, `--connectors LIST`       | claude.ai connector groups for this run, comma-separated, repeatable; `none` turns off the groups before it. Replaces the profile's `[pod] connectors`. Claude only: ignored, with a warning, for opencode and bash. |
@@ -47,7 +48,7 @@ Options for `apod <profile>`:
 
 `--role`, `--scope` and `--gh-user`, and a preset with a scope, use the broker even for a profile with `broker = false`.
 
-`apod resume` takes all of these but `-a`, after the ones the session was launched with: `--scope`, `--ro`/`--rw`,
+`apod resume` takes all of these but `-a` and `-n`, after the ones the session was launched with: `--scope`, `--ro`/`--rw`,
 `-p` and `-c` add to the session's (`-c` to its profile's connectors too), `--role`, `-i` and `--gh-user` replace them,
 and `--no-broker` and the broker options drop each other ([guide](guides.md#history-resume-and-herdr)).
 
