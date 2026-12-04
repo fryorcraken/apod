@@ -1038,7 +1038,7 @@ USER agent
 ```
 
 ```sh
-apod rebuild go    # podman build -t go -f ~/.config/apod/images/Containerfile.go ~/.config/apod/images
+apod images rebuild go    # podman build -t go -f ~/.config/apod/images/Containerfile.go ~/.config/apod/images
 ```
 
 ```toml
@@ -1049,11 +1049,11 @@ image = "go"
 
 Put tools under `/opt`, not the home folder, so the mounted home can't hide them.
 
-**Rebuilding.** `apod rebuild` builds `apod` from the checkout's `Containerfile`, then every
+**Rebuilding.** `apod images` lists the images, `apod images rebuild` builds `apod` from the checkout's `Containerfile`, then every
 `~/.config/apod/images/Containerfile.NAME` as image `NAME` (the `images` folder is the context), in
 that order, so images built `FROM localhost/apod` get the fresh one. Name images to rebuild only
-those (`apod rebuild apod go`), `--system` or `--user` for one kind, `--list` or `--dry-run` to see
-what it would do. Everything after `--` goes to `podman build` as it is, for `--no-cache` or
+those (`apod images rebuild apod go`), `--system` or `--user` for one kind, `--dry-run` to see the
+commands. It lists the images it is about to build first. Everything after `--` goes to `podman build` as it is, for `--no-cache` or
 `--pull=newer`: a rebuild without them reuses cached layers, which is what keeps Claude Code and
 opencode from updating. It stops at the first image that fails.
 

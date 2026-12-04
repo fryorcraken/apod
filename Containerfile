@@ -1,6 +1,6 @@
 # Agent pod image: Claude Code + opencode + git, gh and a few tools, run as uid 1000 ("agent"). Nothing
 # else: toolchains go in your own image on top of it (docs/guides.md#mounts-network-and-images).
-# Build: apod rebuild   (or: podman build -t apod ~/src/rad/apod)
+# Build: apod images rebuild   (or: podman build -t apod ~/src/rad/apod)
 FROM registry.fedoraproject.org/fedora:43
 
 # nodejs is 22 on Fedora 43 (opencode needs it).

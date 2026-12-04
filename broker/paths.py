@@ -9,7 +9,7 @@ The layout follows the XDG Base Directory specification, on macOS too:
     config   $APOD_CONFIG_DIR, else ${XDG_CONFIG_HOME:-~/.config}/apod       what you write; versionable
              config.toml, roles.toml, extensions/, profiles/NAME.toml,
              profiles/NAME.google-credentials.json, presets/NAME.toml,
-             images/Containerfile.NAME (apod rebuild)
+             images/Containerfile.NAME (apod images)
     data     $APOD_DATA_DIR, else ${XDG_DATA_HOME:-~/.local/share}/apod      what you'd back up
              profiles/NAME/home/ (a pod's $HOME), worklog/<session>/
     state    $APOD_STATE_DIR, else ${XDG_STATE_HOME:-~/.local/state}/apod    what the tools write

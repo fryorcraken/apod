@@ -13,7 +13,7 @@ set -euo pipefail
 
 usage() {
   echo "usage: apod <profile> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]" >&2
-  echo "       apod new [profile] | migrate [profile|--all] | migrate --layout [profile] | resume [--list|--latest|--claude] [launch options] [dir] | history | ps | profiles | presets | rebuild [--list|--dry-run] [--system|--user] [IMAGE...] [-- podman build args...] | token <profile> [--rm] | google-auth <profile>" >&2
+  echo "       apod new [profile] | migrate [profile|--all] | migrate --layout [profile] | resume [--list|--latest|--claude] [launch options] [dir] | history | ps | profiles | presets | images [list|rebuild [--dry-run]] [--system|--user] [IMAGE...] [-- podman build args...] | token <profile> [--rm] | google-auth <profile>" >&2
   echo "       apod broker [ui]|log [-f] [-n N]|pending|allow ID [--session|--profile]|deny ID|sessions|roles|grants|scopes [KIND]|keys|restart|stop" >&2
   echo "       apod selinux [install|remove|status]" >&2
   exit 2
@@ -163,43 +163,42 @@ case ${1:-} in
     # Each preset (presets/NAME.toml in the config folder): what it sets, and its description.
     need_python
     shift; exec python3 "$apoddir/apod-broker" presets "$@" ;;
-  rebuild)
-    # Rebuild images with podman build: `apod`, from this checkout's Containerfile, and one per
+  images)
+    # The images: `apod images [list]` shows them, `apod images rebuild` runs podman build for
+    # each: `apod`, from this checkout's Containerfile (context: the checkout), and one per
     # images/Containerfile.NAME in the config folder (tagged NAME, that folder the context).
-    # Everything after -- goes to podman build as it is.
+    # After -- (rebuild only) go podman build's own arguments, as they are.
     need_python; load_paths; imgdir=$(P .images)
-    shift
-    list= dry= want_sys=1 want_user=1; names=(); extra=()
+    shift; sub=list
+    case ${1:-} in list|rebuild) sub=$1; shift ;; esac
+    dry= want_sys=1 want_user=1; names=(); extra=()
     while [ $# -gt 0 ]; do
       case $1 in
-        --list) list=1 ;;
-        --dry-run) dry=1 ;;
+        --dry-run) [ "$sub" = rebuild ] || usage; dry=1 ;;
         --system) want_user= ;;
         --user) want_sys= ;;
-        --) shift; extra=("$@"); break ;;
-        -*) echo "apod: rebuild: unknown option $1" >&2; exit 2 ;;
+        --) [ "$sub" = rebuild ] || usage; shift; extra=("$@"); break ;;
+        -*) usage ;;
         *) names+=("$1") ;;
       esac
       shift
     done
-    if [ -z "$want_sys" ] && [ -z "$want_user" ]; then echo "apod: rebuild: --system and --user exclude each other" >&2; exit 2; fi
-    # Each image as NAME<TAB>Containerfile<TAB>context, `apod` first.
+    if [ -z "$want_sys" ] && [ -z "$want_user" ]; then echo "apod: images: --system and --user exclude each other" >&2; exit 2; fi
+    # The images by name, `apod` first: its Containerfile and build context.
     declare -A img_file=() img_ctx=(); order=()
-    if [ -n "$want_sys" ] || [ "${#names[@]}" -gt 0 ]; then
-      img_file[apod]=$apoddir/Containerfile; img_ctx[apod]=$apoddir; order+=(apod)
-    fi
+    img_file[apod]=$apoddir/Containerfile; img_ctx[apod]=$apoddir; order+=(apod)
     if [ -d "$imgdir" ]; then
       for f in "$imgdir"/Containerfile.*; do
         [ -f "$f" ] || continue
         n=${f##*/Containerfile.}
-        if [ "$n" = apod ]; then echo "apod: rebuild: $f would replace the built-in apod image: rename it" >&2; exit 2; fi
+        if [ "$n" = apod ]; then echo "apod: images: $f would replace the built-in apod image: rename it" >&2; exit 2; fi
         img_file[$n]=$f; img_ctx[$n]=$imgdir; order+=("$n")
       done
     fi
     sel=(); declare -A want=()
     if [ "${#names[@]}" -gt 0 ]; then
       for n in "${names[@]}"; do
-        [ -n "${img_file[$n]:-}" ] || { echo "apod: rebuild: no image $n (known: ${order[*]})" >&2; exit 2; }
+        [ -n "${img_file[$n]:-}" ] || { echo "apod: images: no image $n (known: ${order[*]})" >&2; exit 2; }
         want[$n]=1
       done
       for n in "${order[@]}"; do [ -z "${want[$n]:-}" ] || sel+=("$n"); done
@@ -208,12 +207,18 @@ case ${1:-} in
         if [ "$n" = apod ]; then [ -z "$want_sys" ] || sel+=("$n"); else [ -z "$want_user" ] || sel+=("$n"); fi
       done
     fi
-    [ "${#sel[@]}" -gt 0 ] || { echo "apod: rebuild: no images (user images: $imgdir/Containerfile.NAME)" >&2; exit 1; }
+    [ "${#sel[@]}" -gt 0 ] || { echo "apod: images: none (your images: $imgdir/Containerfile.NAME)" >&2; exit 1; }
+    # What it is about to do, before any of it.
+    if [ "$sub" = rebuild ]; then echo "apod: rebuilding ${#sel[@]} image(s), in this order:"; fi
+    for n in "${sel[@]}"; do
+      kind=yours; [ "$n" != apod ] || kind=built-in
+      printf '  %-12s %-9s %s\n' "$n" "$kind" "${img_file[$n]}"
+    done
+    [ "$sub" = rebuild ] || exit 0
     for n in "${sel[@]}"; do
       cmd=(podman build -t "$n" -f "${img_file[$n]}" "${extra[@]}" "${img_ctx[$n]}")
-      if [ -n "$list" ]; then printf '%s\t%s\n' "$n" "${img_file[$n]}"; continue; fi
       printf '+'; printf ' %q' "${cmd[@]}"; echo
-      [ -n "$dry" ] || "${cmd[@]}" || { echo "apod: rebuild: $n failed; not building the rest" >&2; exit 1; }
+      [ -n "$dry" ] || "${cmd[@]}" || { echo "apod: images: $n failed; not building the rest" >&2; exit 1; }
     done
     exit ;;
   resume)

@@ -1064,7 +1064,7 @@ class PresetTest(Launcher, unittest.TestCase):
 
 
 class RebuildTest(Launcher, unittest.TestCase):
-    """apod rebuild: podman build of `apod` and of images/Containerfile.NAME, args after -- as they are."""
+    """apod images: list, and rebuild: podman build of `apod` and of images/Containerfile.NAME, args after -- as they are."""
     LAYOUT = "xdg"
 
     @classmethod
@@ -1077,7 +1077,7 @@ class RebuildTest(Launcher, unittest.TestCase):
 
     def rebuild(self, *args, expect=0, extra_env=None):
         self.log.write_text("")
-        r = subprocess.run([APOD, "rebuild", *args], env={**self.env, **(extra_env or {})}, cwd=self.tmp,
+        r = subprocess.run([APOD, "images", "rebuild", *args], env={**self.env, **(extra_env or {})}, cwd=self.tmp,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True)
         self.assertEqual(r.returncode, expect, r.stderr)
         built = [b.split("\n") for b in self.log.read_text().split("\n--end--\n") if b.strip()]
@@ -1103,17 +1103,32 @@ class RebuildTest(Launcher, unittest.TestCase):
                                        "--no-cache", "--pull=newer", str(self.P.images)])
 
     def test_list_and_dry_run_build_nothing(self):
-        r, built = self.rebuild("--list")
-        self.assertEqual(built, [])
-        self.assertEqual([l.split("\t")[0] for l in r.stdout.splitlines()], ["apod", "go", "zig"])
+        self.log.write_text("")
+        for args in (["images"], ["images", "list"]):
+            r = subprocess.run([APOD, *args], env=self.env, cwd=self.tmp, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual([l.split()[0] for l in r.stdout.splitlines()], ["apod", "go", "zig"])
+        self.assertEqual(self.log.read_text(), "")
         r, built = self.rebuild("--dry-run", "go")
         self.assertEqual(built, [])
+        self.assertTrue(r.stdout.startswith("apod: rebuilding 1 image(s), in this order:\n  go "), r.stdout)
         self.assertIn("podman build -t go -f", r.stdout)
+
+    def test_the_images_are_listed_before_the_first_build(self):
+        r, _ = self.rebuild()
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[0], "apod: rebuilding 3 image(s), in this order:")
+        self.assertEqual([l.split()[0] for l in lines[1:4]], ["apod", "go", "zig"])
+        self.assertTrue(lines[4].startswith("+ podman build -t apod "), lines[4])
+
+    def test_list_takes_no_podman_arguments(self):
+        r = subprocess.run([APOD, "images", "list", "--dry-run"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
 
     def test_stops_at_the_first_failure(self):
         r, built = self.rebuild(expect=1, extra_env={"STUB_FAIL_BUILD": "go"})
         self.assertEqual([b[0] for b in built], ["apod", "go"])
-        self.assertIn("go failed; not building the rest", r.stderr)
+        self.assertIn("images: go failed; not building the rest", r.stderr)
 
     def test_a_user_apod_image_is_refused(self):
         f = self.P.images / "Containerfile.apod"

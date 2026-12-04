@@ -60,7 +60,7 @@ On the host: rootless podman, bash, git, jq, Python 3.11 or later (apod reads pr
 
 ```sh
 git clone https://github.com/fryorcraken/apod   # or: rad clone rad:z2CjA38QDC7c5tgBkPV23UippSCjK
-podman build -t apod ./apod                     # the pods' image (later: apod rebuild)
+podman build -t apod ./apod                     # the pods' image (later: apod images rebuild)
 ln -s "$PWD/apod/apod" ~/.local/bin/apod
 ```
 
