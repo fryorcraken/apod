@@ -148,7 +148,7 @@ class Layout:
             self.presets = None  # presets are the new layout's only
             self.images = r / "images"
             self.guarded = [("apod's folder", r)]
-            self._names = lambda: [d.name for d in sorted(r.iterdir()) if d.is_dir()] if r.is_dir() else []
+            self._names = lambda: [d.name for d in sorted(r.iterdir()) if d.is_dir() and d.name != "images"] if r.is_dir() else []
             self._profile = lambda n, pid: {
                 "dir": r / n, "file": r / n / "profile.toml", "home": r / n / "home",
                 "google_credentials": r / n / "google-credentials.json",

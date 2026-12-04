@@ -21,4 +21,5 @@ RUN npm install -g @opencode/cli && npm cache clean --force
 # Binaries live in the image; update by rebuilding.
 ENV DISABLE_AUTOUPDATER=1
 
+USER agent
 WORKDIR /home/agent

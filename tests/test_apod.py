@@ -1096,6 +1096,8 @@ class RebuildTest(Launcher, unittest.TestCase):
         r, _ = self.rebuild("nope", expect=2)
         self.assertIn("no image nope (known: apod go zig)", r.stderr)
         self.rebuild("--system", "--user", expect=2)
+        self.assertIn("go is a user image: it doesn't fit --system", self.rebuild("--system", "go", expect=2)[0].stderr)
+        self.rebuild("--user", "apod", expect=2)
 
     def test_args_after_dashes_go_to_podman(self):
         _, built = self.rebuild("go", "--", "--no-cache", "--pull=newer")
