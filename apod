@@ -32,7 +32,7 @@ read_session() {
 
 usage() {
   echo "usage: apod <profile> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]" >&2
-  echo "       apod new [profile] | migrate [profile|--all] | migrate --layout [profile] | resume [--list|--latest|--claude] [launch options] [dir] | history | ps | profiles | presets | images [list|rebuild [--dry-run]] [--system|--user] [IMAGE...] [-- podman build args...] | token <profile> [--rm] | google-auth <profile>" >&2
+  echo "       apod new [profile] | migrate [profile|--all] | migrate --layout [profile] | resume [--list|--latest|--claude] [launch options] [dir] | resume --done [dir] | history | ps | profiles | presets | images [list|rebuild [--dry-run]] [--system|--user] [IMAGE...] [-- podman build args...] | token <profile> [--rm] | google-auth <profile>" >&2
   echo "       apod broker [ui]|log [-f] [-n N]|pending|allow ID [--session|--profile]|deny ID|sessions|roles|grants|scopes [KIND]|keys|restart|stop" >&2
   echo "       apod selinux [install|remove|status]" >&2
   exit 2
@@ -248,16 +248,17 @@ case ${1:-} in
   resume)
     # Resume a stopped session started in a folder (a Claude or opencode one launched by apod,
     # with a saved conversation), with the same agent, profile and options. In a herdr pane that
-    # launched one of them, resume that one; otherwise list them and ask, the latest launch's
-    # profile's first, so that the default doesn't switch profile. --list always asks, --latest
-    # takes the first, --claude opens Claude's own picker for the latest Claude launch's profile.
+    # launched one of them, resume that one; if there's only one, that one; otherwise list them,
+    # the last changed first, and ask. --list always asks, --latest takes the first, --claude
+    # opens Claude's own picker for the latest Claude launch's profile. --done marks sessions done:
+    # not offered again until launched again (their transcripts stay).
     # Launch options (all but -a: the session keeps its agent) go after the recorded ones (see merge).
     # The relaunch records them, so the next resume keeps them.
     shift; mode=ask; dir=; more=()
-    rusage() { echo "usage: apod resume [--list|--latest|--claude] [launch options] [dir]" >&2; exit 2; }
+    rusage() { echo "usage: apod resume [--list|--latest|--claude] [launch options] [dir] | --done [dir]" >&2; exit 2; }
     while [ $# -gt 0 ]; do
       case $1 in
-        --list) mode=list ;; --latest) mode=latest ;; --claude) mode=claude ;;
+        --list) mode=list ;; --latest) mode=latest ;; --claude) mode=claude ;; --done) mode=done ;;
         -p|--preset|-i|--image|-c|--connectors|-m|--ro|--rw|--role|--persona|--gh-user|--scope)
           [ $# -ge 2 ] || rusage; more+=("$1" "$2"); shift ;;
         --no-broker) more+=("$1") ;;
@@ -267,6 +268,7 @@ case ${1:-} in
       esac
       shift
     done
+    [ "$mode" != done ] || [ ${#more[@]} -eq 0 ] || rusage
     # The relaunch's options, in ropts: the recorded ones (opts), then the given ones (more), as if typed
     # after them: --scope, --ro, --rw, -p and -c add, --role, -i and --gh-user replace. Recorded ones
     # that a given one makes pointless are left out, so that the history doesn't grow with each
@@ -331,6 +333,13 @@ case ${1:-} in
     dir=$(realpath "${dir:-$PWD}")
     load_paths; hist=$(P .history)
     [ -f "$hist" ] || { echo "apod: no launches recorded yet" >&2; exit 2; }
+    # Sessions marked done (apod resume --done), one "<time> <session id>" per line: not offered
+    # unless launched again since.
+    donef=$(dirname "$hist")/resume-done
+    declare -A marked=()
+    if [ -f "$donef" ]; then
+      while read -r t s _; do [[ $t =~ ^[0-9]+$ ]] && [ -n "$s" ] && marked[$s]=$t; done < "$donef"
+    fi
     launches=(); mapfile -t launches < <(jq -c --arg d "$dir" 'select(.project == $d)' "$hist" | tac)
     if [ "$mode" = claude ]; then
       for line in ${launches[@]+"${launches[@]}"}; do
@@ -350,7 +359,7 @@ case ${1:-} in
     done < <(podman ps --filter label=apod.session --format json |
       jq -r '.[].Labels | [.["apod.session"] // "", .["apod.worklog"] // ""] | @tsv')
     # An opencode session, from opencode's database in the profile's home: prints "<last change,
-    # MM-DD HH:MM>\t<its title, else its first prompt>" if it has a conversation; exits 1 if it has
+    # seconds>\t<last change, MM-DD HH:MM>\t<its title, else its first prompt>" if it has a conversation; exits 1 if it has
     # none, 3 if the database can't be read.
     oc_session() {
       python3 -I - "$1" "$2" <<'EOF'
@@ -385,15 +394,17 @@ for kind, data in msgs if not title else ():
         title = lines[0]
         break
 try:
-    when = time.strftime("%m-%d %H:%M", time.localtime(int(row[1]) // 1000))
+    secs = int(row[1]) // 1000
+    when = time.strftime("%m-%d %H:%M", time.localtime(secs))
 except (OverflowError, OSError, ValueError):  # a time out of range: a row apod can't read
     sys.exit(3)
-print(f"{when}\t{' '.join(title.split())}")
+print(f"{secs}\t{when}\t{' '.join(title.split())}")
 EOF
     }
-    # The sessions launched here, newest first: those with an id that aren't running and have a
-    # saved conversation. latest: the newest launch here; why: why it isn't listed, if it isn't.
-    sids=(); lines=(); labels=(); panes=(); profs=(); latest= lprof= why=
+    # The sessions launched here, newest launch first: those with an id that aren't running, nor
+    # marked done since, and have a saved conversation; changed: when each last changed (seconds).
+    # latest: the newest launch here; why: why it isn't listed, if it isn't.
+    sids=(); lines=(); labels=(); panes=(); profs=(); changed=(); latest= lprof= why=
     declare -A seen=() homes=() unread=()
     skip() { [ -z "$first" ] || why=$1; }  # for the latest launch, why it isn't listed
     while IFS=$'\t' read -r p h; do homes[$p]=$h; done < <(P '.all_profiles | to_entries[] | [.key, .value.home] | @tsv')
@@ -410,6 +421,9 @@ EOF
       [ -z "${seen[$sid]+x}" ] || continue
       seen[$sid]=1
       if grep -qxF -- "$sid" <<< "$running"; then skip "it is still running"; continue; fi
+      if [ -n "${marked[$sid]:-}" ] && [ "${marked[$sid]}" -ge "$(jq -r '.ts' <<< "$line")" ]; then
+        skip "it was marked done"; continue
+      fi
       home=; [ -z "${opts[0]:-}" ] || home=${homes[${opts[0]}]:-}
       if [ -z "$home" ]; then skip "its profile is gone"; continue; fi
       case $agent in
@@ -430,40 +444,56 @@ EOF
           # Label: the /rename title if any, else the first prompt, else the first command.
           title=$(jq -Rr 'fromjson? | select(.type == "custom-title") | .customTitle' "$tr" 2>/dev/null | tail -n1) || true
           title=${title:-${prompt:-$command}}
-          when=$(date -r "$tr" '+%m-%d %H:%M') ;;
+          when=$(date -r "$tr" '+%m-%d %H:%M'); secs=$(date -r "$tr" +%s) ;;
         opencode)
           ocdb=$home/.local/share/opencode/opencode.db
           rc=0; info=$(oc_session "$ocdb" "$sid") || rc=$?
           if [ "$rc" = 3 ]; then unread[$ocdb]=1; skip "opencode's database couldn't be read"; continue; fi
           if [ "$rc" != 0 ]; then skip "it has no conversation"; continue; fi
-          title=${info#*$'\t'}; when=${info%%$'\t'*} ;;
+          secs=${info%%$'\t'*}; info=${info#*$'\t'}; title=${info#*$'\t'}; when=${info%%$'\t'*} ;;
         *) skip "apod can't resume $agent"; continue ;;
       esac
-      sids+=("$sid"); lines+=("$line"); panes+=("$(jq -r '.pane // empty' <<< "$line")"); profs+=("${opts[0]}")
+      sids+=("$sid"); lines+=("$line"); panes+=("$(jq -r '.pane // empty' <<< "$line")"); profs+=("${opts[0]}"); changed+=("$secs")
       labels+=("$when  ${opts[0]}  $(printf '%-8s' "$agent")  ${title:0:70}")
     done
     for db in "${!unread[@]}"; do echo "apod: couldn't read opencode's sessions in $db: they aren't listed" >&2; done
     [ -z "$why" ] || echo "apod: the latest launch here ($latest) isn't listed: $why" >&2
     [ ${#sids[@]} -gt 0 ] || { echo "apod: nothing to resume in $dir (no stopped Claude or opencode session there with a saved conversation)" >&2; exit 2; }
-    # This tab's newest session (before the reordering below, which would put an older one of the
-    # latest launch's profile first).
+    # This tab's newest launch (before the reordering below, by last change).
     hi=
     if [ "$mode" = ask ] && [ -n "$here_pane" ]; then
       for i in "${!panes[@]}"; do [ "${panes[$i]}" != "$here_pane" ] || { hi=$i; break; }; done
     fi
-    # The latest launch's profile first, so that the default keeps it.
+    # The last changed first; launch order between those changed at the same time.
     order=()
-    for i in "${!sids[@]}"; do [ "${profs[$i]}" != "$lprof" ] || order+=("$i"); done
-    for i in "${!sids[@]}"; do [ "${profs[$i]}" = "$lprof" ] || order+=("$i"); done
+    mapfile -t order < <(for i in "${!sids[@]}"; do printf '%s\t%s\n' "${changed[$i]}" "$i"; done | sort -s -t $'\t' -k1,1nr | cut -f2)
     for v in sids lines labels panes profs; do
       declare -n arr=$v; tmp=(); for i in "${order[@]}"; do tmp+=("${arr[$i]}"); done; arr=("${tmp[@]}"); unset -n arr
     done
+    if [ "$mode" = done ]; then
+      for i in "${!labels[@]}"; do printf '%2d) %s\n' "$((i + 1))" "${labels[$i]}" >&2; done
+      read -rp "Mark which as done (not offered again; transcripts kept)? [numbers, none to cancel] " ns < /dev/tty
+      marks=()
+      for n in $ns; do
+        [[ $n =~ ^[1-9][0-9]*$ ]] && [ "$n" -le ${#sids[@]} ] || { echo "apod: no such choice: $n" >&2; exit 2; }
+        marks+=("$n")
+      done
+      t=$(date +%s)
+      for n in ${marks[@]+"${marks[@]}"}; do
+        echo "$t ${sids[$((n - 1))]}" >> "$donef" || { echo "apod: couldn't record it in $donef" >&2; exit 1; }
+        echo "apod: done: ${labels[$((n - 1))]}" >&2
+      done
+      exit
+    fi
     n=
     if [ "$mode" = latest ]; then n=1
     elif [ -n "$hi" ]; then
       for i in "${!order[@]}"; do
         if [ "${order[$i]}" = "$hi" ]; then n=$((i + 1)); echo "apod: this tab ($here_pane) launched it (apod resume --list to choose another)" >&2; break; fi
       done
+    fi
+    if [ -z "$n" ] && [ "$mode" = ask ] && [ ${#sids[@]} -eq 1 ]; then
+      n=1; echo "apod: the only session to resume here (apod resume --list to be asked)" >&2
     fi
     if [ -z "$n" ]; then
       for i in "${!labels[@]}"; do printf '%2d) %s\n' "$((i + 1))" "${labels[$i]}" >&2; done

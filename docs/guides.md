@@ -1333,15 +1333,22 @@ first.
 prompt or an answer: one with only slash commands has none), and relaunches each with its own
 agent, profile and options (`-- --resume ID` for Claude, `-a opencode -- --session ID` for
 opencode). The list says each one's agent and profile, and its title (Claude's `/rename`, or
-opencode's), else its first prompt. The latest launch's profile's sessions come first, so the
-default doesn't switch profile; if the default is another profile's, the question says so. If
+opencode's), else its first prompt, the last changed first; if the default is another profile's
+than the latest launch's, the question says so. If
 the latest launch in the folder isn't listed, resume says why (a bash shell, a `--continue` or
-an opencode subcommand such as `run` records no session; or it's still running, or has no
-conversation). If the current tab launched one of them, it resumes that one; otherwise it lists
-them and asks. The tab id is the first set
-variable among `$APOD_PANE_ENV` (default `HERDR_PANE_ID HC_SCOPE`). `--list` always asks,
+an opencode subcommand such as `run` records no session; or it's still running, has no
+conversation, or was marked done). If the current tab launched one of them, it resumes that one;
+if there's only one, that one; otherwise it lists them and asks. The tab id is the first set
+variable among `$APOD_PANE_ENV` (default `HERDR_PANE_ID HC_SCOPE`); a tab whose id changed since
+(a restart that gives tabs new ids) isn't recognised. `--list` always asks,
 `--latest` takes the first in the list, and `--claude` opens Claude's own picker for the latest
 Claude launch's profile.
+
+`apod resume --done` lists the same sessions and marks those you choose done (in
+`resume-done`, next to `history.jsonl`): resume doesn't offer them again, unless one is launched
+again later. Their transcripts and work logs stay, for reports. Sessions of a folder that's gone
+(a removed worktree) aren't offered either, as resume lists a folder's own; they come back if a
+folder is made again at the same path.
 
 opencode keeps its sessions in a database in the profile's home
 (`.local/share/opencode/opencode.db`), which resume reads (Python's `sqlite3`); opencode launches
@@ -1396,8 +1403,9 @@ in its panes:
   device of yours. `APOD_HERDR=0` turns it off.
 - **Recovery after a herdr restart or crash.** herdr restores container panes as plain shells in
   the right folder. Run `apod resume` there: apod recorded the tab each session was launched from
-  (`HERDR_PANE_ID`, or `HC_SCOPE`, which survives a herdr server restart), so it goes straight back
-  to that tab's session.
+  (`HERDR_PANE_ID`, or `HC_SCOPE`), so it goes straight back to that tab's session while the tab
+  keeps its id; otherwise it takes the folder's only session, or lists them, the last changed
+  first.
 - **Resume after a terminal restart (OSC 7577).** In a terminal that implements the
   [Program Resume Protocol](https://www.superlogical.com/rex/docs/build/program-resume) (it puts a
   token in `OSC7577_TOKEN`, as Rex does), a Claude launch tells the terminal how to bring it back:

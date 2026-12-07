@@ -1227,6 +1227,7 @@ class ResumeTest(Launcher, unittest.TestCase):
 
     def setUp(self):
         self.P.history.unlink(missing_ok=True)
+        (self.P.history.parent / "resume-done").unlink(missing_ok=True)
 
     def resume(self, *args, expect=0, extra_env=None):
         """Run apod resume; returns (podman argv, stderr). A new session: no terminal to ask in."""
@@ -1470,28 +1471,103 @@ class ResumeTest(Launcher, unittest.TestCase):
         self.assertNotIn("Traceback", err)
         Path(self.P.profile("bot")["home"], ".local/share/opencode/opencode.db").unlink()
 
-    def test_the_latest_launch_s_profile_first(self):
-        """The latest launch's profile's sessions come first, even when another profile's is newer;
-        a latest launch that recorded no session is said."""
+    def entries(self, *rows):
+        """History rows (ts, profile, agent, session, pane), in the project."""
         proj = os.path.realpath(self.proj)
         def entry(ts, profile, agent, session, pane=None):
             return json.dumps({"ts": ts, "profile": profile, "agent": agent, "project": proj, "session": session,
                                "worklog": "w", "pane": pane, "opts": [profile] + (["-a", agent] if agent != "claude" else [])})
+        self.P.history.parent.mkdir(parents=True, exist_ok=True)
+        self.P.history.write_text("".join(entry(*e) + "\n" for e in rows))
+
+    def changed_at(self, profile, sid, secs):
+        t = Path(self.P.profile(profile)["home"]) / ".claude/projects/-proj" / f"{sid}.jsonl"
+        os.utime(t, (secs, secs))
+
+    def test_the_last_changed_first(self):
+        """Listed by last change, not by launch nor profile; a latest launch that recorded no
+        session is said; the tab's own newest launch goes first."""
         a, b = "00000000-0000-4000-8000-0000000000aa", "00000000-0000-4000-8000-0000000000bb"
         self.transcript("conn", a, ("the conn one",))
         self.transcript("bot", b, ("the bot one",))
-        self.P.history.parent.mkdir(parents=True, exist_ok=True)
-        self.P.history.write_text("".join(entry(*e) + "\n" for e in
-                                          ((100, "conn", "claude", a, "HERDR_PANE_ID:p1"), (200, "bot", "claude", b, "HERDR_PANE_ID:p1"),
-                                           (300, "conn", "bash", None))))
+        self.changed_at("conn", a, 2_000_000_000)
+        self.changed_at("bot", b, 1_900_000_000)
+        # b launched last, and in the latest launch's profile; a changed last.
+        self.entries((100, "conn", "claude", a, "HERDR_PANE_ID:p1"), (200, "bot", "claude", b, "HERDR_PANE_ID:p1"),
+                     (300, "bot", "bash", None))
         argv, err = self.resume("--latest", str(self.proj))
         self.assertEqual(argv[argv.index("--resume") + 1], a)
         self.assertIn("conn  claude    the conn one\n", err)
-        self.assertRegex(err, r"the latest launch here \(bash, [^)]*, profile conn\) isn't listed: it recorded no session")
-        # The tab's own newest session, not the latest launch's profile's.
+        self.assertRegex(err, r"the latest launch here \(bash, [^)]*, profile bot\) isn't listed: it recorded no session")
+        self.changed_at("bot", b, 2_100_000_000)
+        argv, _ = self.resume("--latest", str(self.proj))
+        self.assertEqual(argv[argv.index("--resume") + 1], b)
+        # The tab's own newest launch, not the last changed (the history as before the relaunches).
+        self.changed_at("conn", a, 2_200_000_000)
+        self.entries((100, "conn", "claude", a, "HERDR_PANE_ID:p1"), (200, "bot", "claude", b, "HERDR_PANE_ID:p1"))
         argv, err = self.resume(str(self.proj), extra_env={"HERDR_PANE_ID": "p1"})
         self.assertEqual(argv[argv.index("--resume") + 1], b)
         self.assertIn("this tab (HERDR_PANE_ID:p1) launched it", err)
+
+    def test_the_only_one(self):
+        """One session to resume, launched from another tab: resumed without asking."""
+        self.launched(pane="p1")
+        argv, err = self.resume(str(self.proj), extra_env={"HERDR_PANE_ID": "p2"})
+        self.assertEqual(argv[argv.index("--resume") + 1], self.SID)
+        self.assertIn("apod: the only session to resume here", err)
+
+    def test_marked_done(self):
+        """A session marked done isn't offered, until it's launched again; its transcript stays."""
+        a, b = "00000000-0000-4000-8000-0000000000aa", "00000000-0000-4000-8000-0000000000bb"
+        self.transcript("bot", a, ("the first one",))
+        self.transcript("bot", b, ("the second one",))
+        self.changed_at("bot", a, 2_000_000_000)
+        self.changed_at("bot", b, 1_900_000_000)
+        self.entries((100, "bot", "claude", b), (200, "bot", "claude", a))
+        done = self.P.history.parent / "resume-done"
+        done.write_text(f"50 {b}\n250 {a}\n")  # b, marked before its launch, stays
+        argv, err = self.resume(str(self.proj))
+        self.assertEqual(argv[argv.index("--resume") + 1], b)
+        self.assertIn("isn't listed: it was marked done", err)
+        done.write_text(f"250 {a}\n250 {b}\n")
+        self.entries((100, "bot", "claude", b), (200, "bot", "claude", a))  # (not the relaunch)
+        _, err = self.resume(str(self.proj), expect=2)
+        self.assertIn("apod: nothing to resume in", err)
+        self.entries((100, "bot", "claude", b), (200, "bot", "claude", a), (300, "bot", "claude", a))
+        argv, _ = self.resume(str(self.proj))
+        self.assertEqual(argv[argv.index("--resume") + 1], a)
+        _, err = self.resume("--done", "--role", "dev", str(self.proj), expect=2)
+        self.assertIn("usage: apod resume", err)
+
+    def test_mark_done(self):
+        """apod resume --done lists the sessions, and marks those chosen, in its terminal."""
+        import fcntl
+        import pty
+        import termios
+        a, b = "00000000-0000-4000-8000-0000000000aa", "00000000-0000-4000-8000-0000000000bb"
+        self.transcript("bot", a, ("the first one",))
+        self.transcript("bot", b, ("the second one",))
+        self.changed_at("bot", a, 2_000_000_000)
+        self.changed_at("bot", b, 1_900_000_000)
+        self.entries((100, "bot", "claude", b), (200, "bot", "claude", a))
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+
+        def ctty():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        os.write(master, b"1\n")  # the first listed: a, the last changed
+        p = subprocess.Popen([APOD, "resume", "--done", str(self.proj)], env=self.env, cwd=self.tmp, stdin=slave,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=ctty)
+        os.close(slave)
+        _, err = p.communicate(timeout=120)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn(" 1) ", err)
+        self.assertIn("apod: done: ", err)
+        self.assertIn("the first one", err)
+        self.assertRegex((self.P.history.parent / "resume-done").read_text(), rf"^\d+ {a}\n$")
+        argv, err = self.resume(str(self.proj))
+        self.assertEqual(argv[argv.index("--resume") + 1], b)
 
     def test_a_session_name(self):
         """-n names a Claude session (claude --name). opencode can't name one from its command line:

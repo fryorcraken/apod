@@ -131,9 +131,10 @@ case ${words[2]} in
   migrate)  _arguments '1: :(migrate)' '2:profile:{_apod_profiles; compadd -- --all --layout}' \
               '3:profile or option:{[[ $words[3] == --layout ]] && _path_files -W "${APOD_ROOT:-$HOME/.agent-pod}" -/; compadd -- --yes}' \
               '4:option:(--yes)'; return ;;
-  resume)   _arguments '1: :(resume)' '(--latest --claude)--list[always list and ask]' \
-              '(--list --claude)--latest[resume the first listed without asking]' \
-              '(--list --latest)--claude[use Claude'"'"'s own session picker]' '2:folder:_directories' \
+  resume)   _arguments '1: :(resume)' '(--latest --claude --done)--list[always list and ask]' \
+              '(--list --claude --done)--latest[resume the first listed without asking]' \
+              '(--list --latest --done)--claude[use Claude'"'"'s own session picker]' \
+              '(--list --latest --claude)--done[mark sessions done: not offered again]' '2:folder:_directories' \
               ${${launchopts:#-a\[*}:#\(-n --name\)*}; return ;;
   profiles|presets|history|ps) return ;;
   selinux)  _arguments '1: :(selinux)' '2:action:(install remove status)'; return ;;
