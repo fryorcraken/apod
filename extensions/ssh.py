@@ -374,7 +374,35 @@ def _ssh_covers(p, v):
     return fnmatch.fnmatchcase(name, p) and user == config_user(name)
 
 
-scope_kind("ssh", provider="ssh", covers=_ssh_covers,
+_GLOB = "*?[]!"
+_HOST = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-:%" + _GLOB)  # an IPv6
+# address has ":"s, and maybe a zone (%eth0). A user name may have more (me@corp.com, DOMAIN\me,
+# git+x): only what can't be one is refused.
+_NOT_USER = set(" \t,/:;")
+_KEY = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=:")  # key:SHA256:BASE64
+
+
+def _ssh_value(v):
+    """ssh:HOST, ssh:USER@HOST or ssh:[USER@]key:SHA256:... as written. Raises BrokerError for a
+    character no host name has, such as a stray ',', a space or a '/'."""
+    v = v.strip()
+    user, at, name = v.rpartition("@")
+    key = name.lower().startswith("key:")
+    parts = [(name, lambda c: c in _KEY, "key fingerprint") if key else (name, lambda c: c in _HOST, "host name")]
+    if at:
+        parts.insert(0, (user, lambda c: c not in _NOT_USER and c.isprintable(), "user name"))
+    for part, ok, what in parts:
+        if not part:
+            raise BrokerError(f"{v!r} isn't HOST or USER@HOST: no {what}")
+        bad = next((c for c in part if not ok(c)), None)
+        if bad:
+            raise BrokerError(f"{v!r} isn't HOST or USER@HOST: {bad!r} can't be in a {what}")
+    if not key and name.endswith(":") and not name.endswith("::"):
+        raise BrokerError(f"{v!r} isn't HOST or USER@HOST: a stray ':' after the host name?")
+    return v
+
+
+scope_kind("ssh", provider="ssh", parse=_ssh_value, covers=_ssh_covers,
            actions=["ssh:connect", "ssh:login"],  # in scope: connect to it and log in; no levels
            former_levels=["connect", "login"],  # ssh:HOST:login, as profiles and approvals wrote it
            grant=lambda v: ("ssh", v[1:] if v.startswith("@") else v),  # a connection: that host, as its configured user

@@ -261,7 +261,16 @@ def project_rids(cfg, reg):
     return list(dict.fromkeys(m.group(1) for m in (RAD_URL.match(u) for u in reg.get("remotes", [])) if m))
 
 
-scope_kind("rad", provider="rad", remote=lambda u: (RAD_URL.match(u) or [None, None])[1],
+def _rid_value(v):
+    """rad:RID as written: a Radicle repository id, z and base58 (or a shell-style pattern)."""
+    v = v.strip()
+    if not re.fullmatch(r"[z*?\[][1-9A-HJ-NP-Za-km-z*?\[\]!]*", v):
+        raise BrokerError(f"{v!r} isn't a Radicle repository id (RID: z and base58, as rad . shows it, "
+                          f"without rad://)")
+    return v
+
+
+scope_kind("rad", provider="rad", parse=_rid_value, remote=lambda u: (RAD_URL.match(u) or [None, None])[1],
            levels=[("read", "fetch (any entry: it only reads into the pod's own clone)", ["rad:fetch"]),
                    ("write", "push branches and patches, force pushes, sign commits",
                     ["rad:push branch", "rad:push patch", "rad:push force"]),

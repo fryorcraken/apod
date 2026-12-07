@@ -484,9 +484,11 @@ class BrokerTest(unittest.TestCase):
             shutil.rmtree(cls.rundir, ignore_errors=True)
 
     @classmethod
-    def register(cls, role, scope, user="agentbot", toml="", remotes=(), warnings=None, project=None, extra=(), new=False):
+    def register(cls, role, scope, user="agentbot", toml="", remotes=(), warnings=None, project=None, extra=(), new=False,
+                 fails=False):
         """Register a pod. The profile is in the old files (broker.toml, env), or with new=True in
-        one profile.toml; `toml` is its top-level keys and tables."""
+        one profile.toml; `toml` is its top-level keys and tables. fails=True: the registration
+        is refused, and this returns what the broker said."""
         pdir = cls.tmp / "profiles" / f"p{next(cls.n)}"
         pdir.mkdir(parents=True)
         if new:
@@ -506,6 +508,9 @@ class BrokerTest(unittest.TestCase):
             args += ["--remote", u]
         args += list(extra)
         r = subprocess.run([sys.executable, BROKER, *args], env=cls.env, capture_output=True, text=True)
+        if fails:
+            assert r.returncode != 0 and not r.stdout, (r.stdout, r.stderr)
+            return r.stderr
         assert r.returncode == 0, r.stderr
         if warnings is not None:
             warnings.append(r.stderr)
@@ -606,10 +611,8 @@ class BrokerTest(unittest.TestCase):
         r = self.gh("search", "issues", "--involves", "someone", sess=sess, expect=1)
         self.assertIn("gh-search:* (gh search across GitHub)", r.stderr)
         r = self.gh("search", "issues", "--involves", "someone", sess=sess, expect=1)
-        # A level on a kind without levels: the entry is dropped, with a warning.
-        w = []
-        self.register("reader", ["gh-search:acme:read"], warnings=w)
-        self.assertIn("gh-search has no level read (it has no levels)", w[0])
+        # A level on a kind without levels: refused.
+        self.assertIn("gh-search has no level read (it has no levels)", self.register("reader", ["gh-search:acme:read"], fails=True))
 
     def test_search_with_repo_or_owner(self):
         # --repo and --owner limit a search: in scope where a gh-search: entry says (an owner, a
@@ -1166,9 +1169,9 @@ class BrokerTest(unittest.TestCase):
         origin = "git@github.com:acme/widget.git"
         remotes = [origin, "https://github.com/octo/widget", "https://github.com/other/thing"]
         w = []
-        sess = self.register("dev", ["gh:acme:read", "gh:acme/secret:triage", "gh-project:acme/18:write", "gh:x/y:wrte"],
+        self.assertIn("gh has no level wrte", self.register("dev", ["gh:acme:read", "gh:x/y:wrte"], fails=True))
+        sess = self.register("dev", ["gh:acme:read", "gh:acme/secret:triage", "gh-project:acme/18:write"],
                              remotes=remotes, extra=["--origin", origin], warnings=w)
-        self.assertIn("gh has no level wrte", w[0])
         self.assertIn("github.com/other/thing isn't in scope", w[0])
         lv = self.levels(sess)
         self.assertEqual((lv["gh:acme/*"], lv["gh:acme/widget"], lv["gh:octo/widget"], lv["gh:acme/secret"]),
@@ -1404,6 +1407,75 @@ class BrokerTest(unittest.TestCase):
         p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                            env=dict(os.environ, **self.layout_env))
         self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_malformed_scope_entries(self):
+        """Each kind checks its values: an entry it can't mean (a stray ',' that zsh left) is
+        refused where the user wrote it (--scope, profile.toml, a preset), and left out, with a
+        warning, where the broker saved it (grants.json). A valid entry parses as before."""
+        code = textwrap.dedent(f"""\
+            import sys
+            sys.path.insert(0, {str(HERE / "broker")!r})
+            import core
+            core.load_extensions()
+            for e in ["gh:o/r:maintain,", "gh:o/r,", "gh:o/r:", "gh:o/r/x", "gh:o r", "gh-project:o/abc",
+                      "gh-owner:o/r", "ssh:host,", "ssh:a/b", "git-local:relative/path", "rad:rad://z2CjA",
+                      "gh-search:o,", "gh::", "gh:o/r:wrte", "gh:" + "o" * 40 + "/r"]:
+                try:
+                    core.parse_scope(e)
+                except core.UnknownKind:
+                    raise AssertionError(e)
+                except core.BrokerError:
+                    continue
+                raise AssertionError(e + " accepted")
+            ok = {{"gh:o/r": ("gh", "o/r", None), "gh:O/R.git": ("gh", "o/r", None), "gh:o": ("gh", "o/*", None),
+                  "gh::write": ("gh", "", "write"), "gh:acme/w[ia]*": ("gh", "acme/w[ia]*", None),
+                  "gh-search:*": ("gh-search", "*", None), "gh-owner:Acme": ("gh-owner", "acme", None),
+                  "gh-project:acme/18:write": ("gh-project", "acme/18", "write"),
+                  "ssh:root@nas": ("ssh", "root@nas", None), "ssh:host:login": ("ssh", "host", None),
+                  "ssh:fe80::1": ("ssh", "fe80::1", None), "ssh:fe80::1:connect": ("ssh", "fe80::1", None),
+                  "ssh:root@key:SHA256:a+b/c": ("ssh", "root@key:SHA256:a+b/c", None),
+                  "rad:z2CjA38QDC7c5tgBkPV23UippSCjK:write": ("rad", "z2CjA38QDC7c5tgBkPV23UippSCjK", "write"),
+                  "git-local:~/src": ("git-local", {str(Path.home() / "src")!r}, None)}}
+            for e, want in ok.items():
+                assert core.parse_scope(e) == want, (e, core.parse_scope(e))
+            try:
+                core.parse_scope("gh:o/r:maintain,")
+            except core.BrokerError as ex:
+                assert str(ex) == ("scope entry 'gh:o/r:maintain,': 'maintain,' isn't a level of gh "
+                                   "(read, triage, write, maintain): a stray ','?"), ex
+            """)
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                           env=dict(os.environ, **self.layout_env))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        # --scope: refused, and no session is left.
+        before = set(self.P.sessions_state.glob("*.json"))
+        err = self.register("dev", ["gh:acme/widget", "gh:marclawclaw/nanoclaw:maintain,"], fails=True)
+        self.assertIn("apod broker: scope entry 'gh:marclawclaw/nanoclaw:maintain,': 'maintain,' isn't a level of gh "
+                      "(read, triage, write, maintain): a stray ','?", err)
+        self.assertEqual(set(self.P.sessions_state.glob("*.json")), before)
+        # profile.toml, and a preset's entry: refused, naming the file.
+        err = self.register("", [], new=True, toml='scope = ["gh:acme/widget,"]\n', fails=True)
+        self.assertRegex(err, r"/p\d+/profile.toml: scope entry 'gh:acme/widget,': .*',' can't be")
+        err = self.register("", [], extra=["--scope-in", "/x/presets/web.toml", "ssh:host,"], fails=True)
+        self.assertIn("apod broker: /x/presets/web.toml: scope entry 'ssh:host,'", err)
+        # A kind no extension provides is still left out with a warning (test_extension_scope_kind).
+        # grants.json: the launch goes ahead without the entry, with a warning.
+        grants = self.P.grants
+        old = grants.read_text() if grants.exists() else None
+        self.addCleanup(lambda: grants.write_text(old) if old is not None else grants.unlink(missing_ok=True))
+        grants.write_text(json.dumps({"profiles": {"test": {"allow": [], "scope": [
+            "gh:acme/widget:maintain,", "gh:other/public:read"]}}}))
+        w = []
+        sess = self.register("dev", [], warnings=w)
+        self.assertIn("gh:other/public", sess["scope"])
+        self.assertNotIn("maintain,", " ".join(sess["scope"]))
+        self.assertIn(f"apod broker: ignoring saved entry in {grants} (approved for profile test): scope entry "
+                      "'gh:acme/widget:maintain,': 'maintain,' isn't a level of gh", w[0])
+        self.assertIn("(apod broker grants rm test gh:acme/widget:maintain, removes it)", w[0])
+        # check-scope (apod resume, apod new): a line for each malformed entry, by its index.
+        r = self.admin("check-scope", "gh:acme/widget", "gh:o/r,", "nope:x", "ssh:root@nas", "gh:o/r:maintain,")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([ln.split("\t")[0] for ln in r.stdout.splitlines()], ["1", "4"])
 
     def test_bind(self):
         """An action bound to some of a request's targets (a GraphQL field's) is checked against
@@ -2379,9 +2451,16 @@ class RuntimeTest(unittest.TestCase):
         # The runtime folder goes at logout: the session comes back from its state.
         self.broker(env, "stop")
         shutil.rmtree(self.tmp / "run/apod")
+        # Saved before the kinds checked their values: an entry no kind can mean is left out.
+        state = paths.Layout(env).sessions_state / f"{sess['id']}.json"
+        d = json.loads(state.read_text())
+        d["scope"]["gh"] = d["scope"].get("gh", []) + ["acme/widget", "acme/widget:maintain,"]
+        state.write_text(json.dumps(d))
         self.broker(env, "ensure")
         self.assertIn(sess["id"], self.broker(env, "sessions").stdout)
         self.assertEqual(unix_get(sock, "/whoami")[0], 200)
+        self.assertEqual(json.loads(state.read_text())["scope"]["gh"], d["scope"]["gh"][:-1])
+        self.assertIn("ignoring saved entry gh:acme/widget:maintain,", paths.Layout(env).daemon_log.read_text())
 
     def test_a_broker_without_its_runtime_folder_exits(self):
         # At logout the runtime folder goes, but a broker may live on: it exits, and the next one

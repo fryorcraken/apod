@@ -283,8 +283,12 @@ project entry, what the launch's checkout has of that kind; `KIND::LEVEL` sets i
 | `git-local:PATH`                                         | git-sign   | Signing in a repository with no GitHub or Radicle remote, by its folder.                                                                                                                                                                                                  |
 | `git-local`                                              | git-sign   | The project entry, in every pod: the project folder and the repositories under it, when it's a git repository.                                                                                                                                                            |
 
-Values take shell-style patterns, case-insensitive. Forks and repositories the session creates
-join the scope. `apod broker scopes` lists every kind, your extensions' included. Entries of a
+Values take shell-style patterns, case-insensitive. Each kind checks its values (`gh:` takes
+GitHub's characters only, `rad:` a RID, `ssh:` a host name, `git-local:` an absolute path, `~`
+expanded): an entry its kind can't mean, or with a level the kind doesn't have, stops the launch
+(exit status 2), naming the file it's in. One saved by an older version (in `grants.json`, or
+recorded for `apod resume`) is left out, with a warning, as is an entry of a kind no extension
+provides. Forks and repositories the session creates join the scope. `apod broker scopes` lists every kind, your extensions' included. Entries of a
 kind whose extension is off for the pod are dropped from its scope.
 
 **Levels.** Each includes the ones before it. `apod broker scopes KIND` prints the same, from the extensions
