@@ -794,8 +794,13 @@ follows every request with its decision.
 **The TUI.**
 
 - **View 1** lists waiting requests (with the seconds left) above recent ones, and the selected
-  request's actions, targets and reason below. `a` allows once, `s` for the session, `p` for the
-  profile, `d` denies.
+  request's actions, targets and reason below. The waiting ones stay at the top: each list scrolls
+  on its own, under its heading. `a` allows once, `s` for the session, `p` for the profile, `d`
+  denies; then the next waiting request is selected, so you can work down the list.
+- To decide several at once, mark them: Space marks the selected one (or unmarks it) and moves
+  down, `*` marks every waiting request (or, with some marked, none), Ctrl+click marks one in
+  terminals that pass it on. With requests marked, `a`, `s`, `p` and `d` decide them all, whichever
+  row is selected.
 - **View 2** lists sessions with their scope, each entry with its level, and grants; `x` removes
   one. **View 3** lists the approvals saved for profiles; `x` removes one.
 - Tab or `1`–`3` switch views, `q` quits. The mouse works: click a tab, a row, or a footer button
@@ -804,9 +809,9 @@ follows every request with its decision.
   again takes it back). `y` copies the selected request's details (OSC 52: kitty, foot, Ghostty,
   WezTerm, iTerm2, Alacritty, tmux with `set-clipboard on`; not VTE terminals such as GNOME
   Terminal).
-- On a new waiting request it jumps to it, rings the bell and asks the terminal for a desktop
-  notification: `OSC 9` for Ghostty, iTerm2 and WezTerm, `OSC 99` for kitty, `OSC 777` for foot,
-  rxvt and VTE terminals, else just the bell. Inside a multiplexer (herdr, tmux, screen, zellij)
+- On a new waiting request it jumps to it (unless a waiting one is selected already), rings the
+  bell and asks the terminal for a desktop notification: `OSC 9` for Ghostty, iTerm2 and WezTerm,
+  `OSC 99` for kitty, `OSC 777` for foot, rxvt and VTE terminals, else just the bell. Inside a multiplexer (herdr, tmux, screen, zellij)
   it rings only the bell: they pass the bell on, but keep notification sequences to themselves
   (herdr reads `OSC 9` as a progress report). `APOD_BROKER_NOTIFY` (`osc9`, `osc99`, `osc777`,
   `bell`, `none`) overrides the guess. Clicking the notification takes you to the TUI's tab or

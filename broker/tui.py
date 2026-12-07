@@ -117,26 +117,27 @@ def notify_terminal(style, title, body):
             pass
 
 
-def tui_rows(view, st):
-    """Rows of a view: (key, text, style, item); key None for headings (not selectable)."""
+def tui_sections(view, st, marked=()):
+    """A view's sections, each scrolled on its own under a heading that stays: [(heading, rows)];
+    a row is (key, text, style, item), key None if it can't be selected. A waiting request in
+    MARKED (ids) shows a *."""
     rows = []
     if st is None:
-        return rows
+        return [(None, rows)]
     names = {x["id"]: x.get("name") for x in st["sessions"]}
     who = lambda e: (names.get(e["session"]) or e.get("name") or e["profile"])[:24]
     if view == "requests":
-        pend = st["pending"]
-        rows.append((None, f"Waiting for approval ({len(pend)})", "head", None))
+        pend, recent = st["pending"], []
         for e in pend:
             left = max(0, int(e["ts"] + st["ask_timeout"] - now()))
-            rows.append((("ev", e["id"]), f"{e['id']:>5} {left:>3}s  {who(e):<24} {e['request']}", "pending", e))
+            mark = "*" if e["id"] in marked else " "
+            rows.append((("ev", e["id"]), f"{mark}{e['id']:>5} {left:>3}s  {who(e):<24} {e['request']}", "pending", e))
         if not pend:
-            rows.append((None, "      nothing waiting", "dim", None))
-        rows.append((None, "", "dim", None))
-        rows.append((None, "Recent requests", "head", None))
+            rows.append((None, "       nothing waiting", "dim", None))
         for e in reversed([e for e in st["events"] if e["decision"] != "pending"]):
-            rows.append((("ev", e["id"]), f"{e['id']:>5} {fmt_time(e['ts'])[6:]}  {who(e):<24} "
-                         f"{e['decision']:<17} {e['request']}", tui_style(e["decision"]), e))
+            recent.append((("ev", e["id"]), f" {e['id']:>5} {fmt_time(e['ts'])[6:]}  {who(e):<24} "
+                           f"{e['decision']:<17} {e['request']}", tui_style(e["decision"]), e))
+        return [(f"Waiting for approval ({len(pend)})", rows), ("Recent requests", recent)]
     elif view == "sessions":
         for s in st["sessions"]:
             login = ", ".join((s.get("accounts") or {}).values())
@@ -162,7 +163,7 @@ def tui_rows(view, st):
         if not rows:
             rows.append((None, "Nothing approved for a profile (\"for profile\" adds it here, for its later launches).",
                          "dim", None))
-    return rows
+    return [(None, rows)]
 
 
 def tui_style(decision):
@@ -226,13 +227,25 @@ def can_grant(e):
     return e["decision"].startswith(("rejected", "timed out", "denied by")) and bool(e["missing"] or e["out"] or e.get("raise"))
 
 
-def tui_buttons(view, item, mouse=True):
+def tui_buttons(view, item, mouse=True, marked=()):
     """The footer's buttons for a view and its selected row: [(key, label)]; each is clickable and
-    does what pressing its key does."""
+    does what pressing its key does. With requests marked (MARKED: their events), a, s, p and d
+    decide them all, whichever row is selected."""
     b = []
-    if view == "requests" and item:
+    if view == "requests" and marked:
+        n, profiles = len(marked), sorted({e["profile"] for e in marked})
+        b = [("a", f"Allow {n} once"), ("s", f"{n} for session"),
+             ("p", f"{n} for profile {profiles[0]}" if len(profiles) == 1 else f"{n} for their profiles"),
+             ("d", f"Deny {n}")]
+        if item and item["decision"] == "pending":
+            b.append((" ", "Unmark" if item["id"] in {e["id"] for e in marked} else "Mark"))
+        b.append(("*", "None"))
+        if item:
+            b.append(("y", "Copy"))
+    elif view == "requests" and item:
         if item["decision"] == "pending":
-            b = [("a", "Allow once"), ("s", "For session"), ("p", f"For profile {item['profile']}"), ("d", "Deny")]
+            b = [("a", "Allow once"), ("s", "For session"), ("p", f"For profile {item['profile']}"), ("d", "Deny"),
+                 (" ", "Mark"), ("*", "All")]
         elif can_grant(item):
             b = [("s", "Grant for session"), ("p", f"Grant for profile {item['profile']}")]
         b.append(("y", "Copy"))
@@ -241,6 +254,77 @@ def tui_buttons(view, item, mouse=True):
     elif view == "grants" and item:
         b = [("x", "Remove")]
     return b + [("m", "Select text" if mouse else "Mouse on"), ("\t", "Next view"), ("q", "Quit")]
+
+
+FOOTER_FIRST = "aspdqx *y\tm"  # which footer buttons stay when not all fit, the first first
+
+
+def footer_fit(buttons, width):
+    """The footer's buttons, [(key, text)], that fit in WIDTH (with a space after each): the
+    decisions first, then Quit, then the rest; in their order."""
+    keep, room = set(), width
+    for n in sorted(range(len(buttons)), key=lambda n: FOOTER_FIRST.index(buttons[n][0])):
+        if len(buttons[n][1]) + 1 <= room:
+            keep.add(n)
+            room -= len(buttons[n][1]) + 1
+    return [b for n, b in enumerate(buttons) if n in keep]
+
+
+def section_heights(sections, height):
+    """How many rows of each section show in HEIGHT lines, besides their headings and the blank
+    line between sections. Of two (waiting, recent), the first gets the room it needs up to half,
+    more if the second needs less; the first a line at least (for "nothing waiting")."""
+    room = height - sum(1 for head, _ in sections if head) - (len(sections) - 1)
+    if len(sections) == 1:
+        return [max(1, room)]
+    first = max(1, min(len(sections[0][1]), max(room // 2, room - len(sections[1][1]))))
+    return [first, max(0, room - first)]
+
+
+def tui_lines(sections, sel, tops, height):
+    """The list's HEIGHT lines at most, (key, text, style): each section's heading and the part of
+    it that shows, scrolled so the selected row (SEL) does. TOPS: each section's first row shown,
+    by its index, updated. Too short for both sections, a heading and a row each: the selected
+    row's section only; for its heading and a row: no heading."""
+    shown = list(enumerate(sections))
+    if len(shown) > 1 and height < 3 * len(shown) - 1:
+        shown = [x for x in shown if any(r[0] is not None and r[0] == sel for r in x[1][1])] or shown[:1]
+    if height < 2:
+        shown = [(n, (None, rows)) for n, (_, rows) in shown]
+    lines = []
+    for (n, (head, rows)), size in zip(shown, section_heights([x for _, x in shown], height)):
+        if lines:
+            lines.append((None, "", "dim"))
+        i = next((i for i, r in enumerate(rows) if r[0] is not None and r[0] == sel), None)
+        top = tops[n] = scroll(len(rows), i, tops.get(n, 0), size)
+        if head:
+            more = f"  · {top + 1}–{top + size} of {len(rows)}" if len(rows) > size else ""
+            lines.append((None, head + more, "head"))
+        lines += [r[:3] for r in rows[top:top + size]]
+    return lines[:height]
+
+
+def scroll(n, idx, top, height):
+    """The first of N rows to show, from TOP, so row IDX (None: no row in particular) shows in
+    HEIGHT."""
+    if idx is not None and idx < top:
+        top = idx
+    elif idx is not None and idx >= top + height:
+        top = idx - height + 1
+    return max(0, min(top, n - height))
+
+
+def next_waiting(waiting, current, decided):
+    """The request to select once DECIDED (ids) are decided: CURRENT if it is still waiting, else of
+    WAITING (ids, in the list's order) the first after it that is, else the nearest before it;
+    None if none is left, or CURRENT wasn't waiting (a recent request, granted: it stays)."""
+    if current not in waiting:
+        return None
+    if current not in decided:
+        return current
+    i = waiting.index(current)
+    left = [x for x in waiting[i + 1:] if x not in decided] + [x for x in reversed(waiting[:i]) if x not in decided]
+    return left[0] if left else None
 
 
 def run(scr):
@@ -265,7 +349,9 @@ def run(scr):
         styles.update(ok=curses.color_pair(1), bad=curses.color_pair(2),
                       pending=curses.color_pair(3) | curses.A_BOLD, grant=curses.color_pair(4),
                       head=curses.color_pair(4) | curses.A_BOLD)
-    view, sel, top, msg, msg_t, seen, st, err = "requests", None, 0, "", 0, None, None, None
+    view, sel, msg, msg_t, seen, st, err = "requests", None, "", 0, None, None, None
+    tops = {}  # each section's first row shown, by its index in the view
+    marked = set()  # waiting requests' ids, which a, s, p and d decide together
     notify = None if notify_style() == "none" else notify_style()
     poll = {"tui_notifies": True} if desktop_notifies(notify) else {}
     status = shows_status()
@@ -295,28 +381,31 @@ def run(scr):
                 curses.beep()
                 e = next(e for e in st["pending"] if e["id"] == min(pend_ids - seen))
                 notify_terminal(notify, f"apod broker: {e.get('name') or e['profile']} asks", e["request"])
-            if view == "requests":
+            # Not while a waiting request is selected: that would pull you off the one you're
+            # deciding (or working down the list).
+            if view == "requests" and not (sel and sel[0] == "ev" and sel[1] in seen & pend_ids):
                 sel = ("ev", min(pend_ids - seen))
         seen = pend_ids
+        marked &= pend_ids
         if status:
             # The broker gone: its requests are too, so no "needs you" for what was waiting.
             seq = status_seq(st["pending"] if st and not err else [])
             if seq != shown:
                 write_terminal(seq)
                 shown = seq
-        rows = tui_rows(view, st)
-        keys = [r[0] for r in rows if r[0] is not None]
+        sections = tui_sections(view, st, marked)
+        keys = [r[0] for _, rows in sections for r in rows if r[0] is not None]
         if sel not in keys:
             sel = keys[0] if keys else None
-        idx = next((i for i, r in enumerate(rows) if r[0] == sel), 0)
-        item = rows[idx][3] if rows and rows[idx][0] is not None else None
+        item = next((r[3] for _, rows in sections for r in rows if r[0] is not None and r[0] == sel), None)
 
         hits = []  # (y, x0, x1, what): what's under the mouse
         scr.erase()
         h, w = scr.getmaxyx()
         title = " apod broker "
         if st:
-            title += f"· {len(st['sessions'])} session(s) · {len(st['pending'])} waiting · requests wait {st['ask_timeout']}s "
+            title += f"· {len(st['sessions'])} session(s) · {len(st['pending'])} waiting " + \
+                (f"· {len(marked)} marked " if marked else "") + f"· requests wait {st['ask_timeout']}s "
         put(0, 0, title.ljust(w), curses.A_REVERSE)
         x = 1
         for i, v in enumerate(TUI_VIEWS):
@@ -331,12 +420,7 @@ def run(scr):
         # The detail pane gets at most half the room below the tabs, so the list always shows.
         detail = tui_detail(item, st, w, max(6, (h - 5) // 2)) if view == "requests" and item else []
         list_h = max(1, h - 5 - (len(detail) + 1 if detail else 0))
-        if idx < top:
-            top = idx
-        elif idx >= top + list_h:
-            top = idx - list_h + 1
-        top = max(0, min(top, max(0, len(rows) - list_h)))
-        for i, (key, text, style, _) in enumerate(rows[top:top + list_h]):
+        for i, (key, text, style) in enumerate(tui_lines(sections, sel, tops, list_h)):
             attr = styles.get(style, 0)
             if key is not None and key == sel:
                 attr |= curses.A_REVERSE
@@ -349,11 +433,11 @@ def run(scr):
             put(y - 1, 0, "─" * w, curses.A_DIM)
             for i, line in enumerate(detail):
                 put(y + i, 1, line, curses.A_BOLD if i == 0 else 0)
+        marked_evs = [e for e in st["pending"] if e["id"] in marked] if st else []
+        buttons = [(key, f" {({chr(9): 'Tab', ' ': 'Space'}).get(key, key)} {label} ")
+                   for key, label in tui_buttons(view, item, mouse, marked_evs)]
         x = 1
-        for key, label in tui_buttons(view, item, mouse):
-            text = f" {'Tab' if key == chr(9) else key} {label} "
-            if x + len(text) >= w:
-                break
+        for key, text in footer_fit(buttons, w - 2):
             put(h - 1, x, text, styles["button"] if key not in (chr(9), "q") else curses.A_DIM | curses.A_REVERSE)
             hits.append((h - 1, x, x + len(text), ("key", key)))
             x += len(text) + 1
@@ -376,10 +460,13 @@ def run(scr):
                 if what is None:
                     continue
                 if what[0] == "view":
-                    view, sel, top = what[1], None, 0
+                    view, sel, tops = what[1], None, {}
                     continue
                 if what[0] == "row":
                     sel = what[1]
+                    # Ctrl+click marks a waiting request, or unmarks it.
+                    if bstate & getattr(curses, "BUTTON_CTRL", 0) and sel[0] == "ev" and sel[1] in pend_ids:
+                        marked ^= {sel[1]}
                     continue
                 k = ord(what[1])
             else:
@@ -390,9 +477,9 @@ def run(scr):
                 return
             if ch == "\t" or k == curses.KEY_BTAB:
                 view = TUI_VIEWS[(TUI_VIEWS.index(view) + (1 if ch == "\t" else -1)) % len(TUI_VIEWS)]
-                sel, top = None, 0
+                sel, tops = None, {}
             elif ch in ("1", "2", "3"):
-                view, sel, top = TUI_VIEWS[int(ch) - 1], None, 0
+                view, sel, tops = TUI_VIEWS[int(ch) - 1], None, {}
             elif k in (curses.KEY_DOWN, ord("j"), curses.KEY_UP, ord("k"), curses.KEY_NPAGE, curses.KEY_PPAGE,
                        curses.KEY_HOME, curses.KEY_END, ord("g"), ord("G")) and keys:
                 i = keys.index(sel) if sel in keys else 0
@@ -409,11 +496,40 @@ def run(scr):
             elif view == "requests" and item and ch == "y":
                 os.write(1, copy_seq("\n".join(tui_detail_lines(item, st)) + "\n").encode())
                 msg, msg_t = f"copied #{item['id']} to the clipboard (if the terminal allows OSC 52)", now()
-            elif view == "requests" and item and ch and ch in "aspd":
+            elif view == "requests" and ch == " " and item and item["id"] in pend_ids:
+                marked ^= {item["id"]}
+                nxt = keys[min(keys.index(sel) + 1, len(keys) - 1)]
+                if nxt[1] in pend_ids:  # down to the next one waiting, to mark several in a row
+                    sel = nxt
+            elif view == "requests" and ch == "*" and pend_ids:
+                marked = set() if marked else set(pend_ids)
+            elif view == "requests" and ch and ch in "aspd" and (marked or item):
                 how = {"a": "once", "s": "session", "p": "profile", "d": "deny"}[ch]
-                ev = client("/decide", {"id": item["id"], "how": how})
-                msg = f"{'denied' if how == 'deny' else 'allowed ' + how}: {ev['request']}"
+                waiting = [k[1] for k in keys if k[1] in pend_ids]
+                ids = [i for i in waiting if i in marked] if marked else [item["id"]]
+                done, errors = [], []
+                for i in ids:
+                    try:
+                        done.append(client("/decide", {"id": i, "how": how}))
+                    except BrokerError as e:  # it timed out, or someone decided it, meanwhile
+                        errors.append(f"#{i}: {e}")
+                    except (OSError, ValueError) as e:  # the broker gone: the rest would fail too
+                        errors.append(f"#{i}: {e}; stopped there")
+                        break
+                verb = "denied" if how == "deny" else "allowed " + how
+                if len(ids) == 1:
+                    msg = f"{verb}: {done[0]['request']}" if done else errors[0].split(": ", 1)[1]
+                else:
+                    msg = f"{verb}: {len(done)} of {len(ids)} requests" + (f"; {'; '.join(errors)}" if errors else "")
                 msg_t = now()
+                decided = {e["id"] for e in done}
+                marked -= decided
+                # On to the next one waiting, so you can work down the list; with none left, or
+                # after a grant on a recent request, the decided one stays selected, to show how
+                # it went.
+                nxt = next_waiting(waiting, sel[1] if sel and sel[0] == "ev" else None, decided)
+                if nxt is not None:
+                    sel = ("ev", nxt)
             elif view == "sessions" and item and ch == "x" and "value" in item:
                 client("/scope/remove", item)
                 msg, msg_t = f"removed {item['value']} from session {item['session']}", now()

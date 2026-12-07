@@ -832,6 +832,60 @@ class BrokerTest(unittest.TestCase):
             with self.subTest(env=env), mock.patch.dict(os.environ, env, clear=True):
                 self.assertEqual(tui.shows_status(), want)
 
+    def test_tui_marks_and_moves_on(self):
+        """Marked requests show a * and their count in the footer's buttons; once the selected one
+        is decided, the selection goes on to the next one waiting, else back up the list. One not
+        decided (others were, marked) stays selected, and so does a recent one (granted)."""
+        tui = self.tui()
+        nxt = tui.next_waiting
+        self.assertEqual(nxt([1, 2, 3], 1, {1}), 2)
+        self.assertEqual(nxt([1, 2, 3], 3, {3}), 2)  # the last: the one above
+        self.assertEqual(nxt([1, 2, 3], 2, {1, 2}), 3)
+        self.assertEqual(nxt([1, 2, 3], 2, {2, 3}), 1)
+        self.assertEqual(nxt([1, 2, 3], 2, {1}), 2)  # not decided: it stays
+        self.assertIsNone(nxt([1, 2, 3], 9, {9}))  # a recent one: it stays
+        self.assertIsNone(nxt([1], 1, {1}))
+        ev = lambda i, prof="p1": {"id": i, "session": "s", "profile": prof, "request": f"gh r{i}", "ts": time.time(),
+                                   "decision": "pending"}
+        st = {"sessions": [], "pending": [ev(1), ev(2)], "events": [], "ask_timeout": 90}
+        rows = [r[1] for r in tui.tui_sections("requests", st, {2})[0][1]]
+        self.assertTrue(rows[0].startswith("     1 ") and rows[1].startswith("*    2 "), rows)
+        b = dict(tui.tui_buttons("requests", ev(1), marked=[ev(2)]))
+        self.assertEqual((b["a"], b["p"], b[" "]), ("Allow 1 once", "1 for profile p1", "Mark"))
+        self.assertNotIn(" ", dict(tui.tui_buttons("requests", dict(ev(9), decision="denied"), marked=[ev(2)])))
+        b = dict(tui.tui_buttons("requests", ev(2), marked=[ev(1), ev(2, "p2")]))
+        self.assertEqual((b["d"], b["p"], b[" "], b["*"]), ("Deny 2", "2 for their profiles", "Unmark", "None"))
+        self.assertEqual(dict(tui.tui_buttons("requests", ev(1)))["*"], "All")
+        # A narrow footer keeps the decisions and Quit, in their order.
+        buttons = [(k, f" {k} {label} ") for k, label in tui.tui_buttons("requests", ev(1))]
+        self.assertEqual([k for k, _ in tui.footer_fit(buttons, 70)], ["a", "s", "p", "d", "q"])
+        self.assertEqual(tui.footer_fit(buttons, 999), buttons)
+        # Waiting and recent requests: two sections, each under its heading, each scrolled on its
+        # own. The waiting ones get the room they need up to half, more if few are recent.
+        recent = [dict(ev(i), decision="denied") for i in range(10, 40)]
+        sec = tui.tui_sections("requests", dict(st, events=recent))
+        self.assertEqual([(h, len(r)) for h, r in sec], [("Waiting for approval (2)", 2), ("Recent requests", 30)])
+        self.assertEqual(tui.section_heights(sec, 20), [2, 15])  # 20 - 2 headings - the blank line
+        many = [ev(i) for i in range(1, 40)]
+        self.assertEqual(tui.section_heights(tui.tui_sections("requests", dict(st, pending=many, events=recent)), 20),
+                         [8, 9])
+        self.assertEqual(tui.section_heights(tui.tui_sections("requests", dict(st, pending=many)), 20), [17, 0])
+        self.assertEqual(tui.section_heights(tui.tui_sections("requests", dict(st, pending=[])), 20), [1, 16])
+        self.assertEqual(tui.scroll(30, 0, 20, 10), 0)
+        self.assertEqual(tui.scroll(30, 25, 0, 10), 16)
+        self.assertEqual(tui.scroll(30, None, 25, 10), 20)  # nothing selected in it: kept, within the rows
+        self.assertEqual(tui.scroll(3, None, 2, 10), 0)
+        # A short terminal: the selected row always shows, in its section, under its heading if
+        # there's room for that.
+        sec = tui.tui_sections("requests", dict(st, events=recent))
+        for height in range(1, 8):
+            for sel in (("ev", 2), ("ev", 25)):
+                with self.subTest(height=height, sel=sel):
+                    lines = tui.tui_lines(sec, sel, {}, height)
+                    self.assertLessEqual(len(lines), height)
+                    self.assertIn(sel, [l[0] for l in lines])
+                    self.assertEqual(lines[0][2] == "head", height >= 2)
+
     def test_gh_help_in_either_layout(self):
         # The broker learns gh's flags from its --help, and gh 2.104 changed how it lists booleans. In
         # either layout, `-dR other/repo` is -d and -R other/repo (the repository the scope checks),
@@ -2089,6 +2143,41 @@ class BrokerTest(unittest.TestCase):
         screen = b""
         os.write(master, b"m")
         self.assertTrue(read_until(b"elect text"))  # curses redraws only what changed
+
+        def ask(tag):
+            p = subprocess.Popen([sys.executable, SHIM, "release", "delete", tag, "--yes"], cwd=self.work,
+                                 env=dict(self.env, APOD_BROKER_SOCK=str(Path(self.sess["dir"]) / "broker.sock")),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertTrue(read_until(f"release delete {tag}".encode()), screen[-500:])
+            return p
+
+        # * marks every waiting request, and a allows them all.
+        both = [ask("v6"), ask("v5")]
+        os.write(master, b"*")
+        self.assertTrue(read_until(b"2 marked"), screen[-500:])
+        os.write(master, b"a")
+        for p in both:
+            o, e = p.communicate(timeout=10)
+            self.assertEqual(p.returncode, 0, e)
+        self.assertTrue(read_until(b"allowed once: 2 of 2 requests"), screen[-500:])
+        # The first to arrive is selected, and stays so as others arrive. Space marks it and moves
+        # down; d denies only the marked one, and v3, not decided, stays selected. Deciding it
+        # moves on to the next one waiting.
+        v4, v3, v2 = ask("v4"), ask("v3"), ask("v2")
+        screen = b""
+        os.write(master, b" ")
+        self.assertTrue(read_until(b"1 marked"), screen[-500:])
+        os.write(master, b"d")
+        v4.communicate(timeout=10)
+        self.assertNotEqual(v4.returncode, 0)
+        self.assertTrue(read_until(b"denied: gh release delete v4"), screen[-500:])
+        os.write(master, b"a")
+        o, e = v3.communicate(timeout=10)
+        self.assertEqual(v3.returncode, 0, e)
+        self.assertIsNone(v2.poll())
+        os.write(master, b"a")
+        o, e = v2.communicate(timeout=10)
+        self.assertEqual(v2.returncode, 0, e)
         os.write(master, b"\x1b[<0;16;2M\x1b[<0;16;2m")  # the Sessions tab
         self.assertTrue(read_until(b"acme/widget"))
         os.write(master, b"q")
