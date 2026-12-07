@@ -20,6 +20,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -74,6 +75,10 @@ SHIPPED_EXTENSIONS = CHECKOUT / "extensions"
 
 class BrokerError(Exception):
     pass
+
+
+class UnknownKind(BrokerError):
+    """A scope entry of a kind no extension provides (not installed, or it failed to load)."""
 
 
 LOCK = threading.RLock()
@@ -481,16 +486,25 @@ def matches(action, patterns):
 def parse_scope(entry):
     """A scope entry as the user wrote it, KIND[:VALUE][:LEVEL] -> (prefix, value, level or None);
     value "" is the kind's project entry. The text after the last ":" is the level when it's a
-    word: one of the kind's levels (or a former one, dropped), else an error. Raises BrokerError."""
+    word: one of the kind's levels (or a former one, dropped), else an error. The kind checks the
+    value (its parse). Raises BrokerError: UnknownKind for a kind no extension provides."""
     e = entry.strip()
     prefix, _, rest = e.partition(":")
     k = SCOPES.get(prefix.lower())
     if not k or not k.entry:
         known = ", ".join(f"{p}:" for p, x in SCOPES.items() if x.entry)
-        raise BrokerError(f"scope entry {e!r}: no extension provides {prefix + ':' if prefix else 'a kind'} "
+        raise UnknownKind(f"scope entry {e!r}: no extension provides {prefix + ':' if prefix else 'a kind'} "
                           f"(known: {known})")
     level = None
     head, colon, tail = rest.rpartition(":")
+    levels = f"{k.prefix} ({', '.join(k.levels)})"
+    if colon and k.leveled and ":" not in head:
+        # A level with punctuation attached (maintain, as a shell completion may leave it), or none.
+        m = re.fullmatch(r"([^a-z]*)([a-z][a-z-]*?)([^a-z]*)", tail.lower())
+        if not tail:
+            raise BrokerError(f"scope entry {e!r}: no level after the last ':' (the levels of {levels})")
+        if m and (m[1] or m[3]) and (m[2] in k.levels or m[2] in k.former_levels):
+            raise BrokerError(f"scope entry {e!r}: {tail!r} isn't a level of {levels}: a stray {m[1] + m[3]!r}?")
     # A word after the last ":" is a level, unless what's before has a ":" too (an IPv6 address).
     if colon and tail and (tail.lower() in k.levels or tail.lower() in k.former_levels or
                            re.fullmatch(r"[a-z][a-z-]*", tail.lower()) and ":" not in head):
@@ -505,7 +519,10 @@ def parse_scope(entry):
         if not k.project:
             raise BrokerError(f"scope entry {e!r}: {k.prefix} needs a value ({k.help or k.prefix + ':VALUE'})")
         return k.prefix, "", level
-    return k.prefix, k.parse(rest), level
+    try:
+        return k.prefix, k.parse(rest), level
+    except BrokerError as ex:
+        raise BrokerError(f"scope entry {e!r}: {ex}") from None
 
 
 def fmt_target(t):
@@ -638,6 +655,21 @@ class Session:
         if kind in SCOPES:
             kind, v = SCOPES[kind].grant(v)
         self.set_entry(kind, v, level)
+
+    def malformed(self):
+        """The entries, (prefix, value), that their kind can't mean: saved before the kinds checked
+        their values (gh:o/r:maintain, was a repository named o/r:maintain,)."""
+        bad = []
+        for prefix, vs in self.scope.items():
+            k = SCOPES.get(prefix)
+            for v in vs if k and k.entry else []:
+                try:
+                    k.parse(v)
+                except BrokerError:
+                    bad.append((prefix, v))
+                except Exception:  # an extension's parse that fails on a value it stored: keep it
+                    pass
+        return bad
 
     def remove_entry(self, prefix, v):
         if v in self.scope.get(prefix, []):
@@ -1352,17 +1384,28 @@ def register(r):
         for prov in {a.split(":")[0] for a in sess.extra[k]}:
             if prov not in PROVIDERS and not any(c in prov for c in "*?["):
                 warnings.append(f"{toml}: {k}: no extension {prov} is loaded")
-    # The scope: the profile's entries, the launch's, those approved for the profile, then the
-    # project entries (the kind alone: gh, rad), written or implied.
+    # The scope: the profile's entries, the launch's (--scope, and its presets' from the file each
+    # names), those approved for the profile, then the project entries (the kind alone: gh, rad),
+    # written or implied. A malformed entry the user wrote stops the launch; one the broker saved
+    # is left out, with a warning, so as not to block every launch of the profile. An entry of a
+    # kind no extension provides is left out, with a warning.
     project = {}  # prefix -> the level of a project entry written (None: the default)
     saved = load_grants()["profiles"].get(sess.profile, {}).get("scope", [])
-    for e in list(cfg.get("scope", [])) + list(r.get("scope", [])) + list(saved):
+    files = r.get("scope_files") or []  # aligned with scope: a preset's file, "" for --scope
+    launch = [(e, files[i] if i < len(files) else "") for i, e in enumerate(r.get("scope", []))]
+    for e, where in [(e, toml) for e in cfg.get("scope", [])] + launch + [(e, None) for e in saved]:
         if e.strip():
             try:
                 prefix, v, lv = parse_scope(e)
-            except BrokerError as ex:
+            except UnknownKind as ex:
                 warnings.append(f"{ex}; ignored")
                 continue
+            except BrokerError as ex:
+                if where is None:
+                    warnings.append(f"ignoring saved entry in {GRANTS} (approved for profile {sess.profile}): {ex} "
+                                    f"(apod broker grants rm {shlex.quote(sess.profile)} {shlex.quote(e)} removes it)")
+                    continue
+                raise BrokerError(f"{where}: {ex}" if where else str(ex)) from None
             if v == "":
                 project[prefix] = lv or project.get(prefix)
             else:
@@ -1680,6 +1723,13 @@ def serve():
             f.unlink(missing_ok=True)
             shutil.rmtree(RDIR / f.stem, ignore_errors=True)
             continue
+        bad = sess.malformed()
+        for prefix, v in bad:
+            print(f"apod-broker: session {sess.id}: ignoring saved entry {prefix}:{v}, which {prefix} can't mean",
+                  file=sys.stderr)
+            sess.remove_entry(prefix, v)
+        if bad:
+            sess.save()
         try:
             SESSIONS[sess.id] = sess
             listen_session(sess)
@@ -2008,14 +2058,22 @@ def main(argv, script):
         return 0
     try:
         if cmd == "register":
-            # register --id ID --profile P [--profile-file F | --profile-dir DIR] --project DIR [--role R] [--gh-user U] [--scope S]... [--remote URL]... [--origin URL] [--repo DIR ORIGIN]...
+            # register --id ID --profile P [--profile-file F | --profile-dir DIR] --project DIR [--role R] [--gh-user U] [--scope S]... [--scope-in FILE S]... [--remote URL]... [--origin URL] [--repo DIR ORIGIN]...
+            # --scope-in: a preset's entry, and its file, which an error names. Both go in scope,
+            # so that a broker started before scope_files still gets the presets' entries.
             # --repo: a repository mounted read-write, and its origin's URL (empty: none).
-            r = {"scope": [], "remotes": [], "repos": []}
+            r = {"scope": [], "scope_files": [], "remotes": [], "repos": []}
             it = iter(args)
             for a in it:
                 k = a.lstrip("-").replace("-", "_")
-                if k in ("scope", "remote"):
-                    r["scope" if k == "scope" else "remotes"].append(next(it))
+                if k == "scope":
+                    r["scope"].append(next(it))
+                    r["scope_files"].append("")
+                elif k == "scope_in":
+                    r["scope_files"].append(next(it))
+                    r["scope"].append(next(it))
+                elif k == "remote":
+                    r["remotes"].append(next(it))
                 elif k == "repo":
                     r["repos"].append([next(it), next(it)])
                 else:
@@ -2025,6 +2083,17 @@ def main(argv, script):
             for w in out.get("warnings", []):
                 print(f"apod broker: {w}", file=sys.stderr)
             print(json.dumps(out))
+        elif cmd == "check-scope":
+            # check-scope ENTRY...: for apod (resume drops a recorded entry that's malformed), a
+            # line "INDEX<TAB>ERROR" for each malformed entry, counted from 0. A kind no extension
+            # provides isn't malformed: registering leaves it out with a warning.
+            for i, e in enumerate(args):
+                try:
+                    parse_scope(e)
+                except UnknownKind:
+                    pass
+                except BrokerError as ex:
+                    print(f"{i}\t{' '.join(str(ex).split())}")
         elif cmd == "unregister":
             client("/unregister", {"id": args[0]}, timeout=10)
         elif cmd == "ensure":

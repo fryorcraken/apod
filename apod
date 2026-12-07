@@ -276,8 +276,22 @@ case ${1:-} in
     # connectors: if it was launched without -c, to the profile's [pod] connectors, which a -c
     # alone would replace.
     merge() {
-      local i o v nobroker='' broker='' conn='' hadc=''
-      local -A rgiven=() rscope=() rpath=()
+      local i o v msg nobroker='' broker='' conn='' hadc=''
+      local -A rgiven=() rscope=() rpath=() rbad=()
+      local -a rs=()
+      # A recorded --scope that's malformed (recorded before the broker checked them) is left out,
+      # with a warning, rather than stop every resume of the session.
+      for ((i = 1; i < ${#opts[@]}; i++)); do
+        [ "${opts[i]}" != --no-broker ] || continue
+        [ "${opts[i]}" != --scope ] || rs+=("${opts[i + 1]}")
+        i=$((i + 1))
+      done
+      if [ ${#rs[@]} -gt 0 ]; then
+        while IFS=$'\t' read -r i msg; do
+          rbad[${rs[i]}]=1
+          echo "apod: ignoring a --scope recorded for this session: $msg" >&2
+        done < <(python3 "$apoddir/apod-broker" check-scope "${rs[@]}" < /dev/null 2>/dev/null || true)
+      fi
       for ((i = 0; i < ${#more[@]}; i++)); do
         o=${more[i]}
         if [ "$o" = --no-broker ]; then nobroker=1; continue; fi
@@ -299,7 +313,7 @@ case ${1:-} in
         case $o in
           --role|--persona) [ -z "$nobroker${rgiven[--role]:-}" ] || continue ;;
           --gh-user) [ -z "$nobroker${rgiven[--gh-user]:-}" ] || continue ;;
-          --scope) [ -z "$nobroker${rscope[$v]:-}" ] || continue ;;
+          --scope) [ -z "$nobroker${rscope[$v]:-}${rbad[$v]:-}" ] || continue ;;
           -i|--image) [ -z "${rgiven[-i]:-}" ] || continue ;;
           -m|--ro|--rw) [ -z "${rpath[$v]:-}" ] || continue ;;
           -c|--connectors) hadc=1 ;;
@@ -641,7 +655,13 @@ EOF
         s=""; ask s "More scope, separated by spaces or commas (empty: none):"
         read -ra scope <<< "${s//,/ }"; bad=
         for e in "${scope[@]}"; do [[ " $kinds " == *" ${e%%:*} "* && $e == *:?* ]] || bad+=" $e"; done
-        [ -z "$bad" ] && break
+        if [ -z "$bad" ]; then
+          # The kinds' own checks (gh:ORG/REPO, levels), as the broker makes them at launch.
+          [ ${#scope[@]} -eq 0 ] || bad=$(python3 "$apoddir/apod-broker" check-scope "${scope[@]}" < /dev/null 2>/dev/null | cut -f2-)
+          [ -z "$bad" ] && break
+          warn "$bad"
+          continue
+        fi
         warn "Not KIND:VALUE with a kind above:$bad"
       done
     fi
@@ -816,18 +836,19 @@ done < <(pget '.pod.volumes | to_entries[] | [.key, .value] | @tsv')
 # Broker: when the profile uses it (broker = true, the default of a profile.toml; an old profile
 # with a broker.toml), or --role, --scope or --gh-user is given, or a preset sets a scope;
 # --no-broker turns it off. The presets' scope adds to the profile's, as --scope does: the broker
-# reads the profile's file, not the presets, so theirs go to it as --scope.
+# reads the profile's file, not the presets, so theirs go to it with the launch's (--scope-in,
+# which names the preset's file).
 usebroker=
 [ "$role" = none ] && { role=; nobroker=1; }  # the old way to say --no-broker
-pscopes=()
-while IFS= read -r -d '' s; do pscopes+=("$s"); done < <(plist '.presets[].scope[] | "\(.)\u0000"')
+pscopes=()  # the presets' entries, for the broker: --scope-in FILE ENTRY (an error names the preset's file)
+while IFS= read -r -d '' pf && IFS= read -r -d '' ps; do pscopes+=(--scope-in "$pf" "$ps"); done \
+  < <(plist '.presets[] | .file as $f | .scope[] | "\($f)\u0000\(.)\u0000"')
 if [ -n "$nobroker" ]; then
   [ ${#scopes[@]} -eq 0 ] && [ -z "$role" ] && [ -z "$ghuser" ] || { echo "apod: --role, --scope and --gh-user need the broker, which --no-broker turns off" >&2; exit 2; }
   [ ${#pscopes[@]} -eq 0 ] || {
     echo "apod: preset $(pget '[.presets[] | select(.scope | length > 0) | .name] | join(",")') sets a scope, which needs the broker, which --no-broker turns off" >&2; exit 2; }
 else
-  scopes+=("${pscopes[@]}")
-  if [ -n "$role" ] || [ ${#scopes[@]} -gt 0 ] || [ -n "$ghuser" ] || [ "$(pget .broker)" = true ]; then usebroker=1; fi
+  if [ -n "$role" ] || [ ${#scopes[@]} -gt 0 ] || [ ${#pscopes[@]} -gt 0 ] || [ -n "$ghuser" ] || [ "$(pget .broker)" = true ]; then usebroker=1; fi
 fi
 # What the loader says (old profile files, a profile.toml beside them). With the broker, its
 # session says it with its own warnings; here without.
@@ -1209,6 +1230,7 @@ if [ -n "$usebroker" ]; then
     regargs+=(--status-tty "$ttydev" --status-agent "$agent")
   fi
   for s in "${scopes[@]}"; do regargs+=(--scope "$s"); done
+  regargs+=("${pscopes[@]}")
   while read -r _ url; do regargs+=(--remote "$url"); done < <(git -C "$proj" config --get-regexp '^remote\..*\.(url|pushurl)$' 2>/dev/null || true)
   # gh alone (the project entry) is origin's repository and its forks.
   if origin=$(git -C "$proj" config --get remote.origin.url 2>/dev/null); then regargs+=(--origin "$origin"); fi

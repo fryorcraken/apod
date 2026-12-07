@@ -1145,14 +1145,44 @@ def _search_in_level(sess, v):
     return "" if sess.at_least(("gh", v if "/" in v else f"{v}/*"), "read") else None
 
 
+_GLOB = "*?[]!"  # the shell-style patterns an entry's names may be
+# lowercased; "_" for Enterprise Managed Users (handle_shortcode)
+_OWNER = set("abcdefghijklmnopqrstuvwxyz0123456789-_" + _GLOB)
+_NAME = {"REPO": (_OWNER | set("."), 100, "repository name"), "NUMBER": (set("0123456789" + _GLOB), 20, "board number")}
+
+
+def _gh_value(v, second=None):
+    """An entry's OWNER, or OWNER/SECOND (second: "REPO", "NUMBER"; None: OWNER alone), as stored:
+    lowercase, a repository's .git dropped. Raises BrokerError for anything else, such as a stray
+    ',' or ':' (gh:o/r:maintain, would otherwise be a repository no request ever names)."""
+    v = v.strip().lower()
+    if second == "REPO":
+        v = v.removesuffix(".git")
+    forms = "OWNER" + (f" or OWNER/{second}" if second else "")
+    owner, slash, rest = v.partition("/")
+    if slash and (not second or "/" in rest):
+        raise BrokerError(f"{v!r} isn't {forms}: one '/' too many")
+    parts = [(owner, _OWNER, 39, "owner name")] + ([(rest, *_NAME[second])] if slash else [])
+    for part, chars, most, what in parts:
+        if not part:
+            raise BrokerError(f"{v!r} isn't {forms}: no {what}")
+        bad = next((c for c in part if c not in chars), None)
+        if bad:
+            raise BrokerError(f"{v!r} isn't {forms}: {bad!r} can't be in a GitHub {what}")
+        if len(part) > most:
+            raise BrokerError(f"{v!r} isn't {forms}: a GitHub {what} has at most {most} characters")
+    return v
+
+
 def _repo_value(v):
     """gh:OWNER/REPO as written -> as stored; gh:OWNER is every repository of OWNER (OWNER/*)."""
-    v = v.strip().lower().removesuffix(".git")
+    v = _gh_value(v, "REPO")
     return v if "/" in v else f"{v}/*"
 
 
 def _project_value(v):
-    v = v.strip().lower()
+    """gh-project:OWNER/NUMBER as written -> as stored; gh-project:OWNER is all of OWNER's boards."""
+    v = _gh_value(v, "NUMBER")
     return v if "/" in v else f"{v}/*"
 
 
@@ -1237,7 +1267,7 @@ scope_kind("gh", provider="gh", parse=_repo_value, remote=github_repo,
                    ("maintain", "merge and review PRs, CI runs, push the default branch and tags", _gh(MAINTAIN))],
            default="write", project=project_repos, implied=lambda cfg: True,
            help="gh:OWNER/REPO, gh:OWNER (every repository of OWNER); gh alone: the project's origin and its forks")
-scope_kind("gh-owner", provider="gh", parse=lambda v: v.strip().lower(),
+scope_kind("gh-owner", provider="gh", parse=_gh_value,
            levels=[("read", "list its repositories, read its profile",
                     _gh(["repo list", "graphql query organization", "graphql query user",
                          "graphql query repositoryOwner"])),
@@ -1250,7 +1280,7 @@ scope_kind("gh-project", provider="gh", parse=_project_value,
                    ("admin", "fields, templates, copies and links", _gh(PROJECT_ADMIN))],
            default="read",
            help="gh-project:OWNER/NUMBER, gh-project:OWNER (all of OWNER's boards)")
-scope_kind("gh-search", provider="gh", parse=lambda v: v.strip().lower().removesuffix(".git"), covers=_search_covers,
+scope_kind("gh-search", provider="gh", parse=lambda v: _gh_value(v, "REPO"), covers=_search_covers,
            actions=_gh(["search issues", "search prs", "search code", "search commits", "search repos"]),
            project=project_repos,
            label=lambda v: "gh-search:* (gh search across GitHub)" if v == "*" else f"gh-search:{v}",

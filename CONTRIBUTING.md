@@ -56,7 +56,8 @@ Then:
 
 ```sh
 python3 tests/test_broker.py            # the broker and its extensions, about three minutes
-python3 tests/test_apod.py              # the launcher: podman command lines, migrations, the wizard
+python3 tests/test_apod.py              # the launcher: podman command lines, migrations, the wizard, and
+                                        # _apod's --scope completion, in a zsh driven through zsh/zpty (with zsh)
 KEEP=1 python3 tests/test_broker.py     # keep the temporary folders to look at the broker's logs
 bash -n apod && zsh -n _apod && shellcheck apod
 ```
@@ -67,7 +68,9 @@ GitHub Actions runs all of these on every push and pull request to the GitHub mi
 The tests run git with your identity and git config switched off, so in an apod pod they never
 ask your broker to sign their commits. The legacy layout's tests put their sockets under `tmp/`:
 if the checkout's path is too long for that, `APOD_TEST_TMP=/tmp/x` puts the temporary folders
-there (the new layout's sockets are in a short runtime folder anyway).
+there (the new layout's sockets are in a short runtime folder anyway). The completion test needs
+zsh; in a pod without it, `dnf download zsh` and `rpm2archive` unpack one without root: put its
+`usr/bin` first on `PATH` and its folder in `APOD_TEST_ZSH_ROOT`.
 
 Don't test with your real apod folders (`~/.config/apod`, `~/.local/share/apod`,
 `~/.local/state/apod`, `$XDG_RUNTIME_DIR/apod`, or `~/.agent-pod`): they hold real tokens and

@@ -1043,6 +1043,29 @@ class PresetTest(Launcher, unittest.TestCase):
         self.assertIn("gh:acme/gadget", scope)
         self.assertIn("gh:acme/other", scope)
 
+    def test_a_malformed_scope_entry_stops_the_launch(self):
+        """An entry its kind can't mean (a stray ',' that zsh left), from --scope, the profile or a
+        preset: exit 2, before any pod, naming the file it's in. One the broker saved for the
+        profile (grants.json) is left out, with a warning."""
+        err = self.refused("bot", "--scope", "gh:o/r:maintain,")
+        self.assertIn("apod broker: scope entry 'gh:o/r:maintain,': 'maintain,' isn't a level of gh "
+                      "(read, triage, write, maintain): a stray ','?", err)
+        f = self.preset("stray", 'scope = ["gh:acme/gadget,"]\n')
+        self.addCleanup(f.unlink)
+        err = self.refused("bot", "-p", "stray")
+        self.assertIn(f"apod broker: {f}: scope entry 'gh:acme/gadget,': ", err)
+        self.toml_profile("strayprof", 'scope = ["ssh:nas,"]\n[gh]\nuser = "agentbot"\n')
+        err = self.refused("strayprof")
+        self.assertIn(f"apod broker: {self.P.profile('strayprof')['file']}: scope entry 'ssh:nas,': ", err)
+        grants = self.P.grants
+        grants.parent.mkdir(parents=True, exist_ok=True)
+        grants.write_text(json.dumps({"profiles": {"bot": {"allow": [], "scope": ["gh:acme/gadget:maintain,"]}}}))
+        self.addCleanup(grants.unlink)
+        _, err = self.launch("bot")
+        self.assertIn(f"apod broker: ignoring saved entry in {grants} (approved for profile bot): scope entry "
+                      "'gh:acme/gadget:maintain,'", err)
+        self.assertNotIn("gh:acme/gadget", self.broker_note()[1])
+
     def test_a_presets_scope_turns_the_broker_on(self):
         """who has broker = false: a preset's scope turns the broker on, as --scope does, and
         --no-broker refuses it."""
@@ -1501,6 +1524,22 @@ class ResumeTest(Launcher, unittest.TestCase):
         # What the launch refuses, it refuses.
         _, err = self.resume("--latest", "--rw", str(self.m / "missing"), str(self.proj), expect=2)
         self.assertIn(f"apod: no such path: {self.m}/missing", err)
+        argv, err = self.resume("--latest", "--scope", "gh:acme/other:maintain,", str(self.proj), expect=2)
+        self.assertIn("apod broker: scope entry 'gh:acme/other:maintain,': 'maintain,' isn't a level of gh", err)
+        self.assertEqual(argv, [], "no pod")
+
+    def test_a_malformed_recorded_scope_is_left_out(self):
+        """Recorded before the broker checked entries: left out, with a warning, and the relaunch
+        records the others."""
+        self.launched("--scope", "gh:acme/gadget")
+        h = self.P.history.read_text().replace('"gh:acme/gadget"', '"gh:acme/gadget:maintain,", "--scope", "gh:acme/other"')
+        self.P.history.write_text(h)
+        argv, err = self.resume("--latest", str(self.proj))
+        self.assertIn("apod: ignoring a --scope recorded for this session: scope entry 'gh:acme/gadget:maintain,': "
+                      "'maintain,' isn't a level of gh", err)
+        self.assertEqual(argv[argv.index("--resume") + 1], self.SID)
+        self.assertEqual(self.broker_note()[1], ["gh:acme/other", "gh:acme/widget"])
+        self.assertEqual(self.last_opts(), ["bot", "--scope", "gh:acme/other"])
 
 
 class ProgramResumeTest(Launcher, unittest.TestCase):
@@ -2284,6 +2323,69 @@ class WizardTest(Launcher, unittest.TestCase):
     def test_names_that_are_taken(self):
         for name in ("migrate", "broker"):
             self.assertIn("is an apod command or folder", self.new(name, "").stderr)
+
+
+# Drives an interactive zsh (zsh/zpty) with _apod: ZSHRC, then each key in turn; prints the
+# terminal's output, where the last BUF<...> is the command line left. APOD_TEST_ZSH_ROOT: where a
+# zsh unpacked from its package is (to run these in a pod without zsh installed).
+ZSH_DRIVER = r"""
+setup='[[ -z $APOD_TEST_ZSH_ROOT ]] || { module_path=($APOD_TEST_ZSH_ROOT/usr/lib*/zsh/$ZSH_VERSION)
+  fpath=($APOD_TEST_ZSH_ROOT/usr/share/zsh/$ZSH_VERSION/functions) }'
+eval $setup
+zmodload zsh/zpty
+zpty z "zsh -f -i"
+zpty -w z "$setup; fpath=($APOD_FN \$fpath); PS1='> '"
+zpty -w z "autoload -Uz compinit; compinit -u -D; $ZSHRC"
+zpty -w z 'show() { zle -I; print -r -- "BUF<$BUFFER>" }; zle -N show; bindkey "^X" show'
+for k in "$@"; do zpty -w -n z "$k"; sleep 0.4; done
+zpty -w -n z $'\x18'; sleep 0.4
+out=; while zpty -r -t z line; do out+=$line; done
+zpty -d z
+print -r -- "$out"
+"""
+
+
+@unittest.skipUnless(shutil.which("zsh"), "needs zsh")
+class ZshCompletionTest(unittest.TestCase):
+    """_apod's --scope: a kind and a value end with no suffix (KIND: and :LEVEL follow), a level
+    with a space, in a launch and in apod resume, with plain completion and with menu selection."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="apod-zsh-"))
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, ignore_errors=True)
+        (cls.tmp / "fn").mkdir()
+        shutil.copy(HERE / "_apod", cls.tmp / "fn/_apod")
+        (cls.tmp / "bin").mkdir()
+        # apod --list-*: what the completion asks apod for.
+        (cls.tmp / "bin/apod").write_text(
+            "#!/bin/sh\ncase $1 in\n"
+            "--list-scopes) printf 'gh\\tread triage write maintain\\tgh:OWNER/REPO\\nssh\\t-\\tssh:HOST\\n' ;;\n"
+            "--list-presets) echo job ;;\n--list-connectors) echo todoist ;;\n--list-profiles) echo bot ;;\nesac\n")
+        (cls.tmp / "bin/apod").chmod(0o755)
+        (cls.tmp / "driver.zsh").write_text(ZSH_DRIVER)
+        subprocess.run(["git", "init", "-q", cls.tmp], check=True)
+        subprocess.run(["git", "-C", cls.tmp, "remote", "add", "origin", "git@github.com:acme/widget.git"], check=True)
+
+    def complete(self, *keys, zshrc=""):
+        env = {k: v for k, v in os.environ.items() if k in ("APOD_TEST_ZSH_ROOT", "LANG")}
+        env.update(HOME=str(self.tmp), TERM="xterm", PATH=f"{self.tmp}/bin:{os.environ['PATH']}",
+                   APOD_FN=str(self.tmp / "fn"), ZSHRC=zshrc)
+        r = subprocess.run(["zsh", "-f", self.tmp / "driver.zsh", *keys], env=env, cwd=self.tmp,
+                           capture_output=True, text=True, timeout=60)
+        bufs = re.findall(r"BUF<(.*)>", r.stdout)
+        self.assertTrue(bufs, (r.stdout, r.stderr))
+        return bufs[-1]
+
+    def test_scope(self):
+        menu = "zstyle ':completion:*' menu select"
+        for cmd in ("apod bot --scope", "apod resume --scope", "apod resume -c todoist -p job --scope"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.complete(f"{cmd} gh:acme/widget:m", "\t"), f"{cmd} gh:acme/widget:maintain ")
+                self.assertRegex(self.complete(f"{cmd} gh:acme/widget:", "\t", "\t", "\r", zshrc=menu),
+                                 rf"^{cmd} gh:acme/widget:(read|triage|write|maintain) $")
+                self.assertEqual(self.complete(f"{cmd} ss", "\t"), f"{cmd} ssh:")
+                self.assertEqual(self.complete(f"{cmd} gh:acme/wid", "\t"), f"{cmd} gh:acme/widget")
 
 
 if __name__ == "__main__":

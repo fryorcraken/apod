@@ -600,10 +600,16 @@ repository of `acme`, and anything else waits for you.
   them all, yours included, with their levels and defaults; an entry of a kind no extension
   provides is ignored, with a warning at launch.
 - The **value** says which one. Values take shell-style patterns (`*`), case-insensitive;
-  `gh:OWNER` is every repository of OWNER (as is `gh:OWNER/*`).
-- The **level**, after the last `:`, is one of the kind's levels. A word there that isn't one is
-  a mistake: the entry is dropped, with a warning at launch. Without a level, the entry is at
-  its kind's [default](#defaults).
+  `gh:OWNER` is every repository of OWNER (as is `gh:OWNER/*`). Each kind checks its values:
+  `gh:` takes `OWNER` or `OWNER/REPO` (GitHub's characters only, so not `,`, `:` or a space),
+  `rad:` a RID, `ssh:` a host name, `git-local:` an absolute path (`~` is your home) or a pattern.
+- The **level**, after the last `:`, is one of the kind's levels. Without a level, the entry is
+  at its kind's [default](#defaults).
+- An entry its kind can't mean, such as a level that isn't one (`gh:o/r:wrte`) or one with a
+  stray character (`gh:o/r:maintain,`), stops the launch with an error (exit status 2), whether
+  it's in `--scope`, the profile's `scope` or a preset's (the error names the file). One saved by
+  an older version (approved for the profile, or recorded for `apod resume`) is left out, with a
+  warning.
 - The kind alone is its **project entry**: what the launch's checkout has of that kind. It's in
   every pod for `gh` (the repository `origin` names, and its forks among the project's remotes),
   `gh-owner` (the pod's own GitHub account) and `git-local` (the project folder); for `rad` (the

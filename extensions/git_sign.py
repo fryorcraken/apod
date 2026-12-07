@@ -203,7 +203,15 @@ def project_folder(cfg, reg):
     return [proj, proj + "/*"]
 
 
-scope_kind("git-local", provider="git-sign", levels=[("sign", "sign commits and tags",
+def _path_value(v):
+    """git-local:PATH as written: an absolute path, ~ expanded, or a pattern (git-local:*/scratch)."""
+    p = os.path.expanduser(v.strip())
+    if not p.startswith("/") and not (p[:1] and p[0] in "*?["):
+        raise BrokerError(f"{v.strip()!r} isn't an absolute path (git-local:/PATH or git-local:~/PATH)")
+    return p
+
+
+scope_kind("git-local", provider="git-sign", parse=_path_value, levels=[("sign", "sign commits and tags",
                                                       ["git-sign:commit", "git-sign:tag"])],
            default="sign", project=project_folder, implied=lambda cfg: True,
            help="git-local:PATH (sign in a repository with no GitHub or Radicle remote); git-local alone: the "
