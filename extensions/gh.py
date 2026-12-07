@@ -16,8 +16,8 @@ import threading
 import urllib.parse
 from pathlib import Path
 
-from api import (BDIR, HARD_DENY, LOCK, SHIM, BrokerError, Provider, Request, check, now, provider, read_body,
-                 rejected_msg, scope_kind, waiting_msg)
+from api import (BDIR, HARD_DENY, LOCK, SHIM, BrokerError, Provider, Request, check, now, outcome, provider,
+                 read_body, rejected_msg, scope_kind, waiting_msg)
 
 # Never allowed, whatever the role or grants say: these would hand out credentials, change the
 # broker's own gh, open things on the host, or need the pod's local git (the shim does those).
@@ -128,6 +128,153 @@ def gh_query(sess, args, timeout=30):
     """gh_run's stdout, or None if gh failed."""
     r = gh_run(sess, args, timeout)
     return r.stdout if r is not None and r.returncode == 0 else None
+
+
+# ---------------------------------------------------------------------------------------------
+# GitHub's refusals of requests the broker let through
+
+# What a classic token's scope covers besides itself.
+SCOPE_COVERS = {"repo": {"repo:status", "repo_deployment", "public_repo", "repo:invite", "security_events"},
+                "user": {"read:user", "user:email", "user:follow"}, "project": {"read:project"}}
+SSO_URL = re.compile(r"https://github\.com/(?:orgs/[\w.-]+/)?sso[\w/.?=&%-]*")
+# The scopes the broker suggests adding to a token: what gh and pushes ordinarily need. Others
+# (admin:*, delete_repo, write:org...) are the user's to weigh, and a pod could have GitHub echo a
+# message that names one, so they're never suggested.
+GRANTABLE = {"workflow", "repo", "public_repo", "read:org", "gist", "project", "read:project", "read:packages",
+             "write:packages", "read:discussion", "write:discussion", "notifications", "read:user", "user:email"}
+
+
+def scopes_cover(have, scope):
+    """Whether a classic token's scopes include SCOPE (admin:org covers write:org and read:org)."""
+    for h in have:
+        kind = h.split(":", 1)[1] if ":" in h else ""
+        if h == scope or scope in SCOPE_COVERS.get(h, ()) or \
+                h.startswith("admin:") and scope in (f"write:{kind}", f"read:{kind}") or \
+                h.startswith("write:") and scope == f"read:{kind}":
+            return True
+    return False
+
+
+def scope_list(v):
+    return [x.strip() for x in (v or "").split(",") if x.strip()]
+
+
+def refresh_cmd(user, scope):
+    """The host command that adds a scope to an account's gh token (gh auth refresh acts on the active account)."""
+    return f"gh auth switch -h github.com -u {user} && gh auth refresh -h github.com -s {scope}"
+
+
+def github_refusal(sess, text, headers=None, status=None):
+    """A refusal GitHub gave a request the broker let through, recognised in what it said (git's
+    remote messages and ref errors, gh's error, an API response's body) and, for the API, its
+    headers: a dict for outcome() (by, refused, cause, fix, where, then, pod_can_fix), or None.
+
+    The text is partly the pod's (GitHub echoes names, paths and GraphQL strings in its errors),
+    so a scope the text says the token lacks counts only when the token's own scopes (GET /user)
+    confirm it, and only scopes in GRANTABLE are ever suggested; headers are GitHub's alone."""
+    user = gh_user(sess)
+    login = gh_login_of(sess) or user or "the account"
+    h = {k.lower(): v for k, v in (headers or [])}
+    then = "tell the agent to retry it"
+    token_then = then + " (the broker reads the account's token again)"
+
+    def host(refused, cause, fix, where="host"):
+        _tokens.pop(user, None)  # what the user changes about the token counts from the next request
+        _scopes.pop(user, None)
+        return {"by": "GitHub", "refused": refused, "cause": cause, "fix": fix, "where": where,
+                "then": token_then, "pod_can_fix": False}
+
+    sso = h.get("x-github-sso", "")
+    # GitHub's own wording, not any SAML or SSO: the text echoes the pod's names and titles.
+    if sso.startswith("required") or re.search(r"organization SAML enforcement|has enabled or enforced SAML SSO", text):
+        m = SSO_URL.search(sso) or SSO_URL.search(text)
+        return host("sso", f"the host's token for {login} isn't authorised for the organisation's SAML single sign-on",
+                    f"open {m.group(0)} signed in as {login} and authorise the token" if m else
+                    f"authorise {login}'s gh token for the organisation's SSO on GitHub (Settings, Applications, "
+                    f"GitHub CLI), or run gh auth refresh -h github.com as {user} on the host", "github")
+    missing = None
+    have = scope_list(h.get("x-oauth-scopes")) if "x-oauth-scopes" in h else None
+    accepted = scope_list(h.get("x-accepted-oauth-scopes"))
+    if status in (403, 404) and have is not None and accepted and not any(scopes_cover(have, a) for a in accepted):
+        missing = accepted[0]
+    m = re.search(r"without `?(workflow)`? scope|the \"?(workflow)\"? scope|missing required scopes? \[?'?([a-z_:]+)"
+                  r"|requires one of the following scopes: \[\s*'?([a-z_:]+)|needs the \"([a-z_:]+)\" scope"
+                  r"|gh auth refresh -h \S+ -s ([a-z_:]+)|gh auth refresh -s ([a-z_:]+)", text)
+    if m and not missing:
+        said = next(g for g in m.groups() if g)
+        mine = token_scopes(user)
+        if mine is not None and not scopes_cover(mine, said):
+            missing = said
+    if missing and missing in GRANTABLE:
+        if missing == "workflow":
+            return host("workflow-scope", f"the host's token for {login} lacks the `workflow` scope, which GitHub "
+                        f"requires to add, change or delete files under .github/workflows/", refresh_cmd(user, "workflow"))
+        return host("token-scope", f"the host's token for {login} lacks the `{missing}` scope, which this needs",
+                    refresh_cmd(user, missing))
+    if missing:
+        return None  # a scope the broker doesn't suggest: GitHub's message says which
+    if status == 401 or re.search(r"Bad credentials|Invalid username or (?:password|token)|Authentication failed", text):
+        return host("bad-credentials", f"GitHub doesn't accept the host's token for {login} (expired or revoked?)",
+                    f"gh auth login -h github.com (signing in as {login})")
+    m = re.search(r"Permission to ([\w.-]+/[\w.-]+?)(?:\.git)? denied to ([\w-]+)", text)
+    if m or re.search(r"Write access to repository not granted", text):
+        repo, who = (m.group(1), m.group(2)) if m else ("the repository", login)
+        return {"by": "GitHub", "refused": "no-access", "cause": f"{who} can't write to {repo} on GitHub",
+                "fix": f"give {who} write access to {repo} on GitHub, or launch the pod with another --gh-user",
+                "where": "github", "then": then, "pod_can_fix": False}
+    if re.search(r"Resource not accessible by (?:integration|personal access token)", text):
+        return host("token-access", f"the host's token for {login} doesn't have the permission this needs (a "
+                    f"fine-grained token's repositories and permissions, or a GitHub App's)",
+                    f"grant that permission to {login}'s token on GitHub (Settings, Developer settings), or "
+                    f"log the host's gh in again with gh auth login", "github")
+    if re.search(r"GH006|Protected branch update failed", text):
+        return {"by": "GitHub", "refused": "protected-branch", "cause": "the branch is protected on GitHub",
+                "fix": "push to another branch and open a pull request", "where": "pod", "pod_can_fix": True}
+    if re.search(r"GH0(?:09|13)|push protection|secret scanning", text) and re.search(r"secret", text, re.I):
+        return {"by": "GitHub", "refused": "secret-detected",
+                "cause": "GitHub's push protection found a secret in the pushed commits",
+                "fix": "remove the secret from those commits (amend or rebase them), then push again",
+                "where": "pod", "pod_can_fix": True}
+    if re.search(r"GH013|[Rr]epository rule violations", text):
+        return {"by": "GitHub", "refused": "repository-rules", "cause": "the push breaks the repository's rules on GitHub",
+                "fix": "do what the rules GitHub lists ask (a pull request, signed commits, ...)", "where": "pod",
+                "pod_can_fix": True}
+    if re.search(r"(?:API )?rate limit exceeded", text, re.I):
+        return {"by": "GitHub", "refused": "rate-limit", "cause": "GitHub's rate limit for the account is used up",
+                "fix": "wait until it resets, then retry", "where": "pod", "pod_can_fix": True}
+    return None
+
+
+def login_problem(sess, err):
+    """The host's gh has no token for the account: only the user can log it in."""
+    user = gh_user(sess)
+    return {"by": "the host", "refused": "no-login", "cause": f"the host's gh has no login for {user or 'the account'}",
+            "detail": str(err), "fix": "gh auth login -h github.com" + (f" (as {user})" if user else ""), "where": "host",
+            "then": "tell the agent to retry it", "pod_can_fix": False}
+
+
+_scopes = {}
+
+
+def token_scopes(user):
+    """A classic token's scopes (GET /user's X-OAuth-Scopes), or None when GitHub doesn't say (a
+    fine-grained token) or couldn't be asked; cached for five minutes."""
+    got, ts = _scopes.get(user, (None, 0))
+    if ts and now() - ts < 300:
+        return got
+    try:
+        r = subprocess.run([gh_bin(), "api", "user", "--include"], capture_output=True, text=True, timeout=30,
+                           env=gh_env(token_for(user)), cwd=BDIR / "home", stdin=subprocess.DEVNULL)
+    except (subprocess.TimeoutExpired, OSError, BrokerError):
+        return None
+    got = None
+    if r.returncode == 0:
+        for line in r.stdout.replace("\r", "").split("\n\n", 1)[0].splitlines():
+            k, _, v = line.partition(":")
+            if k.strip().lower() == "x-oauth-scopes":
+                got = scope_list(v)
+    _scopes[user] = (got, now())
+    return got
 
 
 _project_titles = {}
@@ -946,6 +1093,7 @@ class Framer:
 
     def __init__(self, wfile):
         self.w, self.lock, self.broken = wfile, threading.Lock(), False
+        self.err = b""  # the end of what went to stderr (what gh said when it failed)
 
     def send(self, obj):
         with self.lock:
@@ -960,6 +1108,8 @@ class Framer:
                 return False
 
     def data(self, stream, b):
+        if stream == "err":
+            self.err = (self.err + b)[-8192:]
         return self.send({"t": stream, "d": base64.b64encode(b).decode()})
 
     def msg(self, text):
@@ -1030,12 +1180,20 @@ def handle_gh(h, sess, method):
             out.msg(rejected_msg(req, ev))
             out.send({"t": "exit", "code": 1})
             return
+        out.err = b""
         try:
             code = run_gh(sess, req, tty, out, work)
+            said = out.err.decode(errors="replace")
+            up = None if code == 0 else github_refusal(sess, said) or {"by": "gh", "detail": said or f"exit {code}"}
         except BrokerError as e:
             out.msg(str(e))
-            code = 1
+            code, up = 1, login_problem(sess, e)
         ev["exit"] = code
+        if up is not None:
+            up.setdefault("detail", out.err.decode(errors="replace"))
+        told = outcome(sess, ev, up)
+        if told:
+            out.msg(told)
         if code == 0 and req.created:
             with LOCK:
                 sess.add_scope(("gh", req.created))

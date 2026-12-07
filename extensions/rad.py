@@ -22,8 +22,9 @@ import urllib.parse
 from pathlib import Path
 
 import gitwire
-from api import (GIT_BODY_LIMIT, AGENT, BDIR, BrokerError, Provider, Request, check, evaluate, expand, need_key,
-                 provider, read_body, recently_allowed, rejected_msg, run_quiet, scope_kind, send_text)
+from api import (GIT_BODY_LIMIT, AGENT, BDIR, BrokerError, Provider, Request, agent_refusal, check, evaluate, expand,
+                 need_key, outcome, provider, read_body, recently_allowed, rejected_msg, run_quiet, scope_kind,
+                 send_text)
 
 PUSHES = [f"rad:push {k}" for k in ("branch", "default-branch", "tag", "delete", "patch", "other-ref", "force")]
 RAD_URL = re.compile(r"^rad://(z[1-9A-HJ-NP-Za-km-z]+)(?:/(z[1-9A-HJ-NP-Za-km-z]+))?/?$")
@@ -168,6 +169,7 @@ def handle_push(h, sess, req, rid, body):
     ok, ev = check(sess, req, reply.waiting)
     if not ok:
         return refuse(f"push rejected ({ev['decision']}): {ev['reason']}")
+    evs = [ev]
     # Into staging first: the pack lands in a repository the broker owns. receive-pack refuses
     # refs/patches (one level under refs/), which git-remote-rad takes, so it goes in as
     # refs/apod/patches.
@@ -188,6 +190,7 @@ def handle_push(h, sess, req, rid, body):
         ok, ev = check(sess, freq, reply.waiting)
         if not ok:
             return refuse(f"force push rejected ({ev['decision']}): {ev['reason']}")
+        evs.append(ev)
     # Then on to Radicle, as the host's identity.
     specs = [f"{'+' if r in force else ''}{n}:{r}" if n != gitwire.ZERO else f":{r}" for o, n, r in cmds]
     env = clean_env(RAD_HOME=cfg["home"], SSH_AUTH_SOCK=str(AGENT))
@@ -206,6 +209,13 @@ def handle_push(h, sess, req, rid, body):
         err = seen.get(r, None if p.returncode == 0 else "push to Radicle failed")
         results.append((r, err))
     ev["exit"] = p.returncode
+    failed = [f"{r}: {e}" for r, e in results if e]
+    if failed:
+        said = "\n".join(failed + [p.stderr])
+        up = agent_refusal(said, "Radicle") or {"by": "Radicle", "detail": said}
+    told = outcome(sess, evs[0], up if failed else None, also=evs[1:])
+    if failed and told:
+        reply.message(told)
     for _, _, r in cmds:
         if r == "refs/patches" or r.startswith("refs/patches/"):
             git("update-ref", "-d", local[r], cwd=repo, env=clean_env())

@@ -215,6 +215,11 @@ repository and branch and the contents of files a command names (`--body-file`, 
 `gh pr checkout` run locally through git; `gh pr create --fill` isn't available (pass `--title`
 and `--body`).
 
+**When GitHub refuses what the scope allowed** (the account's token lacks the `workflow` scope a
+push of `.github/workflows/` needs, the account can't write there, a protected branch), the
+broker tells the agent why and whether it can fix it, and shows what only you can fix under
+"Needs you" in the TUI: [When GitHub refuses what the broker allowed](#when-github-refuses-what-the-broker-allowed).
+
 ## GitHub API from the pod
 
 Some tools call GitHub's API themselves, with the token `gh auth token` gives them, rather than
@@ -838,6 +843,56 @@ Requests and sessions show the agent session's name when it has one (Claude Code
 else the profile. Approve by the actions and targets listed, not by the one-line summary, which
 the agent's arguments partly shape.
 
+### When GitHub refuses what the broker allowed
+
+The scope allowing a request doesn't mean it works: GitHub (or Radicle, `gh`, the host's
+`ssh-keygen`) can still refuse it once the broker sends it on. The broker reads the answer as it
+relays it, and records how each request it let through went:
+
+- **Every failure shows.** In Recent requests, the row says `GitHub refused` or `gh failed` (in
+  red) instead of `allowed`, and its details add what happened and what the upstream said.
+  `apod broker log` prints it after the request. Failures nobody recognises (a `gh pr view` of a
+  branch without a pull request) stop there: what the upstream said is enough for the agent.
+- **Recognised causes are explained, to both of you.** The broker knows GitHub's usual refusals
+  and says, in one sentence, why, how to fix it and whether the pod can. The agent gets a line of
+  its own after GitHub's (`remote: apod broker: allowed by your scope, refused by GitHub: ...` for
+  a push; on stderr for `gh`; in the message for the API).
+
+| GitHub says                                                           | Cause                                                   | Fixed                                                            |
+| --------------------------------------------------------------------- | ------------------------------------------------------- | ---------------------------------------------------------------- |
+| `without workflow scope`                                              | the account's token lacks `workflow`                    | host: `gh auth switch -u ACCOUNT && gh auth refresh -s workflow` |
+| `missing required scopes`, `X-Accepted-OAuth-Scopes` the token lacks  | it lacks another scope (`read:project`)                 | host: the same, with that scope                                  |
+| `Bad credentials`, `Authentication failed`, 401                       | the token expired or was revoked                        | host: `gh auth login`                                            |
+| `SAML`, `SSO`                                                         | the token isn't authorised for the organisation's SSO   | GitHub: authorise it (the URL GitHub gives)                      |
+| `Permission to OWNER/REPO denied to ACCOUNT`                          | the account can't write there                           | GitHub: its access, or another `--gh-user`                       |
+| `Resource not accessible by integration` (or `personal access token`) | a fine-grained token, or an app's, lacks the permission | GitHub: the token's permissions                                  |
+| `GH006: Protected branch update failed`                               | branch protection                                       | the pod: another branch and a pull request                       |
+| `GH013` with a secret, `push protection`                              | a secret in the pushed commits                          | the pod: take it out of the commits                              |
+| `GH013`, `Repository rule violations`                                 | the repository's rules                                  | the pod: what the rules ask                                      |
+| `rate limit exceeded`                                                 | the account's API rate limit                            | the pod: wait                                                    |
+
+The same for the broker's own key: a commit signature or a Radicle push that fails because the
+key isn't loaded in the broker's ssh-agent says to run `apod broker keys`.
+
+- **What only you can fix waits under "Needs you"**, at the top of the TUI's Requests view (in
+  red: `BLOCKED by GitHub`), one row per session and cause. The agent is told plainly that it
+  can't fix it from the pod, not to work around it (other remotes, rebasing, rewriting history),
+  and to tell you. The row's details say the cause, the fix and where to run it; `c` copies the
+  fix (the command alone), `x` dismisses it. It also leaves when the same session's next request
+  of the same kind on that repository works (its next push of a branch, after you fixed the token), and
+  when the session ends. While there's one, the TUI's terminal shows "needs you" (in a Herdr app
+  terminal), and the agent's herdr pane is marked blocked, as for a request waiting for approval
+  ([History, resume and herdr](#history-resume-and-herdr)); you get a desktop notification. From a
+  shell: `apod broker pending` lists them, `apod broker dismiss ID` dismisses one.
+- **After a token fix**, the broker reads the account's token again on the next request (it
+  forgets it when GitHub refuses it), so the agent can retry at once.
+- **Warned at launch.** For a pod with a `gh` entry at `write` or above, the broker reads the
+  account's token scopes (one `GET /user`); when a classic token lacks `workflow`, the agent's
+  startup context says that pushes touching `.github/workflows/` will be refused, and to tell you
+  rather than work around it. Fine-grained tokens don't report their scopes and aren't checked.
+  Granting `workflow` lets any pod with `write` on a repository push workflow changes, and so
+  reach its Actions secrets: give it only to an account whose pods you'd trust with that.
+
 ## Without the broker: tokens
 
 A profile with `broker = false` in its `profile.toml` (an old one without a `broker.toml`) can use a GitHub token instead: `apod token bot` stores a
@@ -1322,7 +1377,9 @@ in its panes:
   (`HERDR_PANE_ID` and `HERDR_SOCKET_PATH` set), the broker reports that pane to herdr as
   `blocked` (source `apod:broker`, message "apod broker: <the request>") for as long as a request
   of the pod waits, and releases the pane when the last one is allowed, denied or times out, so
-  herdr goes back to reading the screen. herdr's blocked rollups, notifications and `agent wait`
+  herdr goes back to reading the screen. The same while a request of the pod GitHub refused for a
+  reason only you can fix is under "Needs you" (message "apod broker: BLOCKED by GitHub: <the
+  cause>"), until it leaves it. herdr's blocked rollups, notifications and `agent wait`
   then see it: a sound when the pane is in a background workspace, and a popup when it isn't in
   the active tab, if you turned popups on (`ui.toast.delivery`, `off` by default). Only for
   `claude` and `opencode` pods. It's best effort: if herdr isn't answering, requests wait as before.

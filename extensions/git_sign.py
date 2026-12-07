@@ -20,8 +20,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from api import (AGENT, BDIR, POD_DIR, SHIM, BrokerError, Provider, Request, allowed, check, level_actions,
-                 need_key, provider, read_body, rejected_msg, remote_target, scope_kind)
+from api import (AGENT, BDIR, POD_DIR, SHIM, BrokerError, Provider, Request, agent_refusal, allowed, check,
+                 level_actions, need_key, outcome, provider, read_body, rejected_msg, remote_target, scope_kind)
 
 
 def classify(payload, namespace, sess=None, remote="", toplevel=""):
@@ -91,9 +91,12 @@ def handle(h, sess, method):
         sig = Path(str(data) + ".sig")
         if p.returncode or not sig.exists():
             ev["exit"] = p.returncode
+            told = outcome(sess, ev, agent_refusal(p.stderr, "ssh-keygen") or {"by": "ssh-keygen", "detail": p.stderr})
             return h.send_json({"error": f"signing failed on the host: {p.stderr.strip()} "
-                                         f"(is the key loaded? apod broker keys)"}, 500)
+                                         + (f"(apod broker: {told})" if told else "(is the key loaded? apod broker keys)")},
+                               500)
         ev["exit"] = 0
+        outcome(sess, ev, None)
         return h.send_json({"signature": sig.read_text()})
 
 

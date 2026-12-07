@@ -24,7 +24,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from api import Provider, Request, check, provider, read_body, rejected_msg
+from api import Provider, Request, check, outcome, provider, read_body, rejected_msg
 
 CLIENT = Path(__file__).resolve().parent / "apod-notify"
 
@@ -54,8 +54,11 @@ def handle(h, sess, method):
     r = subprocess.run([*cmd, sess.title() or f"apod {sess.profile}", text], capture_output=True, text=True,
                        stdin=subprocess.DEVNULL, timeout=30)
     ev["exit"] = r.returncode
+    # 5. Say how it went: a failure shows in the TUI (and, if the pod can't fix it, under "Needs you").
     if r.returncode:
+        outcome(sess, ev, {"by": cmd[0], "detail": r.stderr})
         return h.send_json({"error": f"{cmd[0]} failed on the host: {r.stderr.strip()}"}, 500)
+    outcome(sess, ev, None)
     return h.send_json({"ok": True})
 
 

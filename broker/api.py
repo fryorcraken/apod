@@ -11,7 +11,8 @@ An extension can check what it gets:
 from core import (  # noqa: F401 (re-exported)
     AGENT, ASK_TIMEOUT, BDIR, BODY_LIMIT, CONFIG_DIR, GIT_BODY_LIMIT, HARD_DENY, LOCK, POD_DIR, ROOT, SHIM,
     BrokerError, Provider, Request,
-    allowed, check, evaluate, expand, level_actions, live_session, need_key, now, provider, pubkey_of, read_body,
+    agent_refusal, allowed, check, evaluate, event_for, expand, level_actions, live_session, need_key, now, outcome, provider,
+    pubkey_of, read_body,
     recently_allowed, rejected_msg, remote_target, run_quiet, scope_kind, send_text, unix_listen,
     waiting_msg,
 )
@@ -24,6 +25,8 @@ __all__ = [
     "Provider", "provider", "scope_kind", "level_actions", "remote_target", "HARD_DENY",
     # requests
     "Request", "check", "evaluate", "allowed", "recently_allowed", "rejected_msg", "waiting_msg",
+    # what happened after a request went ahead
+    "outcome", "event_for", "agent_refusal",
     # the pod's HTTP requests
     "read_body", "send_text", "BODY_LIMIT", "GIT_BODY_LIMIT",
     # keys, sockets, files

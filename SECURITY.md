@@ -212,8 +212,17 @@ The broker turns each request into actions and targets, and checks them before a
 ### Auditing
 
 - **Every request is logged** to `~/.local/state/apod/broker/log.jsonl`: what was asked, the actions and
-  targets, the decision and the exit code.
+  targets and the decision; for one that went ahead and then failed (GitHub refused it, gh
+  exited with an error), a later record with what the upstream said and why.
 - **You can follow it live:** in `apod broker` (the TUI), or with `apod broker log -f`.
+- **What the broker says about a failure is partly the pod's.** When GitHub refuses an allowed
+  request, the broker explains it from GitHub's answer, which echoes names, paths and GraphQL
+  strings the pod chose. So it suggests adding a scope to the account's token only when the
+  token's own scopes (`GET /user`) confirm it lacks it, and only an ordinary one (`workflow`,
+  `read:project`, `read:org`, ...; never `admin:*`, `delete_repo` or `write:org`); its other
+  fixes are steps on GitHub, `gh auth login` or `apod broker keys`. Read a fix before you run it:
+  adding `workflow` lets every pod with `write` on the account's repositories push workflow
+  changes, and so reach their Actions secrets.
 - **You can withdraw approvals:** approvals for a session end with the pod, and you can remove a
   scope entry or grant in the TUI. Approvals for a profile (scope entries with their levels, and
   actions) are kept in `~/.local/state/apod/broker/grants.json` and apply to that profile's later

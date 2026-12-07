@@ -70,15 +70,23 @@ STATUS_APP = {"app": "apod-broker"}
 STATUS_CLEAR = b"\x1b]7501;state=clear\x1b\\"
 
 
-def status_seq(pending):
-    """The TUI's own status: blocked while requests wait (the newest as the message), else none.
-    Not idle: the app takes blocked to idle, unseen, as done, and would alert for it."""
-    if not pending:
+def status_seq(pending, needs=()):
+    """The TUI's own status: blocked while requests wait or something needs you (a request GitHub
+    refused for a reason only you can fix), the newest waiting one (else the newest refused one)
+    as the message; else none. Not idle: the app takes blocked to idle, unseen, as done, and
+    would alert for it."""
+    if not pending and not needs:
         return STATUS_CLEAR
-    e = max(pending, key=lambda e: e["ts"])
-    more = f" (+{len(pending) - 1} more)" if len(pending) > 1 else ""
-    msg = herdr._text(f"{e.get('name') or e['profile']} asks: {e['request']}{more}")[:200]
-    return herdr.status_report(STATUS_APP, "blocked", kind="permission", msg=msg)
+    n = len(pending) + len(needs)
+    more = f" (+{n - 1} more)" if n > 1 else ""
+    if pending:
+        e = max(pending, key=lambda e: e["ts"])
+        msg = f"{e.get('name') or e['profile']} asks: {e['request']}{more}"
+    else:
+        e = max(needs, key=lambda e: e["ts"])
+        up = e.get("upstream") or {}
+        msg = f"{e.get('name') or e['profile']} is blocked by {up.get('by')}: {up.get('cause') or e['request']}{more}"
+    return herdr.status_report(STATUS_APP, "blocked", kind="permission", msg=herdr._text(msg)[:200])
 
 
 def write_terminal(seq):
@@ -127,6 +135,10 @@ def tui_sections(view, st, marked=()):
     names = {x["id"]: x.get("name") for x in st["sessions"]}
     who = lambda e: (names.get(e["session"]) or e.get("name") or e["profile"])[:24]
     if view == "requests":
+        needs = st.get("needs") or []
+        ids = {e["id"] for e in needs}
+        blocked = [(("need", e["id"]), f" {e['id']:>5}  {who(e):<24} {'BLOCKED by ' + e['upstream']['by']:<20} "
+                    f"{e['request']}", "bad", dict(e, needs=True)) for e in needs]
         pend, recent = st["pending"], []
         for e in pend:
             left = max(0, int(e["ts"] + st["ask_timeout"] - now()))
@@ -135,9 +147,11 @@ def tui_sections(view, st, marked=()):
         if not pend:
             rows.append((None, "       nothing waiting", "dim", None))
         for e in reversed([e for e in st["events"] if e["decision"] != "pending"]):
+            label, style = tui_status(e)
             recent.append((("ev", e["id"]), f" {e['id']:>5} {fmt_time(e['ts'])[6:]}  {who(e):<24} "
-                           f"{e['decision']:<17} {e['request']}", tui_style(e["decision"]), e))
-        return [(f"Waiting for approval ({len(pend)})", rows), ("Recent requests", recent)]
+                           f"{label:<17} {e['request']}", style, dict(e, needs=True) if e["id"] in ids else e))
+        return ([(f"Needs you ({len(needs)})", blocked)] if needs else []) + \
+            [(f"Waiting for approval ({len(pend)})", rows), ("Recent requests", recent)]
     elif view == "sessions":
         for s in st["sessions"]:
             login = ", ".join((s.get("accounts") or {}).values())
@@ -172,6 +186,15 @@ def tui_style(decision):
     if decision == "pending":
         return "pending"
     return "bad"
+
+
+def tui_status(e):
+    """A request's status column and style: its decision, unless it went ahead and then failed
+    (GitHub refused it, gh failed...)."""
+    up = e.get("upstream")
+    if up:
+        return (f"{up['by']} refused" if up.get("cause") else f"{up['by']} failed")[:17], "bad"
+    return e["decision"], tui_style(e["decision"])
 
 
 def tui_detail(e, st, width, height=None):
@@ -219,7 +242,29 @@ def tui_detail_lines(e, st):
         d = e["decision"] + (f", exit {e['exit']}" if e.get("exit") not in (None, 0) else "")
         if d.startswith(("rejected", "timed out", "denied by")) and (e["missing"] or e["out"] or e.get("raise")):
             d += " · granting it lets the agent retry"
-        lines.append(d)
+        up = e.get("upstream")
+        if not up:
+            lines.append(d)
+            return lines
+        d = d.replace("allowed", "allowed by the scope", 1)
+        if up.get("pod_can_fix") is False:
+            lines.append(f"{d} · BLOCKED: {up['by']} refused it")
+        elif up.get("cause"):
+            lines.append(f"{d} · {up['by']} refused it")
+        else:
+            lines.append(f"{d} · then it failed ({up['by']})")
+        if up.get("cause"):
+            lines.append(f"cause: {up['cause']}")
+        if up.get("fix"):
+            where = {"host": "on the host", "github": "on GitHub", "pod": "in the pod"}.get(up.get("where"), "")
+            lines.append(f"fix{' (' + where + ')' if where else ''}: {up['fix']}")
+        if up.get("then"):
+            lines.append(f"then: {up['then']}")
+        if up.get("cause"):
+            lines.append("the agent was told: " + ("it can't fix this from the pod" if up.get("pod_can_fix") is False
+                                                  else "the cause" + (" and the fix" if up.get("fix") else "")))
+        if up.get("detail"):
+            lines.append(f"{up['by']} said: " + " | ".join(up["detail"].splitlines()))
     return lines
 
 
@@ -248,6 +293,10 @@ def tui_buttons(view, item, mouse=True, marked=()):
                  (" ", "Mark"), ("*", "All")]
         elif can_grant(item):
             b = [("s", "Grant for session"), ("p", f"Grant for profile {item['profile']}")]
+        if (item.get("upstream") or {}).get("fix"):
+            b.append(("c", "Copy fix"))
+        if item.get("needs"):
+            b.append(("x", "Dismiss"))
         b.append(("y", "Copy"))
     elif view == "sessions" and item and "value" in item:
         b = [("x", "Remove")]
@@ -256,7 +305,7 @@ def tui_buttons(view, item, mouse=True, marked=()):
     return b + [("m", "Select text" if mouse else "Mouse on"), ("\t", "Next view"), ("q", "Quit")]
 
 
-FOOTER_FIRST = "aspdqx *y\tm"  # which footer buttons stay when not all fit, the first first
+FOOTER_FIRST = "aspdqxc *y\tm"  # which footer buttons stay when not all fit, the first first
 
 
 def footer_fit(buttons, width):
@@ -273,10 +322,14 @@ def footer_fit(buttons, width):
 def section_heights(sections, height):
     """How many rows of each section show in HEIGHT lines, besides their headings and the blank
     line between sections. Of two (waiting, recent), the first gets the room it needs up to half,
-    more if the second needs less; the first a line at least (for "nothing waiting")."""
+    more if the second needs less; the first a line at least (for "nothing waiting"). Of three
+    ("Needs you" above them), it gets the room it needs up to a third, and they share the rest."""
     room = height - sum(1 for head, _ in sections if head) - (len(sections) - 1)
     if len(sections) == 1:
         return [max(1, room)]
+    if len(sections) == 3:
+        first = max(1, min(len(sections[0][1]), room // 3))
+        return [first] + section_heights(sections[1:], height - first - 2)  # its heading, the blank line
     first = max(1, min(len(sections[0][1]), max(room // 2, room - len(sections[1][1]))))
     return [first, max(0, room - first)]
 
@@ -284,7 +337,7 @@ def section_heights(sections, height):
 def tui_lines(sections, sel, tops, height):
     """The list's HEIGHT lines at most, (key, text, style): each section's heading and the part of
     it that shows, scrolled so the selected row (SEL) does. TOPS: each section's first row shown,
-    by its index, updated. Too short for both sections, a heading and a row each: the selected
+    by its heading's name (or its index), updated. Too short for both sections, a heading and a row each: the selected
     row's section only; for its heading and a row: no heading."""
     shown = list(enumerate(sections))
     if len(shown) > 1 and height < 3 * len(shown) - 1:
@@ -296,7 +349,8 @@ def tui_lines(sections, sel, tops, height):
         if lines:
             lines.append((None, "", "dim"))
         i = next((i for i, r in enumerate(rows) if r[0] is not None and r[0] == sel), None)
-        top = tops[n] = scroll(len(rows), i, tops.get(n, 0), size)
+        k = head.split(" (")[0] if head else n  # "Needs you" coming and going moves the others
+        top = tops[k] = scroll(len(rows), i, tops.get(k, 0), size)
         if head:
             more = f"  · {top + 1}–{top + size} of {len(rows)}" if len(rows) > size else ""
             lines.append((None, head + more, "head"))
@@ -350,7 +404,8 @@ def run(scr):
                       pending=curses.color_pair(3) | curses.A_BOLD, grant=curses.color_pair(4),
                       head=curses.color_pair(4) | curses.A_BOLD)
     view, sel, msg, msg_t, seen, st, err = "requests", None, "", 0, None, None, None
-    tops = {}  # each section's first row shown, by its index in the view
+    seen_needs = None
+    tops = {}  # each section's first row shown, by its heading's name or its index in the view
     marked = set()  # waiting requests' ids, which a, s, p and d decide together
     notify = None if notify_style() == "none" else notify_style()
     poll = {"tui_notifies": True} if desktop_notifies(notify) else {}
@@ -376,6 +431,8 @@ def run(scr):
         except (OSError, BrokerError, ValueError) as e:
             err = f"broker not reachable: {e}"
         pend_ids = {e["id"] for e in st["pending"]} if st else set()
+        needs = (st.get("needs") or []) if st else []
+        need_ids = {e["id"] for e in needs}
         if seen is not None and pend_ids - seen:
             if notify:
                 curses.beep()
@@ -385,11 +442,21 @@ def run(scr):
             # deciding (or working down the list).
             if view == "requests" and not (sel and sel[0] == "ev" and sel[1] in seen & pend_ids):
                 sel = ("ev", min(pend_ids - seen))
-        seen = pend_ids
+        # Its own notification even when a request starts waiting at the same time.
+        if seen_needs is not None and need_ids - seen_needs:
+            if notify:
+                curses.beep()
+                e = next(e for e in needs if e["id"] == min(need_ids - seen_needs))
+                up = e["upstream"]
+                notify_terminal(notify, f"apod broker: {e.get('name') or e['profile']} is blocked by {up['by']}",
+                                up.get("cause") or e["request"])
+            if view == "requests" and not (seen is not None and pend_ids - seen):  # what waits, selected first
+                sel = ("need", min(need_ids - seen_needs))
+        seen, seen_needs = pend_ids, need_ids
         marked &= pend_ids
         if status:
             # The broker gone: its requests are too, so no "needs you" for what was waiting.
-            seq = status_seq(st["pending"] if st and not err else [])
+            seq = status_seq(st["pending"] if st and not err else [], needs if not err else [])
             if seq != shown:
                 write_terminal(seq)
                 shown = seq
@@ -405,6 +472,7 @@ def run(scr):
         title = " apod broker "
         if st:
             title += f"· {len(st['sessions'])} session(s) · {len(st['pending'])} waiting " + \
+                (f"· {len(st['needs'])} blocked " if st.get("needs") else "") + \
                 (f"· {len(marked)} marked " if marked else "") + f"· requests wait {st['ask_timeout']}s "
         put(0, 0, title.ljust(w), curses.A_REVERSE)
         x = 1
@@ -493,6 +561,12 @@ def run(scr):
                 mouse = not mouse
                 curses.mousemask(curses.ALL_MOUSE_EVENTS if mouse else 0)
                 msg, msg_t = ("mouse on" if mouse else "mouse off: select text with the mouse; m to turn it back on"), now()
+            elif view == "requests" and item and ch == "c" and (item.get("upstream") or {}).get("fix"):
+                os.write(1, copy_seq(item["upstream"]["fix"]).encode())
+                msg, msg_t = "copied the fix to the clipboard (if the terminal allows OSC 52)", now()
+            elif view == "requests" and item and ch == "x" and item.get("needs"):
+                client("/dismiss", {"id": item["id"]})
+                msg, msg_t = f"dismissed #{item['id']}", now()
             elif view == "requests" and item and ch == "y":
                 os.write(1, copy_seq("\n".join(tui_detail_lines(item, st)) + "\n").encode())
                 msg, msg_t = f"copied #{item['id']} to the clipboard (if the terminal allows OSC 52)", now()

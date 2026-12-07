@@ -171,11 +171,12 @@ def _text(s):
     return "".join(c if c.isprintable() else " " for c in s)
 
 
-def blocked(sess, ev, terminal=True, pane=True):
-    """A request of this session starts waiting for approval. terminal=False: not in its Herdr app
-    terminal (an open apod broker ui shows "needs you" in its own); pane=False: only there (the
-    TUI quit while the request waits)."""
-    msg = _text(f"apod broker: {ev['request']}")[:200]
+def blocked(sess, ev, terminal=True, pane=True, msg=None):
+    """A request of this session starts waiting for approval, or was refused upstream for a reason
+    only the user can fix (msg says which). terminal=False: not in its Herdr app terminal (an open
+    apod broker ui shows "needs you" in its own); pane=False: only there (the TUI quit while the
+    request waits)."""
+    msg = _text(msg or f"apod broker: {ev['request']}")[:200]
     for t in _targets(sess):
         if not (terminal if "tty" in t else pane):
             continue

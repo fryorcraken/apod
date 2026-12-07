@@ -4,7 +4,10 @@ the host gh account's token. Actions: github:fetch, github:fetch public (a publi
 outside the scope), github:push branch|default-branch|tag|delete|other-ref, and github:push force
 for a branch update that isn't a fast-forward (with or without a lease: the broker can't tell).
 A fetch of a repository outside the scope that GitHub answers 404 for (no such repository, or
-the account can't see it) is refused at once: approving it would only lead to a failed fetch."""
+the account can't see it) is refused at once: approving it would only lead to a failed fetch.
+GitHub's answer to a push is read as it's relayed: a refusal of what the scope allowed (the
+token lacks the workflow scope, the account can't write there, ...) gets a line of the broker's
+saying why and whether the pod can fix it, and shows in the TUI ("Needs you" when it can't)."""
 import base64
 import http.client
 import json
@@ -15,9 +18,9 @@ import zlib
 from pathlib import Path
 
 import gitwire
-from api import (GIT_BODY_LIMIT, BrokerError, Provider, Request, check, evaluate, level_actions, now, provider,
-                 read_body, recently_allowed, rejected_msg, send_text)
-from gh import gh_login_of, gh_query, gh_run, gh_user, token_for
+from api import (GIT_BODY_LIMIT, BrokerError, Provider, Request, check, evaluate, event_for, level_actions, now,
+                 outcome, provider, read_body, recently_allowed, rejected_msg, send_text)
+from gh import github_refusal, gh_login_of, gh_query, gh_run, gh_user, login_problem, token_for, token_scopes
 
 UPSTREAM = os.environ.get("APOD_GH_GIT_UPSTREAM", "https://github.com")
 _repo_info = {}
@@ -56,16 +59,115 @@ def upstream_request(sess, method, path, body, h, gzip_ok=True):
     return conn, conn.getresponse()
 
 
+def relay_head(h, resp, drop=()):
+    h.send_response(resp.status)
+    for k, v in resp.getheaders():
+        if k.lower() not in ("connection", "transfer-encoding", "keep-alive", *drop):
+            h.send_header(k, v)
+    h.send_header("Connection", "close")
+    h.end_headers()
+
+
 def relay_response(h, resp, started=False):
     if not started:
-        h.send_response(resp.status)
-        for k, v in resp.getheaders():
-            if k.lower() not in ("connection", "transfer-encoding", "keep-alive"):
-                h.send_header(k, v)
-        h.send_header("Connection", "close")
-        h.end_headers()
+        relay_head(h, resp)
     for chunk in iter(lambda: resp.read(65536), b""):
         h.wfile.write(chunk)
+    h.wfile.flush()
+
+
+def relay_error(h, sess, resp, ev, started=False):
+    """GitHub answered a git request with an HTTP error (403: the account can't write there, 401:
+    the token isn't taken): relayed, with what it means after GitHub's text (git shows a text/plain
+    body as remote: lines), and recorded on the request's event."""
+    data = resp.read(65536)
+    gzipped = resp.getheader("Content-Encoding", "").lower() == "gzip"  # a fetch asks for it
+    try:
+        text = (zlib.decompress(data, 16 + zlib.MAX_WBITS) if gzipped else data).decode(errors="replace")
+    except zlib.error:
+        text = ""
+    up = github_refusal(sess, text, resp.getheaders(), resp.status) or \
+        {"by": "GitHub", "detail": f"HTTP {resp.status} {resp.reason}" + (f": {text}" if text.strip() else "")}
+    up.setdefault("detail", f"HTTP {resp.status} {resp.reason}: {text}")
+    told = outcome(sess, ev, up)
+    if started:
+        # The broker's line first: git stops reading at a band-3 (fatal) message.
+        if told:
+            h.wfile.write(gitwire.sideband(2, f"apod broker: {told}\n".encode()))
+        h.wfile.write(gitwire.sideband(3, f"GitHub answered {resp.status} {resp.reason}"
+                                          f"{': ' + text.strip() if text.strip() else ''}\n".encode()))
+        return
+    if told and not gzipped and resp.getheader("Content-Type", "").startswith("text/plain"):
+        data = data.rstrip(b"\n") + (b"\n" if data.strip() else b"") + f"apod broker: {told}\n".encode()
+    relay_head(h, resp, ("content-length",))
+    h.wfile.write(data)
+    h.wfile.flush()
+
+
+def read_pkt(resp):
+    """One pkt-line from GitHub's answer: (raw bytes, payload or None for a flush), None at its end."""
+    head = resp.read(4)
+    if len(head) < 4:
+        return None
+    try:
+        n = int(head, 16)
+    except ValueError:
+        return head + resp.read(), b""  # not pkt-lines: relayed as it is
+    if n < 4:
+        return head, None
+    data = resp.read(n - 4)
+    return head + data, data
+
+
+def relay_push(h, sess, ev, resp, reply):
+    """GitHub's answer to a push, relayed a pkt-line at a time while the broker reads it: the ref
+    results (ok/ng) and the messages (side-band 2, 3). A refusal it recognises gets a line of the
+    broker's own, on the side-band, before the answer's final flush; the push's event gets the
+    outcome either way."""
+    if not reply.started:
+        relay_head(h, resp, ("content-length",))  # the broker may add a line: the end is the connection's
+    report, said, held = b"", [], b""
+    while True:
+        p = read_pkt(resp)
+        if p is None:
+            break
+        raw, data = p
+        if data is None and reply.band:
+            held += raw  # the final flush: after the broker's line
+            continue
+        h.wfile.write(held + raw)
+        held = b""
+        if not reply.band:
+            report += raw
+        elif data:
+            if data[0] == 1:
+                report += data[1:]
+            elif data[0] in (2, 3) and len(said) < 200:
+                said.append(data[1:].decode(errors="replace"))
+        h.wfile.flush()
+    results, i = [], 0
+    while i + 4 <= len(report):
+        try:
+            n = int(report[i:i + 4], 16)
+        except ValueError:
+            break
+        line = report[i + 4:i + n].decode(errors="replace").rstrip("\n") if n >= 4 else ""
+        i += max(n, 4)
+        if line.startswith(("unpack ", "ok ", "ng ")):
+            results.append(line)
+    bad = [r for r in results if r.startswith("ng ") or r.startswith("unpack ") and r != "unpack ok"]
+    # What's recognised: GitHub's reasons, not the refs' names (the pod's), and its messages.
+    text = "\n".join([(r.split(" ", 2) + [""])[2] if r.startswith("ng ") else r for r in bad] + ["".join(said)])
+    if bad or not results:
+        said = "\n".join(bad + ["".join(said)]).strip()
+        up = github_refusal(sess, text) or {"by": "GitHub"}
+        up.setdefault("detail", said or "GitHub's answer ended early")
+        told = outcome(sess, ev, up)
+        if told and reply.band:
+            h.wfile.write(gitwire.sideband(2, f"apod broker: {told}\n".encode()))
+    else:
+        outcome(sess, ev, None)
+    h.wfile.write(held)
     h.wfile.flush()
 
 
@@ -85,8 +187,15 @@ def handle(h, sess, method):
     req = Request("github", f"git {'push' if push else 'fetch'} github.com/{repo}")
     req.targets = [("gh", repo)]
 
-    def forward():
-        conn, resp = upstream_request(sess, method, upath, body, h, gzip_ok=not push)
+    def forward(ev=None):
+        try:
+            conn, resp = upstream_request(sess, method, upath, body, h, gzip_ok=not push)
+        except BrokerError as e:
+            outcome(sess, ev or event_for(sess, req, again=not push), login_problem(sess, e))
+            return send_text(h, f"{e}", 502)
+        if resp.status >= 400:
+            # A fetch's later rounds: the fetch's event. A push's ref advertisement in scope: one of its own.
+            return relay_error(h, sess, resp, ev or event_for(sess, req, again=not push))
         relay_response(h, resp)
 
     if not push:
@@ -119,7 +228,7 @@ def handle(h, sess, method):
     ok, ev = check(sess, req, extra={"once_window": 120} if push else None)
     if not ok:
         return send_text(h, rejected_msg(req, ev))
-    forward()
+    forward(ev)
 
 
 def handle_push(h, sess, req, repo, upath, body):
@@ -160,11 +269,17 @@ def handle_push(h, sess, req, repo, upath, body):
             return send_text(h, msg)
         reply.message(msg)
         return reply.report([(r, msg) for _, _, r in cmds])
-    conn, resp = upstream_request(sess, "POST", upath, body, h, gzip_ok=False)
-    if reply.started and resp.status != 200:
-        h.wfile.write(gitwire.sideband(3, f"GitHub answered {resp.status} {resp.reason}\n".encode()))
-        return
-    relay_response(h, resp, reply.started)
+    try:
+        conn, resp = upstream_request(sess, "POST", upath, body, h, gzip_ok=False)
+    except BrokerError as e:
+        msg = f"{e}. " + outcome(sess, ev, login_problem(sess, e))
+        if not reply.band and not reply.started:
+            return send_text(h, msg, 502)
+        reply.message(msg)
+        return reply.report([(r, "the broker has no token for the account") for _, _, r in cmds])
+    if resp.status != 200:
+        return relay_error(h, sess, resp, ev, reply.started)
+    relay_push(h, sess, ev, resp, reply)
 
 
 def ssh_aliases():
@@ -191,6 +306,15 @@ class GithubProvider(Provider):
         out["git_config"] += [["url.{forward}github/.insteadOf", p] for p in prefixes]
         out["context"].append("git fetch and push to github.com go through the broker (no token in the pod); "
                               "pushes are checked per ref (e.g. branches but not the default branch).")
+        # A token without the workflow scope: GitHub refuses pushes that touch workflow files,
+        # which the agent can't fix. Only a classic token says its scopes; a fine-grained one isn't asked about.
+        if any(sess.at_least(("gh", v), "write") for v in sess.entries("gh")):
+            have = token_scopes(gh_user(sess))
+            if have is not None and "workflow" not in have:
+                out["context"].append(
+                    f"Pushes that add, change or delete files under .github/workflows/ will be refused by GitHub (the "
+                    f"token for {gh_login_of(sess) or gh_user(sess)} lacks the workflow scope); if that happens, stop "
+                    f"and tell the user rather than working around it.")
         return True
 
 

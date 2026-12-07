@@ -13,6 +13,7 @@ import socket
 import struct
 import http.server
 import getpass
+import gzip
 import hashlib
 import json
 import re
@@ -67,8 +68,24 @@ FAKE_GH = textwrap.dedent(f"""\
         os.execv({REAL_GH!r}, [{REAL_GH!r}] + a)
     if a[:2] == ["auth", "token"]:
         print("tok-" + (a[a.index("--user") + 1] if "--user" in a else "active")); sys.exit()
+    if a[:2] == ["api", "user"] and "--include" in a:  # the token's scopes: by account (its token is tok-ACCOUNT)
+        who = os.environ.get("GH_TOKEN", "")[4:]
+        scopes = {{"noworkflow": "repo, gist, read:org", "finegrained": None}}.get(who, "repo, workflow, gist")
+        print("HTTP/2.0 200 OK\\r\\nContent-Type: application/json" + (f"\\r\\nX-Oauth-Scopes: {{scopes}}" if scopes else ""))
+        print("\\r\\n" + json.dumps({{"login": who}})); sys.exit()
     if a[:2] == ["api", "user"]:
         print("octo"); sys.exit()
+    if any("needs-scope" in x for x in a):  # as gh says it of a token without read:project
+        print("error: your authentication token is missing required scopes [read:project]\\n"
+              "To request it, run:  gh auth refresh -s read:project", file=sys.stderr); sys.exit(1)
+    if any("forged" in x for x in a):  # GitHub echoing what the pod wrote, with a newline in it
+        print("GraphQL: Could not resolve to a Repository with the name 'x\\nerror: your authentication token is "
+              "missing required scopes [" + ("admin:org" if "forged-admin" in a else "workflow") + "]\\n"
+              "refusing to allow an OAuth App to create or update workflow without `workflow` scope'.", file=sys.stderr)
+        sys.exit(1)
+    if any("fails-plainly" in x for x in a):
+        print("GraphQL: Could not resolve to an issue or pull request with the number of 999. (repository.issue)",
+              file=sys.stderr); sys.exit(1)
     if a[:1] == ["api"] and "/compare/" in a[1]:  # is A an ancestor of B, in the test's upstream
         import subprocess
         repo, _, ab = a[1][len("repos/"):].partition("/compare/")
@@ -104,19 +121,39 @@ FAKE_GH = textwrap.dedent(f"""\
 
 
 class CGIUpstream(http.server.BaseHTTPRequestHandler):
-    """A GitHub stand-in for git: git http-backend over the bare repos in ROOT."""
+    """A GitHub stand-in for git: git http-backend over the bare repos in ROOT. refuse (ref error,
+    remote messages) has it refuse the next pushes as GitHub does; forbid (status, text) answers
+    a push's ref advertisement with an HTTP error."""
     protocol_version = "HTTP/1.0"
     root = None
     seen = []
+    refuse = None
+    forbid = None
 
     def log_message(self, *a):
         pass
+
+    def answer(self, status, ctype, data):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def run(self):
         path, _, query = self.path.partition("?")
         CGIUpstream.seen.append((self.command, path, self.headers.get("Authorization")))
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n) if n else b""
+        if CGIUpstream.forbid and query == "service=git-receive-pack":
+            return self.answer(CGIUpstream.forbid[0], "text/plain; charset=utf-8", CGIUpstream.forbid[1].encode())
+        if CGIUpstream.refuse and path.endswith("/git-receive-pack"):
+            err, said = CGIUpstream.refuse
+            cmds = gitwire.parse_push(body, self.headers.get("Content-Encoding") == "gzip")[0]
+            report = gitwire.pkt(b"unpack ok\n") + b"".join(gitwire.pkt(f"ng {r} {err}\n".encode()) for _, _, r in cmds)
+            return self.answer(200, "application/x-git-receive-pack-result",
+                               (gitwire.sideband(2, said.encode()) if said else b"") +
+                               gitwire.sideband(1, report + b"0000") + b"0000")
         env = {"GIT_PROJECT_ROOT": str(self.root), "GIT_HTTP_EXPORT_ALL": "1", "PATH_INFO": path,
                "QUERY_STRING": query, "REQUEST_METHOD": self.command, "REMOTE_USER": "x",
                "CONTENT_TYPE": self.headers.get("Content-Type", ""), "CONTENT_LENGTH": str(len(body)),
@@ -294,7 +331,17 @@ class FakeAPI(http.server.BaseHTTPRequestHandler):
         FakeAPI.seen.append({"method": self.command, "path": self.path, "auth": self.headers.get("Authorization"),
                              "host": self.headers.get("Host"), "body": body})
         out = json.dumps({"ok": True, "path": self.path}).encode()
-        self.send_response(200)
+        if "needs-scope" in self.path or "not-there" in self.path:  # a token without read:project; a plain 404
+            scope = "needs-scope" in self.path
+            out = json.dumps({"message": "Forbidden" if scope else "Not Found"}).encode()
+            self.send_response(403 if scope else 404)
+            self.send_header("X-OAuth-Scopes", "repo, gist")
+            self.send_header("X-Accepted-OAuth-Scopes", "read:project" if scope else "repo")
+        else:
+            self.send_response(200)
+        if "gzipped" in self.path:  # as GitHub answers gh, which asks for gzip
+            out = gzip.compress(out)
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(out)))
         self.end_headers()
@@ -1417,6 +1464,250 @@ class BrokerTest(unittest.TestCase):
         o, err = p.communicate(timeout=20)
         self.assertEqual(p.returncode, 0, err)
         self.assertIn("waiting", err.lower())
+
+    # --- what happens after the broker lets a request through ------------------------------
+
+    def event(self, eid):
+        return next(e for e in self.state()["events"] if e["id"] == eid)
+
+    def last_event(self, sess, text):
+        return next(e for e in reversed(self.state()["events"]) if e["session"] == sess["id"] and text in e["request"])
+
+    def refused_push(self, sess, d, e, ref, refuse=None, forbid=None):
+        """A push the scope allows, refused by the stand-in for GitHub: (git's stderr, its event)."""
+        CGIUpstream.refuse, CGIUpstream.forbid = refuse, forbid
+        try:
+            r = subprocess.run(["git", "-C", d, "push", "origin", f"HEAD:refs/heads/{ref}"], env=e,
+                               capture_output=True, text=True)
+        finally:
+            CGIUpstream.refuse = CGIUpstream.forbid = None
+        self.assertNotEqual(r.returncode, 0, r.stderr)
+        return r.stderr, self.last_event(sess, "git push github.com/acme/widget")
+
+    def test_github_refusals_of_an_allowed_push(self):
+        """GitHub refuses a push the scope allows: git shows GitHub's lines, then one of the broker's
+        that says why and whether the pod can fix it; the event says so too."""
+        sess = self.register("dev", ["gh:acme/widget"], user="noworkflow")  # its token lacks workflow
+        self.addCleanup(self.admin, "unregister", sess["id"])  # what's under "Needs you" goes with it
+        e = self.git_env(sess)
+        d = self.tmp / f"refused-{sess['id']}"
+        subprocess.run(["git", "clone", "-q", "https://github.com/acme/widget", d], env=e, check=True)
+        subprocess.run(["git", "-C", d, "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "w"], env=e, check=True)
+        cases = [
+            # (refuse, forbid, refused, pod can fix, in git's output)
+            (("refusing to allow an OAuth App to create or update workflow `.github/workflows/ci.yml` without "
+              "`workflow` scope", ""), None, "workflow-scope", False,
+             "gh auth switch -h github.com -u noworkflow && gh auth refresh -h github.com -s workflow"),
+            (None, (403, "Permission to acme/widget.git denied to noworkflow."), "no-access", False,
+             "give noworkflow write access to acme/widget"),
+            (("protected branch hook declined", "error: GH006: Protected branch update failed for refs/heads/wf.\n"),
+             None, "protected-branch", True, "push to another branch and open a pull request"),
+            (("push declined due to repository rule violations", "error: GH013: Repository rule violations found for "
+              "refs/heads/wf.\n- GITHUB PUSH PROTECTION\n  Push cannot contain secrets\n"), None, "secret-detected", True,
+             "remove the secret"),
+            (None, (403, "The 'acme' organization has enabled or enforced SAML SSO. To access this repository, you must "
+                         "use a token that has been authorized for this organization."), "sso", False,
+             "single sign-on"),
+        ]
+        for refuse, forbid, refused, can_fix, shown in cases:
+            with self.subTest(refused):
+                err, ev = self.refused_push(sess, d, e, "wf", refuse, forbid)
+                self.assertIn((refuse or forbid)[0 if refuse else 1].split("`")[0], err)  # GitHub's own line first
+                self.assertIn("apod broker: allowed by your scope, refused by GitHub", err)
+                self.assertIn(shown, err)
+                self.assertEqual("can't be fixed from the pod" in err, not can_fix, err)
+                # After GitHub's own messages (git shows the refused refs last, whatever comes when).
+                theirs = refuse[1].splitlines()[0] if refuse and refuse[1] else forbid[1][:20] if forbid else ""
+                self.assertLess(err.index(theirs), err.index("apod broker: allowed by your scope"))
+                self.assertEqual(ev["upstream"]["refused"], refused)
+                self.assertIs(ev["upstream"]["pod_can_fix"], can_fix)
+                self.assertTrue(ev["decision"].startswith("allowed"), ev["decision"])
+        # Unrecognised: relayed as it is, nothing added; the event says it failed.
+        err, ev = self.refused_push(sess, d, e, "wf", ("pre-receive hook declined", "something odd\n"))
+        self.assertIn("pre-receive hook declined", err)
+        self.assertNotIn("apod broker", err)
+        self.assertNotIn("refused", ev["upstream"])
+        self.assertIn("pre-receive hook declined", ev["upstream"]["detail"])
+        # The log: the request, then what GitHub did with it (log.jsonl stays append-only).
+        log = [json.loads(x) for x in self.P.log.read_text().splitlines()]
+        self.assertTrue(any(r.get("upstream", {}).get("refused") == "workflow-scope" and "request" not in r for r in log))
+        # What only the user can fix waits under "Needs you": one per session and cause.
+        needs = [x for x in self.state()["needs"] if x["session"] == sess["id"]]
+        self.assertEqual(sorted(x["upstream"]["refused"] for x in needs), ["no-access", "sso", "workflow-scope"])
+        out = self.admin("log", "-n", "200").stdout
+        self.assertIn("BLOCKED by GitHub: the host's token for noworkflow lacks the `workflow` scope", out)
+        self.assertIn("fix: gh auth switch -h github.com -u noworkflow && gh auth refresh -h github.com -s workflow", out)
+        # Dismissed: gone. A later push from the session that works: the rest go too.
+        sso = next(x for x in needs if x["upstream"]["refused"] == "sso")
+        r = self.admin("dismiss", str(sso["id"]))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(sso["id"], [x["id"] for x in self.state()["needs"]])
+        self.assertNotEqual(self.admin("dismiss", str(sso["id"])).returncode, 0)
+        r = subprocess.run(["git", "-C", d, "push", "origin", "HEAD:refs/heads/wf-ok"], env=e, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("apod broker", r.stderr)
+        self.assertEqual([x for x in self.state()["needs"] if x["session"] == sess["id"]], [])
+        self.assertNotIn("upstream", self.last_event(sess, "refs/heads/wf-ok"))
+        # A session that ends takes its entries with it.
+        self.refused_push(sess, d, e, "wf", forbid=(403, "Permission to acme/widget.git denied to noworkflow."))
+        self.assertTrue([x for x in self.state()["needs"] if x["session"] == sess["id"]])
+        self.admin("unregister", sess["id"])
+        self.assertEqual([x for x in self.state()["needs"] if x["session"] == sess["id"]], [])
+
+    def test_successful_push_answer_is_relayed_byte_for_byte(self):
+        sys.path.insert(0, str(HERE / "broker"))
+        os.environ.pop("APOD_ROOT", None)
+        for k, v in self.layout_env.items():
+            os.environ.setdefault(k, v)
+        import io
+        import core
+        core.load_extensions(only={"gh", "github"})
+        github = sys.modules["github"]
+        report = gitwire.pkt(b"unpack ok\n") + gitwire.pkt(b"ok refs/heads/x\n") + b"0000"
+        answer = gitwire.sideband(2, b"Resolving deltas: 100% (1/1)\n") + gitwire.sideband(1, report) + b"0000"
+
+        class Resp(io.BytesIO):
+            status, reason = 200, "OK"
+
+            def getheaders(self):
+                return [("Content-Type", "application/x-git-receive-pack-result"), ("Content-Length", str(len(answer)))]
+
+        class H:
+            def __init__(self):
+                self.wfile, self.head = io.BytesIO(), []
+
+            def send_response(self, s):
+                self.head.append(s)
+
+            def send_header(self, k, v):
+                self.head.append((k, v))
+
+            def end_headers(self):
+                pass
+        sess = core.Session({"id": "relay", "profile": "t", "cfg": {"gh": {"user": "agentbot"}}})
+        ev = {"id": 1, "session": "relay", "kind": "github", "targets": [], "actions": [], "request": "", "ts": 0}
+        h = H()
+        github.relay_push(h, sess, ev, Resp(answer), gitwire.PushReply(h, {"side-band-64k"}))
+        self.assertEqual(h.wfile.getvalue(), answer)
+        self.assertNotIn("upstream", ev)
+        self.assertNotIn("Content-Length", [x[0] for x in h.head if isinstance(x, tuple)])
+
+    def test_gh_failures_after_it_ran(self):
+        """gh ran and failed: a token without a scope is the user's to fix, and the agent is told;
+        any other failure only shows in the TUI, as gh's."""
+        sess = self.register("dev", ["gh:acme/widget"])
+        self.addCleanup(self.admin, "unregister", sess["id"])
+        r = self.gh("issue", "list", "--search", "needs-scope", sess=sess, expect=1)
+        self.assertIn("missing required scopes [read:project]", r.stderr)
+        self.assertIn("apod broker: allowed by your scope, refused by GitHub: the host's token for agentbot lacks the "
+                      "`read:project` scope", r.stderr)
+        self.assertIn("gh auth switch -h github.com -u agentbot && gh auth refresh -h github.com -s read:project", r.stderr)
+        ev = self.last_event(sess, "needs-scope")
+        self.assertEqual((ev["upstream"]["refused"], ev["upstream"]["pod_can_fix"]), ("token-scope", False))
+        self.assertIn(ev["id"], [x["id"] for x in self.state()["needs"]])
+        r = self.gh("issue", "view", "999", "--comments", "fails-plainly", sess=sess, expect=1)
+        self.assertNotIn("apod broker", r.stderr)
+        ev = self.last_event(sess, "fails-plainly")
+        self.assertEqual((ev["upstream"]["by"], ev["upstream"].get("refused"), ev["exit"]), ("gh", None, 1))
+        self.assertIn("Could not resolve", ev["upstream"]["detail"])
+        self.assertNotIn(ev["id"], [x["id"] for x in self.state()["needs"]])
+        # A refusal the pod had GitHub echo: a scope the token has, one the broker never suggests.
+        for forged in ("forged-workflow", "forged-admin"):
+            r = self.gh("issue", "list", "--search", forged, sess=sess, expect=1)
+            self.assertNotIn("apod broker", r.stderr)
+            self.assertNotIn("refused", self.last_event(sess, forged)["upstream"])
+        # The same command working again clears the entry.
+        self.gh("issue", "list", "--search", "fixed", sess=sess)
+        self.assertEqual([x for x in self.state()["needs"] if x["session"] == sess["id"]], [])
+
+    def test_gh_api_refusals(self):
+        sess = self.gh_api_session()
+        self.addCleanup(self.admin, "unregister", sess["id"])
+        tls, f = self.gh_api_tls(sess)
+        st, out = self.gh_api_call(tls, f, "GET", "/repos/acme/widget/needs-scope")
+        self.assertEqual(st, 403)
+        self.assertIn("Forbidden (apod broker: allowed by your scope, refused by GitHub: the host's token for agentbot "
+                      "lacks the `read:project` scope", out["message"])
+        ev = self.last_event(sess, "needs-scope")
+        self.assertEqual(ev["upstream"]["refused"], "token-scope")
+        # Gzipped, as GitHub answers gh: recognised, and the message sent unzipped with the broker's words.
+        st, out = self.gh_api_call(tls, f, "GET", "/repos/acme/widget/needs-scope-gzipped")
+        self.assertEqual(st, 403)
+        self.assertIn("Forbidden (apod broker: allowed by your scope, refused by GitHub", out["message"])
+        self.assertEqual(self.last_event(sess, "needs-scope-gzipped")["upstream"]["refused"], "token-scope")
+        # A 404 the token isn't to blame for: GitHub's answer as it is; the event says it failed.
+        st, out = self.gh_api_call(tls, f, "GET", "/repos/acme/widget/not-there")
+        self.assertEqual((st, out), (404, {"message": "Not Found"}))
+        self.assertNotIn("refused", self.last_event(sess, "not-there")["upstream"])
+        tls.close()
+
+    def test_launch_warns_of_a_token_without_workflow(self):
+        line = "Pushes that add, change or delete files under .github/workflows/ will be refused by GitHub"
+        for user, scope, warned in (("noworkflow", "gh:acme/widget", True), ("agentbot", "gh:acme/widget", False),
+                                    ("noworkflow", "gh:acme/widget:read", False), ("finegrained", "gh:acme/widget", False)):
+            with self.subTest(user=user, scope=scope):
+                sess = self.register("dev", [scope], user=user)
+                self.assertEqual(line in sess["context"], warned, sess["context"])
+                if warned:
+                    self.assertIn("the token for noworkflow lacks the workflow scope", sess["context"])
+
+    def test_tui_needs_you(self):
+        tui = self.tui()
+        up = {"by": "GitHub", "refused": "workflow-scope", "pod_can_fix": False,
+              "cause": "the host's token for marclawclaw lacks the `workflow` scope",
+              "fix": "gh auth switch -h github.com -u marclawclaw && gh auth refresh -h github.com -s workflow",
+              "where": "host", "then": "tell the agent to retry it", "detail": "! [remote rejected] dev -> dev (refusing...)"}
+        ev = {"id": 6870, "ts": time.time(), "session": "s1", "name": "[nanoclaw] dev", "profile": "marclaw", "role": "dev",
+              "accounts": {"gh": "marclawclaw"}, "project": "/p", "kind": "github",
+              "request": "git push --force github.com/marclawclaw/nanoclaw refs/heads/dev", "actions": ["github:push force"],
+              "targets": [["gh", "marclawclaw/nanoclaw"]], "missing": [], "out": [], "raise": [],
+              "decision": "approved (session)", "reason": "", "exit": None, "upstream": up}
+        st = {"sessions": [{"id": "s1", "name": "[nanoclaw] dev"}], "pending": [], "needs": [ev], "events": [ev],
+              "grants": {}, "ask_timeout": 90}
+        sec = tui.tui_sections("requests", st)
+        self.assertEqual([head for head, _ in sec], ["Needs you (1)", "Waiting for approval (0)", "Recent requests"])
+        key, text, style, item = sec[0][1][0]
+        self.assertEqual((key, style), (("need", 6870), "bad"))
+        self.assertRegex(text, r"6870 +\[nanoclaw\] dev +BLOCKED by GitHub +git push --force github.com/marclawclaw")
+        rows = [r for _, rs in sec for r in rs]
+        recent = next(r for r in rows if r[0] == ("ev", 6870))
+        self.assertIn("GitHub refused", recent[1])
+        self.assertEqual(recent[2], "bad")
+        lines = tui.tui_detail_lines(item, st)
+        self.assertIn("approved (session) · BLOCKED: GitHub refused it", lines)
+        self.assertIn("cause: the host's token for marclawclaw lacks the `workflow` scope", lines)
+        self.assertIn("fix (on the host): " + up["fix"], lines)
+        self.assertIn("the agent was told: it can't fix this from the pod", lines)
+        buttons = tui.tui_buttons("requests", item)
+        self.assertIn(("c", "Copy fix"), buttons)
+        self.assertIn(("x", "Dismiss"), buttons)
+        self.assertIn(("y", "Copy"), buttons)
+        self.assertEqual(tui.footer_fit(buttons, 500), buttons)
+        self.assertIn(b"state=blocked:app=apod-broker", tui.status_seq([], [ev]))
+        self.assertIn("is blocked by GitHub", base64.b64decode(tui.status_seq([], [ev]).split(b"msg=")[1][:-2]).decode())
+        # Dismissed (or fixed): it leaves "Needs you"; the request still shows what happened.
+        st["needs"] = []
+        sec = tui.tui_sections("requests", st)
+        self.assertEqual([head for head, _ in sec], ["Waiting for approval (0)", "Recent requests"])
+        rows = [r for _, rs in sec for r in rs]
+        item = next(r[3] for r in rows if r[0] == ("ev", 6870))
+        self.assertNotIn(("x", "Dismiss"), tui.tui_buttons("requests", item))
+        self.assertEqual(tui.status_seq([], []), tui.STATUS_CLEAR)
+        # A failure nobody recognised: "gh failed", what it said, no fix.
+        ev2 = dict(ev, id=6871, decision="allowed", upstream={"by": "gh", "pod_can_fix": None, "detail": "HTTP 422"})
+        lines = tui.tui_detail_lines(ev2, st)
+        self.assertIn("allowed by the scope · then it failed (gh)", lines)
+        self.assertIn("gh said: HTTP 422", lines)
+        # Above waiting and recent, "Needs you" gets what it needs up to a third; they share the rest.
+        row = lambda n: [(("ev", i), f"row {i}", "", None) for i in range(n)]
+        three = [("Needs you (2)", row(2)), ("Waiting", row(1)), ("Recent requests", row(30))]
+        self.assertEqual(tui.section_heights(three, 20), [2, 1, 12])  # 20 - 3 headings - 2 blank lines
+        self.assertEqual(tui.section_heights([(three[0][0], row(10))] + three[1:], 20), [5, 1, 9])
+        lines = tui.tui_lines(three, None, {}, 20)
+        self.assertEqual(len(lines), 20)
+        self.assertEqual([l[1] for l in lines if l[2] == "head"][0], "Needs you (2)")
+        self.assertEqual(tui.tui_status(ev2), ("gh failed", "bad"))
+        self.assertEqual(tui.tui_buttons("requests", ev2)[0], ("y", "Copy"))
 
     # --- sign ------------------------------------------------------------------------------
 

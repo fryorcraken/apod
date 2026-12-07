@@ -20,7 +20,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from api import Provider, Request, check, provider, read_body, rejected_msg
+from api import Provider, Request, check, outcome, provider, read_body, rejected_msg
 
 CLIENT = Path(__file__).resolve().parent / "apod-clipboard"
 TYPES = ("image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/bmp")
@@ -86,9 +86,11 @@ def handle_read(h, sess, method):
             r = host_run(["xclip", "-selection", "clipboard", "-t", mime, "-o"])
     except (OSError, subprocess.TimeoutExpired) as e:
         ev["exit"] = -1
+        outcome(sess, ev, {"by": "the host's clipboard", "detail": str(e)})
         return h.send_json({"error": f"can't read the host's clipboard: {e}"}, 500)
     ev["exit"] = r.returncode
     if r.returncode or not r.stdout:
+        outcome(sess, ev, {"by": "the host's clipboard", "detail": r.stderr.decode("utf-8", "replace") or "nothing read"})
         return h.send_json({"error": f"reading the clipboard failed on the host: "
                                      f"{r.stderr.decode('utf-8', 'replace').strip()}"}, 500)
     if len(r.stdout) > LIMIT:

@@ -142,7 +142,7 @@ case ${words[2]} in
       local -a sub
       sub=('ui:terminal UI to approve requests (also plain apod broker)' 'log:recent requests (-f to follow, -n N)'
            'pending:requests waiting for approval' 'allow:approve a request (--session, --profile)'
-           'deny:deny a waiting request' 'sessions:sessions with their role and scope'
+           'deny:deny a waiting request' 'dismiss:take a request off "Needs you"' 'sessions:sessions with their role and scope'
            'roles:each role'"'"'s default levels; with NAME, what they allow' 'scopes:scope kinds and their levels; with KIND, what each allows' 'extensions:the extensions; with NAME, its guide and levels' 'grants:approvals saved for profiles (rm PROFILE ENTRY)'
            'keys:load keys the sessions use into the broker agent (after a restart)'
            'restart:restart the broker (sessions are kept)' 'stop:stop the broker')

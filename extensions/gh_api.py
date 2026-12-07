@@ -20,10 +20,12 @@ import shutil
 import ssl
 import tempfile
 import urllib.parse
+import zlib
 from pathlib import Path
 
 import gh
-from api import BDIR, BODY_LIMIT, LOCK, BrokerError, Provider, Request, check, provider, rejected_msg, run_quiet
+from api import (BDIR, BODY_LIMIT, LOCK, BrokerError, Provider, Request, check, outcome, provider, rejected_msg,
+                 run_quiet)
 
 HOST = "api.github.com"
 PLACEHOLDER = "apod-gh-api-placeholder-token"  # what gh auth token prints in the pod
@@ -162,7 +164,7 @@ def forward(sess, method, target, headers, body):
     try:
         token = gh.token_for(gh.gh_user(sess))
     except BrokerError as e:
-        return reply(502, str(e))
+        return reply(502, f"{e}. " + outcome(sess, ev, gh.login_problem(sess, e)))
     out = [(k, v) for k, v in headers if k.lower() not in DROP]
     out += [("Host", HOST), ("Authorization", f"Bearer {token}")]
     if body or method in ("POST", "PUT", "PATCH"):
@@ -177,11 +179,35 @@ def forward(sess, method, target, headers, body):
         data = r.read()
     except (OSError, http.client.HTTPException) as e:
         ev["exit"] = 502
+        outcome(sess, ev, {"by": "the network", "detail": f"the broker couldn't reach {HOST}: {e}"})
         return reply(502, f"the broker couldn't reach {HOST}: {e}")
     finally:
         c.close()
     ev["exit"] = r.status
     rh = [(k, v) for k, v in r.getheaders() if k.lower() not in DROP | {"set-cookie"}]
+    if r.status < 400:
+        outcome(sess, ev, None)
+        return r.status, r.reason, rh, data
+    # Refused: why, if it's the token's doing rather than the request's, goes in GitHub's message.
+    # gh asks for gzip (the pod's Accept-Encoding is passed on): read what GitHub said unzipped.
+    gzipped = (r.getheader("Content-Encoding") or "").lower() == "gzip"
+    try:
+        plain = zlib.decompress(data, 16 + zlib.MAX_WBITS) if gzipped else data
+    except zlib.error:
+        plain = b""
+    text = plain[:65536].decode(errors="replace")
+    up = gh.github_refusal(sess, text, r.getheaders(), r.status)
+    told = outcome(sess, ev, dict(up, detail=f"HTTP {r.status}: {text}") if up else
+                   {"by": "GitHub", "detail": f"HTTP {r.status} {r.reason}: {text}"})
+    if told:
+        try:
+            body = json.loads(plain)
+            if isinstance(body, dict) and isinstance(body.get("message"), str):
+                body["message"] += f" (apod broker: {told})"
+                data = json.dumps(body).encode()
+                rh = [(k, v) for k, v in rh if k.lower() != "content-encoding"]  # sent unzipped
+        except ValueError:
+            pass
     return r.status, r.reason, rh, data
 
 

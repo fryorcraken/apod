@@ -85,6 +85,9 @@ LOCK = threading.RLock()
 SESSIONS = {}   # id -> Session
 SERVERS = {}    # id -> [servers]
 PENDING = {}    # event id -> Pending
+# Requests the broker let through that then failed for a reason only the user can fix (an
+# outcome with pod_can_fix False): (session id, cause) -> the event. "Needs you" in the TUI.
+NEEDS = {}
 # When a TUI that sends desktop notifications ("seen"), or that shows "needs you" in its own
 # Herdr app terminal ("status"), last polled (time.monotonic()); 0 once it quit.
 TUI = {"seen": 0.0, "status": 0.0}
@@ -925,14 +928,14 @@ def live_session(session_id):
     return SESSIONS.get(session_id)
 
 
-def desktop_notify(ev):
+def desktop_notify(ev, title=None, body=None):
     # An open TUI notifies you through its terminal, which takes you to the TUI when you click;
     # notify-send's would be a second notification, one a click can't take anywhere.
     if time.monotonic() - TUI["seen"] < TUI_FRESH or not shutil.which("notify-send"):
         return
     try:
-        subprocess.Popen(["notify-send", "-a", "apod", f"apod broker: {ev.get('name') or ev['profile']} asks",
-                          f"{ev['request']}\napod broker allow {ev['id']}"],
+        subprocess.Popen(["notify-send", "-a", "apod", title or f"apod broker: {ev.get('name') or ev['profile']} asks",
+                          body or f"{ev['request']}\napod broker allow {ev['id']}"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     except OSError:
         pass
@@ -1001,6 +1004,162 @@ def waiting_msg(req, ev):
     return (f"`{req.display}` needs your approval ({ev['reason']}). Waiting up to {ASK_TIMEOUT}s. "
             f"On the host: apod broker allow {ev['id']} [--session|--profile], apod broker deny {ev['id']}, "
             f"or apod broker ui")
+
+
+# ---------------------------------------------------------------------------------------------
+# What happened after a request went ahead
+
+UPSTREAM_KEYS = ("by", "refused", "cause", "detail", "fix", "where", "then", "pod_can_fix")
+
+
+def clean_text(text, limit=600):
+    """What an upstream said, for the log, the TUI and herdr: no colours or control characters,
+    blank lines dropped, its end kept (where tools say what went wrong)."""
+    text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", text or "")
+    lines = [re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", " ", ln).rstrip() for ln in text.replace("\r", "\n").split("\n")]
+    text = "\n".join(ln for ln in lines if ln.strip())
+    return text if len(text) <= limit else "…" + text[-limit:]
+
+
+def outcome(sess, ev, up=None, also=()):
+    """What happened once the broker let a request through and ran it (or sent it on), for the
+    agent, the TUI and the log. up=None: it worked. Otherwise, it failed there, as a dict:
+
+      by           who failed or refused it ("GitHub", "Radicle", "gh", "ssh-keygen")
+      refused      a short name for a cause the extension recognised ("workflow-scope"); "" when not
+      cause        that cause, in a sentence
+      detail       what the upstream said (cut to its end)
+      fix          the command or step that resolves it
+      where        where that's done: "host", "pod", "github"
+      then         what to do once it's fixed
+      pod_can_fix  False: only the user can fix it; True: the agent can; None: not known
+
+    The event gets it as "upstream" and log.jsonl a record {"id", "session", "ts", "upstream"}
+    after the request's (the log stays append-only). One the pod can't fix waits under "Needs
+    you" (the TUI, apod broker log, the agent's herdr pane and terminal) until the user
+    dismisses it, the same session's next request of the same kind on the same target works, or
+    the session ends. Returns what to tell the agent ("" for a failure nobody recognised: what
+    the upstream said is enough). also: the request's other events (a push and its force push),
+    which get the same, without waiting under "Needs you" again."""
+    if up is None:
+        for e in (ev, *also):
+            clear_needs(sess.id, e)
+        return ""
+    up = {k: up.get(k) for k in UPSTREAM_KEYS if up.get(k) not in (None, "")} | \
+        {"pod_can_fix": up.get("pod_can_fix"), "by": up.get("by") or "the upstream"}
+    if "detail" in up:
+        up["detail"] = clean_text(up["detail"])
+    with LOCK:
+        for e in (ev, *also):
+            e["upstream"] = up
+    try:
+        with LOGF.open("a") as f:
+            for e in (ev, *also):
+                f.write(json.dumps({"id": e["id"], "session": e["session"], "ts": now(), "upstream": up}) + "\n")
+    except OSError:
+        pass
+    if up["pod_can_fix"] is False:
+        # By cause, not its short name: "no-access" to two repositories is two things to fix.
+        key = (sess.id, up.get("cause") or up.get("refused") or up.get("detail") or "failed")
+        with LOCK:
+            old = NEEDS.get(key)
+            NEEDS[key] = ev
+        if old is not None and old is not ev:
+            herdr.unblocked(sess, old)
+        herdr.blocked(sess, ev, terminal=time.monotonic() - TUI["status"] >= TUI_FRESH, msg=needs_msg(ev))
+        desktop_notify(ev, f"apod broker: {ev.get('name') or ev['profile']} is blocked by {up['by']}",
+                       f"{up.get('cause', '')}\nfix: {up.get('fix', '')}")
+    return upstream_msg(up)
+
+
+def needs_msg(ev):
+    up = ev.get("upstream") or {}
+    return f"apod broker: BLOCKED by {up.get('by')}: {up.get('cause') or up.get('detail') or ev['request']}"
+
+
+def upstream_msg(up):
+    """What the agent is told of a recognised failure."""
+    if not up.get("cause"):
+        return ""
+    msg = f"allowed by your scope, refused by {up['by']}: {up['cause'].rstrip('.')}."
+    if up["pod_can_fix"] is False:
+        msg += (" This can't be fixed from the pod: the user has to fix it" + (" on the host" if up.get("where") == "host"
+                else " on GitHub" if up.get("where") == "github" else "") +
+                "; don't retry it, or work around it (other remotes or accounts, rebasing, rewriting history); "
+                "tell the user." + (f" Ask them to {'run, on the host,' if up.get('where') == 'host' else 'do this:'} "
+                                    f"`{up['fix']}`" if up.get("fix") else "") +
+                (f", then {up['then']}." if up.get("then") else "."))
+    elif up.get("fix"):
+        msg += f" To fix it: {up['fix']}."
+    return msg
+
+
+def clear_needs(sid, ev=None):
+    """Take out of "Needs you" a session's entries: all of them (ev None: the session ended), or
+    those a request that worked shows are fixed: the same kind and action (any, for an entry
+    whose request had none: a push's ref advertisement), on a target of theirs."""
+    with LOCK:
+        gone = []
+        for key, old in list(NEEDS.items()):
+            if key[0] != sid:
+                continue
+            if ev is not None:
+                if old["kind"] != ev["kind"] or old["id"] == ev["id"]:
+                    continue
+                if not {tuple(t) for t in old["targets"]} & {tuple(t) for t in ev["targets"]}:
+                    continue
+                # The same action, not just the same command: gh pr view working says nothing of
+                # gh pr create, nor a GET of the API of a POST.
+                if old["actions"] and not set(old["actions"]) & set(ev["actions"]):
+                    continue
+            gone.append(NEEDS.pop(key))
+    sess = SESSIONS.get(sid)
+    for old in gone:
+        if sess is not None:
+            herdr.unblocked(sess, old)
+    return gone
+
+
+def dismiss(eid):
+    """The user dismissed a "Needs you" entry."""
+    with LOCK:
+        gone = [(k, e) for k, e in NEEDS.items() if e["id"] == eid]
+        for k, _ in gone:
+            NEEDS.pop(k)
+    if not gone:
+        raise BrokerError(f"request {eid} isn't waiting on you")
+    for (sid, _), e in gone:
+        if SESSIONS.get(sid) is not None:
+            herdr.unblocked(SESSIONS[sid], e)
+    return gone[0][1]
+
+
+def agent_refusal(text, by):
+    """A failure to sign with a key of the broker's ssh-agent because it isn't loaded (its lifetime
+    ended, or the broker started again): an outcome only the user can fix, or None."""
+    if re.search(r"[Cc]ouldn't find key in agent|[Cc]ouldn't get agent socket|communication with agent failed|"
+                 r"key (?:was )?not (?:found|loaded) in (?:the )?(?:ssh-)?agent", text or ""):
+        return {"by": by, "refused": "key-not-loaded", "where": "host", "pod_can_fix": False,
+                "cause": "the key isn't loaded in the broker's ssh-agent (its lifetime ended, or the broker restarted)",
+                "fix": "apod broker keys", "then": "tell the agent to retry it"}
+    return None
+
+
+def event_for(sess, req, within=600, again=True):
+    """The event of a request the broker let through without checking it again, to hang an
+    outcome on: for a later round of one operation (a fetch's negotiation, again=True), the
+    newest allowed one of this session with the same display; else (a push's ref advertisement
+    in scope, again=False) a new one, allowed and logged."""
+    with LOCK:
+        events = list(EVENTS) if again else []
+    for e in reversed(events):
+        if e["session"] == sess.id and e["request"] == req.display and now() - e["ts"] < within \
+                and e["decision"].startswith(("allowed", "approved")):
+            return e
+    ev = new_event(sess, req)
+    ev["decision"] = "allowed"
+    log_event(ev)
+    return ev
 
 
 def decide(eid, how):
@@ -1489,6 +1648,7 @@ def check_pod_setup(out):
 
 
 def unregister(sid):
+    clear_needs(sid)
     with LOCK:
         SESSIONS.pop(sid, None)
         for srv in SERVERS.pop(sid, []):
@@ -1506,6 +1666,7 @@ def state():
         return {"sessions": [dict(s.data(), scope_list=s.scope_list(levels=True), name=s.title(), accounts=s.accounts())
                              for s in SESSIONS.values()],
                 "pending": [p.ev for p in PENDING.values()],
+                "needs": sorted(NEEDS.values(), key=lambda e: e["ts"]),
                 "events": list(EVENTS)[-200:],
                 "grants": load_grants()["profiles"],
                 "ask_timeout": ASK_TIMEOUT}
@@ -1576,6 +1737,8 @@ def admin_call(path, body):
         return {"ok": True}
     if path == "/decide":
         return decide(int(body["id"]), body["how"])
+    if path == "/dismiss":
+        return dismiss(int(body["id"]))
     if path == "/grants/remove":
         with LOCK:
             g = load_grants()
@@ -1608,8 +1771,11 @@ def admin_call(path, body):
                 TUI["status"] = 0.0
                 with LOCK:
                     pend = [p.ev for p in PENDING.values()]
+                    needs = list(NEEDS.values())
                 for ev in pend:
                     herdr.blocked(SESSIONS.get(ev["session"]), ev, pane=False)
+                for ev in needs:
+                    herdr.blocked(SESSIONS.get(ev["session"]), ev, pane=False, msg=needs_msg(ev))
         return state()
     if path == "/keys":
         return {"keys": key_report(), "need_keys": needed_keys(), "agent": str(AGENT)}
@@ -1838,6 +2004,12 @@ def print_event(e):
         line += f"  [{tg}]"
     if e.get("reason") and not e["decision"].startswith("allowed"):
         line += f"\n       {e['reason']}"
+    up = e.get("upstream")
+    if up:
+        what = up.get("cause") or ((up.get("detail") or "").splitlines() or [""])[-1]
+        head = (f"BLOCKED by {up['by']}" if up.get("pod_can_fix") is False else
+                f"refused by {up['by']}" if up.get("cause") else f"failed ({up['by']})")
+        line += f"\n       {head}: {what or '-'}" + (f" · fix: {up['fix']}" if up.get("fix") else "")
     print(line)
 
 
@@ -2047,7 +2219,7 @@ def roles_plain():
 
 USAGE = """usage: apod broker [ui]                      approve requests in a terminal UI
        apod broker log [-f] [-n N] | pending | sessions | roles [NAME] | scopes [KIND] | extensions [NAME]
-       apod broker allow ID [--session|--profile] | deny ID
+       apod broker allow ID [--session|--profile] | deny ID | dismiss ID
        apod broker grants [rm PROFILE ENTRY] | keys | restart | stop"""
 
 
@@ -2133,11 +2305,18 @@ def main(argv, script):
                    "session" if "--session" in args else "once")
             ev = client("/decide", {"id": int(args[0]), "how": how})
             print(f"apod broker: {'denied' if how == 'deny' else 'allowed (' + how + ')'}: {ev['request']}")
+        elif cmd == "dismiss":
+            if len(args) != 1:
+                sys.exit("usage: apod broker dismiss ID (a request under \"Needs you\")")
+            ev = client("/dismiss", {"id": int(args[0])})
+            print(f"apod broker: dismissed: {ev['request']}")
         elif cmd == "pending":
             st = client("/state", {})
+            for e in st.get("needs", []):
+                print_event(e)
             for e in st["pending"]:
                 print_event(e)
-            if not st["pending"]:
+            if not st["pending"] and not st.get("needs"):
                 print("apod broker: nothing waiting for approval", file=sys.stderr)
         elif cmd == "log":
             n = int(args[args.index("-n") + 1]) if "-n" in args else 30
@@ -2145,9 +2324,10 @@ def main(argv, script):
             while True:
                 st = client("/state", {})
                 for e in st["events"][-n:] if first else st["events"]:
-                    if shown.get(e["id"]) != e["decision"]:
+                    # Again once what happened upstream is known.
+                    if shown.get(e["id"]) != (e["decision"], bool(e.get("upstream"))):
                         print_event(e)
-                        shown[e["id"]] = e["decision"]
+                        shown[e["id"]] = (e["decision"], bool(e.get("upstream")))
                 sys.stdout.flush()
                 if "-f" not in args:
                     break
