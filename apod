@@ -258,7 +258,7 @@ case ${1:-} in
     rusage() { echo "usage: apod resume [--list|--latest|--claude] [launch options] [dir] | --done [dir]" >&2; exit 2; }
     while [ $# -gt 0 ]; do
       case $1 in
-        --list) mode=list ;; --latest) mode=latest ;; --claude) mode=claude ;; --done) mode=done ;;
+        --list) mode=list ;; --latest) mode=latest ;; --claude) mode=claude ;; --done) mode=mark ;;
         -p|--preset|-i|--image|-c|--connectors|-m|--ro|--rw|--role|--persona|--gh-user|--scope)
           [ $# -ge 2 ] || rusage; more+=("$1" "$2"); shift ;;
         --no-broker) more+=("$1") ;;
@@ -268,7 +268,7 @@ case ${1:-} in
       esac
       shift
     done
-    [ "$mode" != done ] || [ ${#more[@]} -eq 0 ] || rusage
+    [ "$mode" != mark ] || [ ${#more[@]} -eq 0 ] || rusage
     # The relaunch's options, in ropts: the recorded ones (opts), then the given ones (more), as if typed
     # after them: --scope, --ro, --rw, -p and -c add, --role, -i and --gh-user replace. Recorded ones
     # that a given one makes pointless are left out, so that the history doesn't grow with each
@@ -470,7 +470,7 @@ EOF
     for v in sids lines labels panes profs; do
       declare -n arr=$v; tmp=(); for i in "${order[@]}"; do tmp+=("${arr[$i]}"); done; arr=("${tmp[@]}"); unset -n arr
     done
-    if [ "$mode" = done ]; then
+    if [ "$mode" = mark ]; then
       for i in "${!labels[@]}"; do printf '%2d) %s\n' "$((i + 1))" "${labels[$i]}" >&2; done
       read -rp "Mark which as done (not offered again; transcripts kept)? [numbers, none to cancel] " ns < /dev/tty
       marks=()
