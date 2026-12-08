@@ -1349,10 +1349,11 @@ variable among `$APOD_PANE_ENV` (default `HERDR_PANE_ID HC_SCOPE`); a tab whose 
 Claude launch's profile.
 
 `apod resume --done` lists the same sessions and marks those you choose done (numbers apart by
-spaces or commas, ranges like `2-4`, or `all`; in `resume-done`, next to `history.jsonl`): resume
-doesn't offer them again, unless one is launched again later. Their transcripts and work logs stay, for reports. Sessions of a folder that's gone
-(a removed worktree) aren't offered either, as resume lists a folder's own; they come back if a
-folder is made again at the same path.
+spaces, commas or semicolons, ranges like `2-4`, or `all`; in `resume-done`, next to
+`history.jsonl`): resume doesn't offer them again, unless one is launched again later. Their
+transcripts and work logs stay, for reports. Sessions of a folder that's gone (a removed worktree)
+aren't offered either, as resume lists a folder's own; they come back if a folder is made again at
+the same path.
 
 opencode keeps its sessions in a database in the profile's home
 (`.local/share/opencode/opencode.db`), which resume reads (Python's `sqlite3`); opencode launches

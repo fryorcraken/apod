@@ -476,11 +476,15 @@ EOF
       # Numbers and ranges, apart by spaces, commas or semicolons, in any order; one given twice
       # is marked once. Nothing is marked if one isn't in the list. read -a: no glob of a word.
       words=(); read -ra words <<< "${ns//[,;]/ }"
+      # Cancelled: nothing typed, or none.
+      [ ${#words[@]} -gt 0 ] && [ "${words[*],,}" != none ] || { echo "apod: nothing marked" >&2; exit 0; }
       marks=(); declare -A seen=()
       for w in ${words[@]+"${words[@]}"}; do
         if [[ ${w,,} = all ]]; then from=1; to=${#sids[@]}
-        elif [[ $w =~ ^([0-9]+)$ ]]; then from=$((10#$w)); to=$from
-        elif [[ $w =~ ^([0-9]+)-([0-9]+)$ ]]; then  # 10#: no octal for a leading 0
+        # At most 9 digits past leading 0s: a longer number would wrap around in $((...)), and
+        # 18446744073709551617 would mark the first. 10#: no octal for a leading 0.
+        elif [[ $w =~ ^0*([0-9]{1,9})$ ]]; then from=$((10#${BASH_REMATCH[1]})); to=$from
+        elif [[ $w =~ ^0*([0-9]{1,9})-0*([0-9]{1,9})$ ]]; then
           from=$((10#${BASH_REMATCH[1]})); to=$((10#${BASH_REMATCH[2]}))
           [ "$from" -le "$to" ] || { n=$from; from=$to; to=$n; }
         else echo "apod: no such choice: $w (nothing marked)" >&2; exit 2; fi

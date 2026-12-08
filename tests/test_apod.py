@@ -1624,18 +1624,24 @@ class ResumeTest(Launcher, unittest.TestCase):
 
     def test_mark_done_choices(self):
         """apod resume --done takes numbers apart by commas, spaces or semicolons, ranges and all; a
-        number given twice is marked once; one not in the list marks nothing."""
+        number given twice is marked once; one not in the list marks nothing, and nothing or none
+        cancels."""
         ids = [f"00000000-0000-4000-8000-0000000000{i:02x}" for i in range(1, 6)]
         for i, sid in enumerate(ids):
             self.transcript("bot", sid, (f"session {i + 1}",))
             self.changed_at("bot", sid, 2_000_000_000 - i)  # listed in this order
         self.entries(*((100 + i, "bot", "claude", sid) for i, sid in enumerate(ids)))
         done = self.P.history.parent / "resume-done"
-        for bad in ("2,6", "0", "x", "1-9"):
+        for bad in ("2,6", "0", "x", "1-9", "18446744073709551617", "1-18446744073709551617"):
             code, err = self.mark_done(bad)
             self.assertEqual(code, 2, err)
             self.assertIn("no such choice", err)
             self.assertFalse(done.exists() and done.read_text(), bad)
+        for cancel in ("", " None "):
+            code, err = self.mark_done(cancel)
+            self.assertEqual(code, 0, err)
+            self.assertIn("nothing marked", err)
+            self.assertFalse(done.exists() and done.read_text(), cancel)
         code, err = self.mark_done(" 4-3, 1;01  1,")
         self.assertEqual(code, 0, err)
         self.assertEqual([l.split()[1] for l in done.read_text().splitlines()], [ids[2], ids[3], ids[0]])
