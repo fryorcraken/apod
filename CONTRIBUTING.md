@@ -13,6 +13,7 @@ agents alike.
 | `_apod`                  | zsh completion for `apod`.                                                                                                                                                               |
 | `apod-broker`, `broker/` | The broker: `core.py` (sessions, scope and levels, roles, approvals, admin commands), `api.py` (what extensions may import), `gitwire.py`, `tui.py`, `pod-shim` (the pod-side commands). |
 | `broker/paths.py`        | Where apod's files are (the XDG layout, or the legacy `~/.agent-pod`): everything asks it, `apod` through `apod-broker paths --json`.                                                    |
+| `broker/images.py`       | The order `apod images rebuild` builds the images in, from their Containerfiles (`apod-broker images-order`).                                                                            |
 | `broker/profiles.py`     | Reads a profile and its presets (`apod-broker profile`, `apod-broker presets`), the mount guard, `apod migrate`.                                                                         |
 | `extensions/`            | The shipped broker extensions, one file each.                                                                                                                                            |
 | `roles.toml`             | The built-in roles: named sets of default levels.                                                                                                                                        |

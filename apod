@@ -185,7 +185,8 @@ case ${1:-} in
   images)
     # The images: `apod images [list]` shows them, `apod images rebuild` runs podman build for
     # each: `apod`, from this checkout's Containerfile (context: the checkout), and one per
-    # images/Containerfile.NAME in the config folder (tagged NAME, that folder the context).
+    # images/Containerfile.NAME in the config folder (tagged NAME, that folder the context), each
+    # after the ones it is built on (below).
     # After -- (rebuild only) go podman build's own arguments, as they are.
     need_python; load_paths; imgdir=$(P .images)
     shift; sub=list
@@ -230,6 +231,13 @@ case ${1:-} in
       done
     fi
     [ "${#sel[@]}" -gt 0 ] || { echo "apod: images: none (your images: $imgdir/Containerfile.NAME)" >&2; exit 1; }
+    # Each image after the ones it is built on (broker/images.py reads the Containerfiles);
+    # otherwise in the order above. Images built on each other in a loop: rebuild stops, list warns.
+    # A dependency that isn't selected isn't added: naming zig rebuilds zig only, on go as it is.
+    pairs=(); for n in "${sel[@]}"; do pairs+=("$n" "${img_file[$n]}"); done
+    lflag=(); [ "$sub" = rebuild ] || lflag=(--list)
+    sorted=$(python3 "$apoddir/apod-broker" images-order ${lflag[@]+"${lflag[@]}"} "${pairs[@]}") || exit 2
+    mapfile -t sel <<<"$sorted"
     # What it is about to do, before any of it.
     if [ "$sub" = rebuild ]; then echo "apod: rebuilding ${#sel[@]} image(s), in this order:"; fi
     for n in "${sel[@]}"; do

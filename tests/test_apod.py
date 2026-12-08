@@ -1254,6 +1254,53 @@ class RebuildTest(Launcher, unittest.TestCase):
         self.assertEqual([b[0] for b in built], ["apod", "go"])
         self.assertIn("images: go failed; not building the rest", r.stderr)
 
+    def image(self, name, text):
+        f = self.P.images / f"Containerfile.{name}"
+        f.write_text(text)
+        self.addCleanup(f.unlink)
+
+    def test_built_after_the_images_it_is_built_on(self):
+        self.image("app", "# FROM nothing\nfrom --platform=linux/amd64 localhost/zig:latest AS base\n"
+                          "COPY --from=go /usr/lib/go /opt/go\n")
+        self.image("base", "FROM localhost/app\n")
+        _, built = self.rebuild()
+        self.assertEqual([b[0] for b in built], ["apod", "go", "zig", "app", "base"])
+        r, built = self.rebuild("base", "app", "zig")
+        self.assertEqual([b[0] for b in built], ["zig", "app", "base"])
+        self.assertEqual([l.split()[0] for l in r.stdout.splitlines()[1:4]], ["zig", "app", "base"])
+
+    def test_its_own_stages_and_itself_are_not_images(self):
+        # aa's stage zig and go's FROM go (itself) don't order them: name order stays.
+        self.image("aa", "FROM localhost/apod AS zig\nRUN true\nFROM zig\nCOPY --from=zig /a /a\n")
+        (self.P.images / "Containerfile.go").write_text("FROM go\n")
+        self.addCleanup((self.P.images / "Containerfile.go").write_text, "FROM localhost/apod\n")
+        self.assertEqual([b[0] for b in self.rebuild()[1]], ["apod", "aa", "go", "zig"])
+
+    def test_what_isnt_an_instruction_and_what_is(self):
+        # Not instructions: a heredoc's body, a comment. Instructions: a continued FROM, CRLF
+        # lines, a RUN --mount's from=, a FROM's ${ARG}, under # escape=`.
+        self.image("aa", "RUN python3 - <<'EOF'\nfrom zig import x\nEOF\n# FROM zig\nCOPY --from= /a /a\n")
+        self.image("ab", "FROM --platform=linux/amd64 \\\n  # a comment\n  localhost/zig\n")
+        self.image("ac", "FROM localhost/apod\r\nCOPY --from=localhost/zig:latest /a /a\r\n")
+        self.image("ad", "FROM localhost/apod\nRUN --network=none --mount=type=bind,from=zig,target=/z true\n")
+        self.image("ae", "ARG BASE=localhost/zig\nFROM ${BASE}\n")
+        self.image("af", "# escape=`\nFROM `\n  zig\n")
+        r, built = self.rebuild()
+        self.assertEqual(r.stderr, "")
+        self.assertEqual([b[0] for b in built], ["apod", "aa", "go", "zig", "ab", "ac", "ad", "ae", "af"])
+
+    def test_a_loop_builds_nothing_and_is_listed_in_name_order(self):
+        self.image("aa", "FROM bb\n")
+        self.image("bb", "FROM localhost/aa\n")
+        self.image("cc", "FROM aa\n")
+        r, built = self.rebuild(expect=2)
+        self.assertEqual(built, [])
+        self.assertIn("images: aa bb are built on each other in a loop", r.stderr)
+        r = subprocess.run([APOD, "images"], env=self.env, cwd=self.tmp, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("in a loop", r.stderr)
+        self.assertEqual([l.split()[0] for l in r.stdout.splitlines()], ["apod", "aa", "bb", "cc", "go", "zig"])
+
     def test_a_user_apod_image_is_refused(self):
         f = self.P.images / "Containerfile.apod"
         f.write_text("FROM scratch\n")

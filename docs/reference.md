@@ -26,7 +26,7 @@ apod ps                                                  running pods: profile, 
 apod profiles                                            profiles: broker role, GitHub token, Google login
 apod presets                                             presets: what each sets, and its description
 apod images [list] [--system|--user] [IMAGE]              the images: `apod`, and images/Containerfile.NAME of the config folder
-apod images rebuild [--dry-run] [--system|--user] [IMAGE] [-- ARGS]   podman build them, listing them first (ARGS to podman build)
+apod images rebuild [--dry-run] [--system|--user] [IMAGE] [-- ARGS]   podman build them, each after the ones it's built on, listing them first (ARGS to podman build)
 apod token <profile> [--rm]                              set, replace or remove a profile's GitHub token
 apod google-auth <profile>                               sign a profile in to Google for google-docs-mcp
 apod selinux [install|remove|status]                     SELinux labelling for broker and ssh-agent pods

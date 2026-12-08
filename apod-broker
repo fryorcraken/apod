@@ -18,6 +18,10 @@ if sys.argv[1:2] in (["profile"], ["presets"], ["migrate"]):  # settings: need n
     sys.exit({"profile": profiles.main, "presets": profiles.presets_main,
               "migrate": profiles.migrate_main}[sys.argv[1]](sys.argv[2:]))
 
+if sys.argv[1:2] == ["images-order"]:  # the order apod images rebuild builds them in
+    import images  # noqa: E402
+    sys.exit(images.main(sys.argv[2:]))
+
 import core  # noqa: E402
 core.load_extensions()  # extensions/*.py (gh, github, rad, sign, ssh, notify), and yours in extensions/ of apod's config folder
 

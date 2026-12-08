@@ -1130,12 +1130,17 @@ image = "go"
 Put tools under `/opt`, not the home folder, so the mounted home can't hide them.
 
 **Rebuilding.** `apod images` lists the images, `apod images rebuild` builds `apod` from the checkout's `Containerfile`, then every
-`~/.config/apod/images/Containerfile.NAME` as image `NAME` (the `images` folder is the context), in
-that order (`apod` first, then by name), so images built `FROM localhost/apod` get the fresh one. Name images to rebuild only
-those (`apod images rebuild apod go`), `--system` or `--user` for one kind, `--dry-run` to see the
-commands. It lists the images it is about to build first. It doesn't read `FROM` lines: an image built on
-another of yours is built in name order, so run the parent first (`apod images rebuild zig`) if the
-order is wrong. Everything after `--` goes to `podman build` as it is, for `--no-cache` or
+`~/.config/apod/images/Containerfile.NAME` as image `NAME` (the `images` folder is the context),
+each after the images it is built on: a `FROM`, `COPY --from` or `RUN --mount=...,from=` naming
+another of them (`NAME` or `localhost/NAME`, untagged or `:latest`; a `FROM ${ARG}` takes the
+default of an `ARG` above the first `FROM`) puts that one first, so images built `FROM localhost/apod`
+get the fresh one, and an image built on another of yours gets that one fresh too. Otherwise the
+order is `apod` first, then by name; images built on each other in a loop stop it before any build
+(`apod images` warns and lists them in name order).
+Name images to rebuild only those (`apod images rebuild apod go`, still in that order), `--system`
+or `--user` for one kind, `--dry-run` to see the commands. Naming an image doesn't add the ones it
+is built on: name them too to refresh them. It lists the images it is about to build first, in
+order. Everything after `--` goes to `podman build` as it is, for `--no-cache` or
 `--pull=newer`. The `apod` image's Claude Code and opencode installs are its last steps, behind a
 `CLIENTS_REV` build argument that `apod images rebuild` sets to the current time: every rebuild
 fetches the latest of both and still reuses the cached layers before them (so the dnf packages
