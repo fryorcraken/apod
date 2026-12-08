@@ -1589,33 +1589,59 @@ class ResumeTest(Launcher, unittest.TestCase):
 
     def test_mark_done(self):
         """apod resume --done lists the sessions, and marks those chosen, in its terminal."""
-        import fcntl
-        import pty
-        import termios
         a, b = "00000000-0000-4000-8000-0000000000aa", "00000000-0000-4000-8000-0000000000bb"
         self.transcript("bot", a, ("the first one",))
         self.transcript("bot", b, ("the second one",))
         self.changed_at("bot", a, 2_000_000_000)
         self.changed_at("bot", b, 1_900_000_000)
         self.entries((100, "bot", "claude", b), (200, "bot", "claude", a))
-        master, slave = pty.openpty()
-        self.addCleanup(os.close, master)
-
-        def ctty():
-            os.setsid()
-            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-        os.write(master, b"1\n")  # the first listed: a, the last changed
-        p = subprocess.Popen([APOD, "resume", "--done", str(self.proj)], env=self.env, cwd=self.tmp, stdin=slave,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=ctty)
-        os.close(slave)
-        _, err = p.communicate(timeout=120)
-        self.assertEqual(p.returncode, 0, err)
+        code, err = self.mark_done("1")  # the first listed: a, the last changed
+        self.assertEqual(code, 0, err)
         self.assertIn(" 1) ", err)
         self.assertIn("apod: done: ", err)
         self.assertIn("the first one", err)
         self.assertRegex((self.P.history.parent / "resume-done").read_text(), rf"^\d+ {a}\n$")
         argv, err = self.resume(str(self.proj))
         self.assertEqual(argv[argv.index("--resume") + 1], b)
+
+    def mark_done(self, answer):
+        """Run apod resume --done in a terminal of its own, answering it; returns (code, stderr)."""
+        import fcntl
+        import pty
+        import termios
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+
+        def ctty():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        os.write(master, answer.encode() + b"\n")
+        p = subprocess.Popen([APOD, "resume", "--done", str(self.proj)], env=self.env, cwd=self.tmp, stdin=slave,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=ctty)
+        os.close(slave)
+        _, err = p.communicate(timeout=120)
+        return p.returncode, err
+
+    def test_mark_done_choices(self):
+        """apod resume --done takes numbers apart by commas, spaces or semicolons, ranges and all; a
+        number given twice is marked once; one not in the list marks nothing."""
+        ids = [f"00000000-0000-4000-8000-0000000000{i:02x}" for i in range(1, 6)]
+        for i, sid in enumerate(ids):
+            self.transcript("bot", sid, (f"session {i + 1}",))
+            self.changed_at("bot", sid, 2_000_000_000 - i)  # listed in this order
+        self.entries(*((100 + i, "bot", "claude", sid) for i, sid in enumerate(ids)))
+        done = self.P.history.parent / "resume-done"
+        for bad in ("2,6", "0", "x", "1-9"):
+            code, err = self.mark_done(bad)
+            self.assertEqual(code, 2, err)
+            self.assertIn("no such choice", err)
+            self.assertFalse(done.exists() and done.read_text(), bad)
+        code, err = self.mark_done(" 4-3, 1;01  1,")
+        self.assertEqual(code, 0, err)
+        self.assertEqual([l.split()[1] for l in done.read_text().splitlines()], [ids[2], ids[3], ids[0]])
+        code, err = self.mark_done("ALL")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sorted(l.split()[1] for l in done.read_text().splitlines()[3:]), [ids[1], ids[4]])
 
     def test_a_session_name(self):
         """-n names a Claude session (claude --name). opencode can't name one from its command line:

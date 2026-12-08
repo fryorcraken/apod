@@ -472,11 +472,20 @@ EOF
     done
     if [ "$mode" = mark ]; then
       for i in "${!labels[@]}"; do printf '%2d) %s\n' "$((i + 1))" "${labels[$i]}" >&2; done
-      read -rp "Mark which as done (not offered again; transcripts kept)? [numbers, none to cancel] " ns < /dev/tty
-      marks=()
-      for n in $ns; do
-        [[ $n =~ ^[1-9][0-9]*$ ]] && [ "$n" -le ${#sids[@]} ] || { echo "apod: no such choice: $n" >&2; exit 2; }
-        marks+=("$n")
+      read -rp "Mark which as done (not offered again; transcripts kept)? [numbers, ranges (2-4) or all; none to cancel] " ns < /dev/tty
+      # Numbers and ranges, apart by spaces, commas or semicolons, in any order; one given twice
+      # is marked once. Nothing is marked if one isn't in the list. read -a: no glob of a word.
+      words=(); read -ra words <<< "${ns//[,;]/ }"
+      marks=(); declare -A seen=()
+      for w in ${words[@]+"${words[@]}"}; do
+        if [[ ${w,,} = all ]]; then from=1; to=${#sids[@]}
+        elif [[ $w =~ ^([0-9]+)$ ]]; then from=$((10#$w)); to=$from
+        elif [[ $w =~ ^([0-9]+)-([0-9]+)$ ]]; then  # 10#: no octal for a leading 0
+          from=$((10#${BASH_REMATCH[1]})); to=$((10#${BASH_REMATCH[2]}))
+          [ "$from" -le "$to" ] || { n=$from; from=$to; to=$n; }
+        else echo "apod: no such choice: $w (nothing marked)" >&2; exit 2; fi
+        [ "$from" -ge 1 ] && [ "$to" -le ${#sids[@]} ] || { echo "apod: no such choice: $w (the list goes from 1 to ${#sids[@]}; nothing marked)" >&2; exit 2; }
+        for ((n = from; n <= to; n++)); do [ -n "${seen[$n]-}" ] || { seen[$n]=1; marks+=("$n"); }; done
       done
       t=$(date +%s)
       for n in ${marks[@]+"${marks[@]}"}; do
