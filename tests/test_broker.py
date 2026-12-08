@@ -832,6 +832,34 @@ class BrokerTest(unittest.TestCase):
         self.write_profile("keyprof", f'[ssh]\nkey = "{key}"\nenabled = false\n')
         self.assertNotIn("keyprof [ssh]", self.admin("keys").stdout)
 
+    def test_keys_waits_for_another_apod_asking(self):
+        """While another apod asks for keys (it holds keys.lock, next to the broker's agent),
+        apod broker keys waits, and doesn't ask for a key that got loaded meanwhile."""
+        import fcntl
+        key = self.tmp / "waitkey"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "wk", "-f", key], check=True)
+        self.write_profile("waitprof", f'scope = ["ssh:devbox"]\n[ssh]\nkey = "{key}"\n')
+        self.admin("keys")  # starts the broker if it isn't running; loads the key
+        agent = dict(self.env, SSH_AUTH_SOCK=str(self.P.agent_sock))
+        subprocess.run(["ssh-add", "-q", "-d", key], env=agent, check=True)
+        errf = self.tmp / "waitkey.err"
+        with open(self.P.agent_sock.parent / "keys.lock", "w") as lock, open(errf, "w") as errw:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            p = subprocess.Popen([sys.executable, BROKER, "keys"], env=self.env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=errw, text=True)
+            self.addCleanup(lambda: p.poll() is None and p.kill())
+            for _ in range(300):  # until it says it waits (or stops)
+                if "another apod is asking" in errf.read_text() or p.poll() is not None:
+                    break
+                time.sleep(0.1)
+            self.assertIsNone(p.poll(), "apod broker keys didn't wait for the other apod")
+            subprocess.run(["ssh-add", "-q", key], env=agent, check=True)
+            p.wait(timeout=30)
+        err = errf.read_text()
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("another apod is asking for these keys", err)
+        self.assertIn(f"{key}: already unlocked (by another apod)", err)
+
     def tui(self):
         """The TUI's module, imported here (its core reads the test's folders)."""
         sys.path.insert(0, str(HERE / "broker"))

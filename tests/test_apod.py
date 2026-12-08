@@ -514,6 +514,54 @@ class ProfileTomlTest(Launcher, unittest.TestCase):
                          ["includeIf.gitdir:@TMP@/proj/.git.path", "includeIf.gitdir:@TMP@/mounts/sign-in/.git.path"])
         self.assertNotIn("commit.gpgsign", keys)
 
+    def test_launches_at_once_ask_for_a_key_once(self):
+        """While another apod asks for the keys (it holds keys.lock, next to the broker's agent),
+        a launch that needs one waits, and goes on without asking once the key is in the agent;
+        once the lock is free, it loads what is still missing itself."""
+        import fcntl
+        import time
+        self.toml_profile("keyer", f"""\
+            role = "dev"
+            scope = ["gh:acme/*"]
+            [gh]
+            user = "agentbot"
+            [git-sign]
+            key = "{self.tmp / "key"}"
+            """)
+        self.launch("keyer")  # starts the broker; the key (no passphrase) is loaded
+        agent = dict(self.env, SSH_AUTH_SOCK=str(self.P.agent_sock))
+
+        def held():
+            out = subprocess.run(["ssh-add", "-L"], env=agent, capture_output=True, text=True).stdout
+            return (self.tmp / "key.pub").read_text().split()[1] in out
+
+        self.assertTrue(held())
+        for other_loads in (True, False):
+            subprocess.run(["ssh-add", "-D"], env=agent, capture_output=True, check=True)
+            errf = self.tmp / f"keyer-{other_loads}.err"
+            with open(self.P.agent_sock.parent / "keys.lock", "w") as lock, open(errf, "w") as errw:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                # A session of its own: no terminal to ask on.
+                p = subprocess.Popen([APOD, "keyer", str(self.proj)], env=self.env, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=errw, text=True,
+                                     cwd=self.tmp, start_new_session=True)
+                self.addCleanup(lambda p=p: p.poll() is None and p.kill())
+                for _ in range(300):  # until it says it waits (or stops)
+                    if "another apod is asking" in errf.read_text() or p.poll() is not None:
+                        break
+                    time.sleep(0.1)
+                self.assertIsNone(p.poll(), "the launch didn't wait for the other apod")
+                if other_loads:
+                    subprocess.run(["ssh-add", "-q", self.tmp / "key"], env=agent, check=True)
+                    p.wait(timeout=30)
+            if not other_loads:
+                p.wait(timeout=30)
+            err = errf.read_text()
+            self.assertEqual(p.returncode, 0, err)
+            self.assertIn("another apod is asking for these keys", err)
+            self.assertEqual("already unlocked (by another apod)" in err, other_loads, err)
+            self.assertTrue(held())
+
     def test_a_herdr_app_terminal_is_passed_to_the_broker(self):
         """Launched from a Herdr app terminal (HC_TERMINAL_ID), the broker gets the terminal's
         device, to write its status as blocked while a request waits: for claude, from a terminal;

@@ -137,7 +137,11 @@ key = "~/.ssh/id_apod_broker_sign"
 **Keys** (ssh, signing, and Radicle's) live in the broker's own ssh-agent, never in the pod. At
 launch, apod loads the ones it doesn't hold yet, of the extensions on for the pod and only when
 the pod's levels (or `allow`) allow something that uses them, with `ssh-add`, which asks for
-their passphrases (an empty line skips a key: the pod starts, and the requests that need it fail); they expire after the key TTL (default `4h`; see below). After a broker restart, or before launching,
+their passphrases (an empty line skips a key: the pod starts, and the requests that need it fail); they expire after the key TTL (default `4h`; see below).
+Launches at once (sessions resumed together, in several panes) don't each ask: one asks, the
+others say that another apod is asking and wait, then go on without asking for the keys it
+loaded (Enter stops waiting and asks there instead). Each key is checked again just before its
+passphrase is asked for, and `apod broker keys` waits the same way. After a broker restart, or before launching,
 `apod broker keys` lists the keys named in the profiles' `profile.toml` tables (not those of
 extensions turned off with `enabled = false`) and those running pods use, and loads the missing
 ones. A Radicle key is listed only once a pod uses it, unless a `[rad]` table names its home.

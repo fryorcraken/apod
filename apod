@@ -1275,19 +1275,56 @@ if [ -n "$usebroker" ]; then
   bproviders=" $(jq -r '.providers | join(" ")' <<< "$binfo") "
   # Keys the broker's agent doesn't hold yet: ssh-add asks for their passphrases here.
   agentsock=$(jq -r .agent <<< "$binfo")
+  # Whether the broker's agent holds a key (by its .pub file, which the broker requires), or
+  # every key a register answer needs.
+  key_held() {
+    local blob have
+    blob=$(awk 'NR == 1 {print $2}' "$1.pub" 2>/dev/null) && [ -n "$blob" ] || return 1
+    have=$(SSH_AUTH_SOCK=$agentsock ssh-add -L 2>/dev/null) || return 1
+    awk -v b="$blob" '$2 == b {f = 1} END {exit !f}' <<< "$have"
+  }
+  keys_held() {
+    local k
+    while IFS= read -r k; do key_held "$k" || return 1; done < <(jq -r '.need_keys[].path' <<< "$1")
+  }
   ttyin=/dev/tty; { : < /dev/tty; } 2>/dev/null || ttyin=/dev/null
   # Colours when stderr is a terminal (and NO_COLOR isn't set): bold, dim, yellow, reset.
   cb=; cdim=; cy=; cr=
   if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then cb=$'\e[1m'; cdim=$'\e[2m'; cy=$'\e[1;33m'; cr=$'\e[0m'; fi
-  nkeys=$(jq '.need_keys | length' <<< "$binfo"); ki=0
+  nkeys=$(jq '.need_keys | length' <<< "$binfo"); ki=0; kdone=$'\n'
   keyttl=
   if [ "$nkeys" -gt 0 ]; then
     keyttl=$(python3 "$apoddir/apod-broker" paths --key-ttl) || exit 2
     echo "${cb}apod:${cr} the broker needs $nkeys key(s) unlocked; each stays unlocked for $keyttl." >&2
   fi
+  # Several launches at once (sessions resumed together) share the broker's agent: one asks for
+  # the keys, the others wait on the lock next to the agent's socket (apod broker keys takes it
+  # too) and go on once the keys are in, without asking; Enter stops waiting and asks here. Each
+  # key is checked again just before asking for its passphrase.
+  keylock=
+  # Whether another holds the lock (75); any other failure goes on without it rather than wait.
+  keys_busy() { flock -n -E 75 "$keylock"; [ $? = 75 ]; }
+  if [ "$nkeys" -gt 0 ] && command -v flock >/dev/null && { exec {keylock}>"${agentsock%/*}/keys.lock"; } 2>/dev/null && keys_busy; then
+    echo "apod: another apod is asking for these keys, in another terminal: waiting for it." >&2
+    [ "$ttyin" = /dev/null ] || echo "${cdim}Press Enter to ask here instead.${cr}" >&2
+    while keys_busy; do
+      keys_held "$binfo" && break
+      if [ "$ttyin" = /dev/null ]; then sleep 1
+      # -s: a passphrase typed here by mistake isn't shown (and isn't used).
+      elif read -r -s -t 1 < "$ttyin"; then break
+      fi
+    done
+  fi
   while IFS=$'\t' read -r kpath kconfirm kpurpose; do
     [ -n "$kpath" ] || continue
     ki=$((ki + 1))
+    # Not a key listed again (with and without confirm): ssh-add loads it again, with this
+    # entry's confirm, as before.
+    kseen=$kdone; kdone+="$kpath"$'\n'
+    if [[ $kseen != *$'\n'"$kpath"$'\n'* ]] && key_held "$kpath"; then
+      echo "${cb}[$ki/$nkeys]${cr} ${kpurpose:-a key}: already unlocked (by another apod)" >&2
+      continue
+    fi
     printf '\n%s\n%s\n' "${cb}[$ki/$nkeys]${cr} ${cy}${kpurpose:-a key}${cr}  ${cdim}${kpath/#$HOME/\~}${cr}" \
       "${cdim}Its passphrase, or an empty line to skip (those requests will fail).${cr}" >&2
     addopts=(-q -t "$keyttl"); [ "$kconfirm" = true ] && addopts+=(-c)
@@ -1297,6 +1334,7 @@ if [ -n "$usebroker" ]; then
     # stdin: the terminal, for the passphrase (the loop's stdin is the list of keys).
     SSH_AUTH_SOCK=$agentsock ssh-add "${addopts[@]}" "$kpath" < "$ttyin" || echo "apod: couldn't load $kpath into the broker's agent" >&2
   done < <(jq -r '.need_keys[] | [.path, .confirm, ((.purpose // []) | join(", "))] | @tsv' <<< "$binfo")
+  [ -z "$keylock" ] || exec {keylock}>&-
   mounts+=(-v "$(jq -r .dir <<< "$binfo"):$(jq -r .pod_dir <<< "$binfo"):z"
     -v "$apoddir/broker/pod-shim:/usr/local/bin/apod-git-forward:ro,z")
   while IFS=$'\t' read -r src dst mode; do mounts+=(-v "$src:$dst:$mode,z"); done < <(jq -r '.mounts[] | @tsv' <<< "$binfo")

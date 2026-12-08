@@ -11,6 +11,7 @@ anything else waits for the user's approval (apod broker ui, apod broker allow) 
 out. A role is a named set of default levels.
 """
 import collections
+import fcntl
 import fnmatch
 import http.client
 import importlib
@@ -20,6 +21,7 @@ import json
 import os
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -27,6 +29,7 @@ import socket
 import socketserver
 import subprocess
 import sys
+import termios
 import threading
 import time
 import tomllib
@@ -1980,17 +1983,90 @@ def ensure(script):
     sys.exit(f"apod-broker: didn't start; see {PATHS.daemon_log}")
 
 
+def key_held(path, agent):
+    """Whether the agent at `agent` holds the key at `path` (by its .pub file)."""
+    try:
+        blob = pubkey_of(path)[1]
+    except (BrokerError, OSError, IndexError):
+        return False
+    r = run_quiet(["ssh-add", "-L"], env=dict(os.environ, SSH_AUTH_SOCK=agent))
+    return any(len(line.split()) >= 2 and line.split()[1] == blob for line in r.stdout.splitlines())
+
+
+def keys_lock(keys, agent):
+    """Take the lock that launches asking for keys share (apod: keys.lock next to the agent's
+    socket), so that two terminals don't ask for the same passphrases: while another holds it,
+    wait until it's free or every key is loaded; Enter stops waiting. Returns the open lock file
+    (closing it releases the lock), or None."""
+    try:
+        f = open(Path(agent).parent / "keys.lock", "w")
+    except OSError:
+        return None
+
+    def locked():
+        """Whether the lock is taken here, or can't be (go on without it rather than wait)."""
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        except OSError:
+            pass
+        return True
+    if locked():
+        return f
+    tty = sys.stdin.isatty()
+    print("apod broker: another apod is asking for these keys, in another terminal: waiting for it."
+          + ("\nPress Enter to ask here instead." if tty else ""), file=sys.stderr)
+    # A passphrase typed here by mistake isn't shown (and isn't used).
+    echo = None
+    if tty:
+        try:
+            echo = termios.tcgetattr(sys.stdin)
+            quiet = termios.tcgetattr(sys.stdin)
+            quiet[3] &= ~termios.ECHO
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, quiet)
+        except termios.error:
+            echo = None
+    try:
+        while True:
+            if locked() or all(key_held(k["path"], agent) for k in keys):
+                return f
+            if not tty:
+                time.sleep(1)
+            elif select.select([sys.stdin], [], [], 1)[0]:
+                sys.stdin.readline()
+                return f
+    finally:
+        if echo is not None:
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, echo)
+
+
 def add_keys(keys, agent, ttl):
     """Load keys into the broker's agent for ttl (ssh-add -t); ssh-add asks for passphrases on
-    this terminal. Returns how many loaded."""
+    this terminal, unless another apod loads a key meanwhile (keys_lock). Returns how many
+    loaded."""
     n = 0
-    for k in keys:
-        cmd = ["ssh-add", "-q", "-t", ttl] + (["-c"] if k.get("confirm") else []) + [k["path"]]
-        if subprocess.call(cmd, env=dict(os.environ, SSH_AUTH_SOCK=agent)):
-            print(f"apod broker: couldn't load {k['path']}", file=sys.stderr)
-        else:
-            n += 1
+    lock = keys_lock(keys, agent)
+    try:
+        for k in keys:
+            if key_held(k["path"], agent):
+                print(f"apod broker: {k['path']}: already unlocked (by another apod)", file=sys.stderr)
+                n += 1
+                continue
+            n += add_key(k, agent, ttl)
+    finally:
+        if lock:
+            lock.close()
     return n
+
+
+def add_key(k, agent, ttl):
+    """Load one key (add_keys); 1 if loaded, else 0."""
+    cmd = ["ssh-add", "-q", "-t", ttl] + (["-c"] if k.get("confirm") else []) + [k["path"]]
+    if subprocess.call(cmd, env=dict(os.environ, SSH_AUTH_SOCK=agent)):
+        print(f"apod broker: couldn't load {k['path']}", file=sys.stderr)
+        return 0
+    return 1
 
 
 def fmt_time(ts):
