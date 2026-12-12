@@ -139,14 +139,15 @@ _repo_info = {}
 
 
 def repo_info(sess, repo):
-    """A repository's default branch and visibility, as the session's account sees it; cached for
+    """A repository's default branch, visibility and the account's role on it (permissions: admin,
+    maintain, push, triage, pull), as the session's account sees it; cached for
     five minutes, so a repository made private or a renamed default branch is seen soon.
     {"missing": True} when GitHub answers 404 (no such repository, or the account can't see it;
     not cached, so one created since is seen at once); {} when GitHub couldn't be asked."""
     key = (gh_user(sess), repo)
     info, ts = _repo_info.get(key, (None, 0))
     if info is None or now() - ts > 300:
-        r = gh_run(sess, ["api", f"repos/{repo}", "--jq", "{default_branch, private, visibility}"])
+        r = gh_run(sess, ["api", f"repos/{repo}", "--jq", "{default_branch, private, visibility, permissions}"])
         if r is None or r.returncode:
             # gh: "gh: Not Found (HTTP 404)", or "gh: HTTP 404" when the body has no message
             return {"missing": True} if r is not None and re.search(r"\bHTTP 404\b", r.stderr) else {}
@@ -165,6 +166,18 @@ def repo_public(sess, repo):
     failed says no."""
     info = repo_info(sess, repo)
     return info.get("private") is False and info.get("visibility", "public") in ("public", None)
+
+
+# A role on a repository beyond what anyone has: with one, the account's reads there show more than
+# the public sees (draft releases, Actions variables, webhooks, invitations, security alerts).
+ROLES_BEYOND_READ = ("admin", "maintain", "push", "triage")
+
+
+def public_to_anyone(sess, repo):
+    """Whether the account reads the repository as anyone would: it's public, and the account has
+    no role on it beyond pull. A lookup that failed, or that doesn't say the role, says no."""
+    perms = repo_info(sess, repo).get("permissions")
+    return repo_public(sess, repo) and isinstance(perms, dict) and not any(perms.get(k) for k in ROLES_BEYOND_READ)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1325,7 +1338,7 @@ def _owner_level(sess, v):
     return "read" if sess.at_least(("gh", f"{v}/*"), "read") else None
 
 
-PUBLIC = "@public"  # gh:@public: every public repository, at read
+PUBLIC = "@public"  # gh:@public: every public repository the account has no role on, at read
 _PLAIN_REPO = re.compile(r"[a-z0-9_.-]+/[a-z0-9_.-]+")
 
 
@@ -1337,12 +1350,14 @@ def named(sess, repo):
 
 def _public_level(sess, v):
     """gh:@public: a public repository (OWNER/REPO, never a pattern) that no other gh: entry
-    covers is at read. The others keep their entry's level, with no lookup."""
+    covers, and on which the account has no role beyond pull, is at read: what it reads there,
+    anyone could. One the account can write to isn't: there its token reads more (draft releases,
+    Actions variables...). The others keep their entry's level, with no lookup."""
     v = v.lower()
     if PUBLIC not in sess.entries("gh") or not _PLAIN_REPO.fullmatch(v) or \
             v.split("/")[1] in (".", "..") or named(sess, v):
         return None
-    return "read" if repo_public(sess, v) else None
+    return "read" if public_to_anyone(sess, v) else None
 
 
 def _projects_of_level(sess, v):

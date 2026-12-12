@@ -247,7 +247,10 @@ F2: it reads as what it is, and its level is in plain sight.
 
 ### Design (S3, F2)
 
-- **The entry:** `gh:@public`, every public repository, always at `read`.
+- **The entry:** `gh:@public`, every public repository on which the account has no role beyond
+  `pull`, always at `read`. Where the account can triage, write or administer, its token reads what
+  the public can't (draft releases, Actions variables), so those aren't covered (from the code
+  review, 2026-12-12).
   - Implied in every pod with `gh` on, unless `[gh] public = false` (in `profile.toml`, or
     `config.toml` for every profile). Written in a scope (profile, preset, `--scope`), it's in
     whatever the setting says.

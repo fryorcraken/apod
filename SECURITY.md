@@ -315,10 +315,14 @@ The broker turns each request into actions and targets, and checks them before a
   `api GET /repos/{repo}/*`, and every level allows fetching. Every public GitHub repository is
   at `read` too (`gh:@public`, in every pod's scope unless `[gh] public = false`): the pod reads
   them through the broker as the account, which costs the account's rate limit and puts its name
-  on the requests, but tells the pod nothing it couldn't read over its own network. Whether a
-  repository is public is GitHub's answer to the account, cached five minutes: one made private
-  in that time is still read as public until the cache expires. Private and internal repositories
-  outside the scope aren't covered.
+  on the requests. Only those on which the account has no role beyond `pull` are covered: on a
+  public repository it can triage, write to or administer, its token reads what the public can't
+  (draft releases, Actions variables, webhooks, invitations, security alerts), so those wait like
+  private ones. What's left tells the pod nothing it couldn't read over its own network, but for
+  access granted outside a repository role (an organisation's security managers see its alerts).
+  Whether a repository is public, and the account's role there, is GitHub's answer to the account,
+  cached five minutes: one made private, or a role given, in that time is still read as before
+  until the cache expires. Private and internal repositories outside the scope aren't covered.
   A fetch outside the scope also tells a pod whether the account can see a private repository:
   one GitHub answers 404 for is refused at once, while one the account can see asks you.
   Private data in scope is readable. A read can also reach past the scope: a GraphQL query is

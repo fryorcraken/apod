@@ -13,14 +13,16 @@ wayvnc (and grim, for the agent's screenshots): see the guide.
 
 The viewer never connects to the pod's folder, where the pod could put anything: it connects to
 a socket the broker serves in apod's runtime folder, display/<session>.sock, and the broker relays
-each connection to the pod's vnc.sock, once it's checked that the process listening there is in
-the pod (its pid namespace is the pod's: SO_PEERCRED, and podman for the pod's pid).
+each connection to the pod's vnc.sock: never through a link (it opens the file without following
+it, and connects through the descriptor), and only once it's checked that the process listening
+there is in the pod (its pid namespace is the pod's: SO_PEERCRED, and podman for the pod's pid).
 
 No action: what the pod gets is its own display, and only you connect to it."""
 import os
 import re
 import socket
 import socketserver
+import stat
 import struct
 import subprocess
 import sys
@@ -79,6 +81,20 @@ def in_pod(sock, session_id):
     return peer > 0 and pid_ns(peer) == want
 
 
+def connect_no_follow(sock, path):
+    """Connect to the socket at path, which the pod may have replaced with anything: never through a
+    link (connect follows them, and merely connecting to one of the user's sockets can start a
+    service), and only to a socket. The file is opened without following it (O_PATH), checked,
+    then connected to through the descriptor."""
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        if not stat.S_ISSOCK(os.fstat(fd).st_mode):
+            raise OSError("not a socket (a link, or another file): not followed")
+        sock.connect(f"/proc/self/fd/{fd}")
+    finally:
+        os.close(fd)
+
+
 def pipe(a, b):
     try:
         while True:
@@ -102,10 +118,10 @@ class ViewerRelay(socketserver.BaseRequestHandler):
         up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             try:
-                up.connect(str(self.server.pod_sock))
+                connect_no_follow(up, self.server.pod_sock)
             except OSError as e:  # the display isn't up, or went away: the viewer sees the connection closed
-                print(f"apod-broker: display: {sid}: no display to show ({self.server.pod_sock}: {e.strerror})",
-                      file=sys.stderr, flush=True)
+                print(f"apod-broker: display: {sid}: no display to show ({self.server.pod_sock}: "
+                      f"{e.strerror or e})", file=sys.stderr, flush=True)
                 return
             if not in_pod(up, sid):
                 print(f"apod-broker: display: {sid}: refused a viewer: what listens at {self.server.pod_sock} "
@@ -141,11 +157,17 @@ class DisplayProvider(Provider):
                            "QT_QPA_PLATFORM": "wayland", "APOD_DISPLAY_SIZE": size})
         out["start"].append(["/usr/local/bin/apod-display", f"{POD_DIR}/{SOCK}"])
         out["context"].append(
-            f"A Wayland display runs in this pod (headless sway, {size}, software rendering; WAYLAND_DISPLAY is set): "
-            "GUI apps you start open their windows there, and the user watches and uses it over VNC (apod vnc on "
-            "the host). To see it, take a screenshot (grim /tmp/screen.png, then read the file). It isn't the "
-            "user's desktop: nothing you open there reaches it. If no display came up (apod-display said why at "
-            "the pod's start), the image lacks sway or wayvnc; the user adds them to the image.")
+            f"A Wayland display runs in this pod: headless sway, {size}, drawn in software (no GPU), with "
+            "WAYLAND_DISPLAY set, so GUI apps you start open their windows there. It isn't the user's desktop: "
+            "nothing you open reaches it. The user sees it over VNC: you can't open the viewer, so when there's "
+            "something for them to look at or use, tell them to run `apod vnc` on the host (in the project's "
+            "folder; it opens a viewer on this pod's display). They may be using it as you work: their clicks and "
+            "keys land in the same session. To see it yourself, take a screenshot (grim /tmp/screen.png, then read "
+            "the file); wtype types text and swaymsg manages windows, if the image has them. For an app with its "
+            "own inspector or test hooks, drive it through those. Check it's up with "
+            "test -S \"$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY\"; if it isn't, apod-display said why at the pod's start "
+            "and $XDG_RUNTIME_DIR/display.log has sway's and wayvnc's output (usually: the image lacks sway or "
+            "wayvnc, which the user adds to the image).")
         return True
 
     def listen(self, sess):

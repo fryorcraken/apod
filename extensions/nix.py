@@ -53,8 +53,15 @@ CA_FILES = ("/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.
 
 
 def store_dir():
-    """The host's store: /nix/store (NIX_STORE_DIR, as Nix reads it, for the tests)."""
-    return os.path.realpath(os.environ.get("NIX_STORE_DIR") or "/nix/store")
+    """The host's store, where its paths say it is: /nix/store (NIX_STORE_DIR, as Nix reads it, for
+    the tests). The pod gets it at this path, whatever it's a link to: every store path in it, the
+    nix binary's interpreter and libraries included, names it so."""
+    return os.path.normpath(os.environ.get("NIX_STORE_DIR") or "/nix/store")
+
+
+def store_real():
+    """Where the store's files are (/nix may be a link, to /var/nix say): the mount's source."""
+    return os.path.realpath(store_dir())
 
 
 def daemon_socket():
@@ -68,7 +75,7 @@ def host_nix():
     if not found:
         return None
     real = os.path.realpath(found)
-    return real if real.startswith(store_dir() + "/") and os.access(real, os.X_OK) else None
+    return real if real.startswith(store_real() + "/") and os.access(real, os.X_OK) else None
 
 
 def system_cas():
@@ -201,7 +208,7 @@ class NixProvider(Provider):
                                    f"doesn't exist): pods need a multi-user Nix; nix is off for this pod")
             return False
         sess.cfg["nix"] = {"nix": nix}
-        out["mounts"].append([store, store, "ro-nolabel"])
+        out["mounts"].append([store_real(), store, "ro-nolabel"])  # at the path its files name
         out["mounts"].append([nix, "/usr/local/bin/nix", "ro-nolabel"])
         bindir = Path(nix).parent
         for name in CLASSIC:

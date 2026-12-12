@@ -99,7 +99,11 @@ FAKE_GH = textwrap.dedent(f"""\
     if a[:1] == ["api"] and a[1].startswith("repos/") and ".source.full_name" in a[-1]:  # its fork network
         print({{"repos/octo/widget": "acme/widget", "repos/other/thing": "other/thing"}}.get(a[1], a[1][6:])); sys.exit()
     if a[:1] == ["api"] and a[1].startswith("repos/") and "--jq" in a:
-        print(json.dumps({{"default_branch": "main", "private": a[1] != "repos/other/public"}})); sys.exit()
+        # other/public and other/mine are public; the account administers other/mine.
+        mine = a[1] == "repos/other/mine"
+        print(json.dumps({{"default_branch": "main", "private": a[1] not in ("repos/other/public", "repos/other/mine"),
+                          "permissions": {{"admin": mine, "maintain": mine, "push": mine, "triage": mine, "pull": True}}}}))
+        sys.exit()
     if a[:2] == ["project", "list"] and "--format" in a:  # the boards an owner has, for --add-project
         boards = {{"acme": [{{"number": 18, "title": "Roadmap"}}, {{"number": 19, "title": "Ops"}}]}}
         print(json.dumps({{"projects": boards.get(a[a.index("--owner") + 1], [])}})); sys.exit()
@@ -467,6 +471,9 @@ class BrokerTest(unittest.TestCase):
         # --stdio answers what it reads, after daemon:), on PATH through a link as a profile has it, and
         # the daemon's socket (a plain file: the stub doesn't use it).
         cls.nix_store = cls.tmp / "nixstore"
+        # NIX_STORE_DIR is a link to it, as /nix is on some hosts (to /var/nix).
+        cls.nix_link = cls.tmp / "nixlink"
+        os.symlink("nixstore", cls.nix_link)
         nixbin = cls.nix_store / "abc123-nix-2.24.0/bin"
         nixbin.mkdir(parents=True)
         (nixbin / "nix").write_text(textwrap.dedent(f"""\
@@ -532,7 +539,7 @@ class BrokerTest(unittest.TestCase):
                        APOD_BROKER_ASK_TIMEOUT="4", HOME=str(home), WAYLAND_DISPLAY="wayland-test", APOD_SSH_CONFIG=str(home / ".ssh/config"),
                        APOD_GH_GIT_UPSTREAM=f"http://127.0.0.1:{cls.upstream.server_address[1]}",
                        FAKE_RAD_ONWARD=str(cls.tmp / "radstore"), FAKE_RAD_NID=NID,
-                       NIX_STORE_DIR=str(cls.nix_store), NIX_DAEMON_SOCKET_PATH=str(cls.tmp / "nix-daemon-socket"),
+                       NIX_STORE_DIR=str(cls.nix_link), NIX_DAEMON_SOCKET_PATH=str(cls.tmp / "nix-daemon-socket"),
                        NIX_CONFIG="sandbox = false",  # the broker's own: never passed to the daemon it starts
                        PATH=f"{bin_}:{os.environ['PATH']}")
         for k in list(cls.env):
@@ -1526,6 +1533,10 @@ class BrokerTest(unittest.TestCase):
         # A private repository, an owner, a search across GitHub: still out of scope.
         r = self.gh("pr", "view", "3", "-R", "other/secret", sess=sess, expect=1)
         self.assertIn("out of this session's scope: gh:other/secret", r.stderr)
+        # A public repository the account can write to: its reads there show more than anyone's
+        # (draft releases, Actions variables), so it's out of scope too.
+        r = self.gh("api", "repos/other/mine/actions/variables", sess=sess, expect=1)
+        self.assertIn("out of this session's scope: gh:other/mine", r.stderr)
         r = self.gh("repo", "list", "other", sess=sess, expect=1)
         self.assertIn("out of this session's scope: gh-owner:other", r.stderr)
         # A repository an entry names keeps that entry's level, with no lookup.
@@ -1617,11 +1628,12 @@ class BrokerTest(unittest.TestCase):
         """[nix] enabled: the host's store (not relabelled) and nix, the broker's socket as the
         daemon. Each connection needs nix:store (the profile's allow), refused at once otherwise,
         and goes to a host nix daemon --stdio of its own that forces the pod untrusted."""
-        store, nix = str(self.nix_store), str(self.nix_store / "abc123-nix-2.24.0/bin/nix")
+        store, nix = str(self.nix_link), str(self.nix_store / "abc123-nix-2.24.0/bin/nix")
         on = 'allow = ["nix:store"]\n[nix]\nenabled = true\n'
         sess = self.register("dev", ["gh:acme/widget"], toml=on, new=True)
         self.assertIn("nix", sess["providers"])
-        self.assertIn([store, store, "ro-nolabel"], sess["mounts"])
+        # The store's files, at the path its store paths name, though that's a link on the host.
+        self.assertIn([str(self.nix_store), store, "ro-nolabel"], sess["mounts"])
         self.assertIn([nix, "/usr/local/bin/nix", "ro-nolabel"], sess["mounts"])  # resolved to the store
         self.assertIn([nix, "/usr/local/bin/nix-build", "ro-nolabel"], sess["mounts"])  # a classic name
         self.assertEqual(sess["env"]["NIX_REMOTE"], "unix:///run/apod-broker/nix.sock")
@@ -1752,6 +1764,25 @@ class BrokerTest(unittest.TestCase):
                 pidf.write_text(inner[0] + "\n")
                 self.assertNotEqual(os.stat(f"/proc/{inner[0]}/ns/pid").st_ino, os.stat("/proc/self/ns/pid").st_ino)
                 self.assertEqual(self.viewer(host), b"")
+        # vnc.sock replaced by a link to another of the user's sockets: never connected to, not even
+        # to check it (connecting alone can start a socket-activated service).
+        pidf.write_text(f"{os.getpid()}\n")
+        hits = []
+        class Count(socketserver.BaseRequestHandler):
+            def handle(self):
+                hits.append(1)
+        mine = self.tmp / "user-service.sock"
+        other_srv = socketserver.ThreadingUnixStreamServer(str(mine), Count)
+        threading.Thread(target=other_srv.serve_forever, daemon=True).start()
+        self.addCleanup(other_srv.server_close)
+        self.addCleanup(other_srv.shutdown)
+        vnc = Path(sess["dir"]) / "vnc.sock"
+        vnc.unlink()
+        vnc.symlink_to(mine)
+        self.assertEqual(self.viewer(host), b"")
+        time.sleep(0.2)
+        self.assertEqual(hits, [])
+        self.assertIn("not a socket (a link, or another file)", (self.tmp / "broker.log").read_text())
         # Ends with the session.
         self.admin("unregister", sess["id"])
         self.assertFalse(host.exists())

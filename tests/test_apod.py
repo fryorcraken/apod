@@ -1386,6 +1386,11 @@ class VncTest(Launcher, unittest.TestCase):
         self.assertIn("no pod with a display matches cccc", r.stderr)
         r, _ = self.vnc(pods=[c], expect=1)
         self.assertIn("no running pod has a display", r.stderr)
+        # A pod without a session (-a bash): found by its folder all the same.
+        d = ("b2", "", str(self.m / "ro1"))
+        self.assertEqual(self.vnc(pods=[a, d], cwd=self.m / "ro1")[1], str(self.ddir / "b2.sock"))
+        r, _ = self.vnc(pods=[a, d], expect=2)
+        self.assertIn(f"            {self.m / 'ro1'}", r.stderr)  # an empty session column, the folder in its own
 
 
 class ResumeTest(Launcher, unittest.TestCase):

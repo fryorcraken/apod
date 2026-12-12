@@ -614,8 +614,9 @@ enabled = true
 
 **What the pod gets:**
 
-- the host's `/nix/store`, read-only, at the same path. It isn't relabelled for the pod (the
-  other mounts are, with `:z`): that would relabel every file of your store;
+- the host's `/nix/store`, read-only, at the same path, even where `/nix` is a link (to
+  `/var/nix`, say): the paths in the store name `/nix/store`. It isn't relabelled for the pod
+  (the other mounts are, with `:z`): that would relabel every file of your store;
 - the host's `nix`, from the store (the daemon's own version), at `/usr/local/bin/nix`, and its
   classic names beside it (`nix-build`, `nix-shell`, `nix-store`, ...);
 - `NIX_REMOTE=unix:///run/apod-broker/nix.sock`, the broker's socket, never the daemon's own;
@@ -745,9 +746,11 @@ The pod's windows are in a window of the viewer, so none passes for one of yours
 your keystrokes only while the viewer has focus. The viewer does read what the pod sends: keep it
 up to date.
 
-**The agent** is told the display is there. It sees it with a screenshot (`grim /tmp/screen.png`,
-then it reads the file). For an app with its own inspector (Basecamp's QML inspector, in its
-`.mcp.json`), that's the better way to drive it.
+**The agent** is told the display is there and that you watch it over VNC: it can't open the
+viewer, so it asks you to run `apod vnc` when there's something to see, and knows your clicks
+and keys land in the same session. It sees the display with a screenshot (`grim
+/tmp/screen.png`, then it reads the file), and how to tell whether it came up. For an app with its
+own inspector (Basecamp's QML inspector, in its `.mcp.json`), that's the better way to drive it.
 
 **To check on your host.** These haven't been tried on every setup:
 
@@ -818,9 +821,13 @@ and git fetches alike: `gh pr view -R NixOS/nixpkgs 1` and a fetch of nixpkgs go
 the pod nothing it couldn't read over its own network, but for doing it as the account (its rate
 limit, its name).
 
-- Whether a repository is public is asked of GitHub, as the account sees it, once every five
-  minutes. Private and internal repositories, and any the lookup fails for, aren't covered: they
-  wait for you, as before.
+- Only public repositories on which the account has no role beyond `pull` are covered. On one it
+  can triage, write to or administer (yours, or your organisation's), its token reads more than
+  the public sees (draft releases, Actions variables, webhooks), so those wait for you: name the
+  ones a pod should read (`gh:me/tool:read`).
+- Whether a repository is public, and the account's role there, is asked of GitHub once every
+  five minutes. Private and internal repositories, and any the lookup fails for, aren't covered:
+  they wait for you, as before.
 - A repository an entry covers keeps that entry's level: `gh:nixos:triage` puts nixpkgs at
   `triage`.
 - Owners (`gh-owner:`, `gh repo list`, `gh search --owner`) and searches across GitHub
