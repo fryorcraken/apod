@@ -334,11 +334,14 @@ The broker turns each request into actions and targets, and checks them before a
   search across GitHub returns titles and numbers from every repository the account can read.
 - **SELinux is off for broker pods unless you install apod's module.** By default they run with
   `label=disable`, because SELinux stops a container from connecting to the broker's socket; the
-  same goes for pods with an `[ssh-agent]` key. `apod selinux install` loads a one-rule module that lets
-  containers connect to sockets of unconfined processes, limited in practice to sockets mounted
-  into a pod and served at level `s0` (the broker, per-run ssh-agents), so these pods keep SELinux
-  labelling as ordinary containers. Other pods always
-  keep it.
+  same goes for pods with an `[ssh-agent]` key. `apod selinux install` loads a small module that
+  lets containers connect to sockets of unconfined processes, limited in practice to sockets
+  mounted into a pod and served at level `s0` (the broker, per-run ssh-agents), so these pods keep
+  SELinux labelling as ordinary containers. Other pods always keep it. The module also lets every
+  container read and run (not write) `default_t` files, for the host's Nix store, which the `nix`
+  extension mounts without relabelling: on a typical host that's `/nix` alone, which every local
+  user can read anyway, but it covers any path no file-context rule names, for any container that
+  has it mounted (or escapes).
 - **Denial of service.** There is no rate limit: a pod can flood you with approval requests or
   notifications. Deny them, and stop the pod.
 - **Bugs in the broker.** The broker parses untrusted input from pods: HTTP, git pkt-lines,

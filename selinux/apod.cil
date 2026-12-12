@@ -1,7 +1,8 @@
 ; apod: lets containers connect to the apod broker's sockets (and a per-run ssh-agent's), so pods
-; that use them keep SELinux labelling as ordinary containers (container_t).
+; that use them keep SELinux labelling as ordinary containers (container_t), and read the host's
+; Nix store that the nix extension mounts.
 ;
-; One rule: container_t may connect to unix sockets served by unconfined processes. What a pod
+; Sockets: container_t may connect to unix sockets served by unconfined processes. What a pod
 ; can reach is still limited twice over: the socket file has to be mounted into it and relabelled
 ; (:z, which apod does for its own sockets only: a pod's folder in apod's runtime folder,
 ; $XDG_RUNTIME_DIR/apod/sessions/<id>/, or a per-run ssh-agent's socket there; ~/.agent-pod/broker/
@@ -12,3 +13,15 @@
 ; Install: apod selinux install (sudo semodule -i this file). Remove: apod selinux remove.
 (allow container_t unconfined_t (unix_stream_socket (connectto)))
 (allow container_t container_file_t (sock_file (getattr write)))
+;
+; The Nix store: the nix extension mounts the host's /nix/store read-only and never relabels it
+; (that would relabel every store path on the host). Its paths are default_t (no file-context
+; rule names them, and new ones take /nix/store's type), which container_t may not read: these
+; rules let it read, map and run default_t files, and nothing more (no write, create, rename or
+; relabel). A container still reaches only what's mounted into it; and the store is readable by
+; every user of the host by design. default_t is also the type of any other path no rule names:
+; `sudo find / -xdev -context '*:default_t:*' -prune` lists them on the root filesystem (the
+; store's on a typical host); run it again for each other filesystem (-xdev stays on one).
+(allow container_t default_t (dir (getattr open read search ioctl lock)))
+(allow container_t default_t (file (getattr open read map execute execute_no_trans ioctl lock)))
+(allow container_t default_t (lnk_file (getattr read)))

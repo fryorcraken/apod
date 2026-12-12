@@ -711,9 +711,13 @@ setup:
   `nix daemon --help` on the host lists them.
 - **The pod is untrusted:** in the pod, `nix store info` (`nix store ping` before Nix 2.19) says
   `Trusted: 0`. If you're in `trusted-users`, this is what keeps the pod from being root to Nix.
-- **SELinux:** a labelled pod (after `apod selinux install`) reads and runs the store as your
-  installer labelled it, without relabelling. If `nix --version` in the pod says `Permission
-  denied`, it doesn't: run the pod unlabelled (without the module) for now.
+- **SELinux:** a labelled pod (after `apod selinux install`) gets the store as your installer
+  labelled it, never relabelled: its paths are `default_t`, which apod's module lets containers
+  read and run (see [SELinux](#selinux)). `Permission denied` on every store path in the pod means
+  the module loaded is from an older apod: `apod selinux install` again (apod says so at launch).
+  If apod doesn't say so, the store isn't `default_t`: `ls -Zd "$(realpath /nix/store)"` shows
+  its type (`/nix` a link to `/var/nix`, say, makes it `var_t`), which the module doesn't cover:
+  run the pod unlabelled (without the module).
 - **Locked inputs** already in your store are reused, not downloaded again.
 - **`git` inputs** go through the broker's git forwarder only if your Nix fetches them with the
   `git` command (newer ones use libgit2, which doesn't read the forwarder's config: those go over
@@ -1545,9 +1549,9 @@ exception: SELinux stops a container from connecting to a socket of one of your 
 by default these pods run with labelling off (`label=disable`, and their mounts aren't
 relabelled).
 
-`apod selinux install` lets them keep it. It loads a one-rule policy module,
+`apod selinux install` lets them keep it. It loads a small policy module,
 [`selinux/apod.cil`](../selinux/apod.cil), with sudo: containers (`container_t`) may connect to
-unix sockets of unconfined processes. These pods then run as ordinary containers with relabelled
+unix sockets of unconfined processes (and read the Nix store, below). These pods then run as ordinary containers with relabelled
 mounts, and the broker and per-run ssh-agents run at the plain `s0` level. That's what limits the
 rule to apod's sockets: a container can only reach a socket file mounted into it and relabelled
 (apod does that for its own sockets only), served by a process at a level its categories
@@ -1558,6 +1562,21 @@ apod selinux install       # sudo semodule -i ...; records it in ~/.local/state/
 apod broker restart        # the broker now runs at s0
 apod selinux status        # or remove, to go back to label=disable
 ```
+
+**The Nix store.** The [Nix](#nix) extension mounts your `/nix/store` read-only, without
+relabelling it (that would relabel every store path on the host). Its paths are `default_t`, the
+type of a path no file-context rule names (new ones take `/nix/store`'s), which containers may
+not read. The module's other rules let `container_t` read, map and run `default_t` files, and
+nothing more: no write, create, rename or relabel. A container still reaches only what's mounted
+into it, and the store is readable by every user of the host by design. They apply to any
+`default_t` path, though: `sudo find / -xdev -context '*:default_t:*' -prune` lists yours on
+the root filesystem (on a typical host, `/nix` alone); `-xdev` stays on one filesystem, so run it
+again for each other one (`findmnt -t ext4,xfs,btrfs` lists them; a btrfs subvolume such as
+`/home` counts as another). Giving the store a type of its own instead would mean relabelling all
+of it, and could take the daemon's `bin_t` (from the Determinate installer's policy) with it.
+
+apod records the module's checksum when it loads it: a launch, and `apod selinux status`, say
+when the module loaded is older than this apod's (`apod selinux install` again).
 
 If a pod can't reach the broker after this, SELinux has denied something the module doesn't
 allow yet: `sudo ausearch -m avc -ts recent` shows what, and `apod selinux remove` goes back to

@@ -104,7 +104,12 @@ A broker extension, `nix`:
 - **What the pod gets:**
   - the host's `/nix/store`, read-only, at `/nix/store`, **not relabelled**: an extension's mounts
     are relabelled for the pod (`:z`) today, which on the store would relabel every file in it on
-    the host. Extensions get a third mount mode, `ro-nolabel`, which apod passes as `:ro` alone;
+    the host. Extensions get a third mount mode, `ro-nolabel`, which apod passes as `:ro` alone.
+    A labelled pod (`container_t`) can't read the store's `default_t` paths, so apod's SELinux
+    module lets `container_t` read, map and run `default_t` files (not write them): the store is
+    world-readable by design, and a container reaches only what's mounted. A type of the store's
+    own was rejected: it means relabelling the whole store, and could strip the labels the
+    Determinate installer's policy gives the daemon's binary;
   - the host's `nix` on `PATH`: resolved on the host to its store path
     (`/nix/store/...-nix-2.x/bin/nix`), mounted at `/usr/local/bin/nix`, and its classic names
     that link to it (`nix-build`, `nix-shell`, `nix-store`, ...) beside it (`ro-nolabel` too: they

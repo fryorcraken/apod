@@ -18,6 +18,7 @@ Run: python3 tests/test_apod.py   (RECORD=1 rewrites tests/golden/, from the apo
 temp dir; APOD_TEST_TMP=DIR puts it there instead of tmp/, when the checkout's path is too long for the legacy layout's
 unix sockets)
 """
+import hashlib
 import json
 import os
 import re
@@ -483,7 +484,8 @@ class ProfileTomlTest(Launcher, unittest.TestCase):
                        "        return True\n"
                        "provider(P())\n")
         self.P.selinux.parent.mkdir(parents=True, exist_ok=True)
-        self.P.selinux.write_text("apod\n")
+        modsum = hashlib.sha256((HERE / "selinux/apod.cil").read_bytes()).hexdigest()
+        self.P.selinux.write_text(f"apod\n{modsum}\n")
         stop = lambda: subprocess.run([sys.executable, HERE / "apod-broker", "stop"], env=self.env, capture_output=True)
         self.addCleanup(stop)
         self.addCleanup(self.P.selinux.unlink)
@@ -494,10 +496,18 @@ class ProfileTomlTest(Launcher, unittest.TestCase):
                 if s.connect_ex(str(self.P.admin_sock)) != 0:
                     break
             time.sleep(0.05)
-        argv, _ = self.launch("brk")
+        argv, err = self.launch("brk")
         self.assertIn("@TMP@/mounts/store:@TMP@/mounts/store:ro", argv)
         self.assertIn("@REPO@/broker/pod-shim:/usr/local/bin/gh:ro,z", argv)
         self.assertNotIn("label=disable", argv)
+        self.assertNotIn("SELinux module", err)
+        # A module loaded from an older apod (its marker has no checksum, or another one): the pod
+        # keeps labelling, and the user hears the store needs the new one.
+        self.P.selinux.write_text("apod\n")
+        argv, err = self.launch("brk")
+        self.assertNotIn("label=disable", argv)
+        self.assertIn("the SELinux module loaded is older than this apod's", err)
+        self.assertIn("apod selinux install updates it", err)
 
     def test_no_warning_without_old_files(self):
         _, err = self.launch("plain")
@@ -1344,6 +1354,38 @@ class RebuildTest(Launcher, unittest.TestCase):
         self.addCleanup(f.unlink)
         r, built = self.rebuild(expect=2)
         self.assertEqual(built, [])
+
+
+class SelinuxTest(Launcher, unittest.TestCase):
+    """apod selinux install records the module's checksum; status says when the module loaded is
+    older than this apod's (it lacks the rules for the Nix store)."""
+    LAYOUT = "xdg"
+
+    @classmethod
+    def make_profiles(cls):
+        for name, body in (("selinuxenabled", "exit 0"), ("getenforce", "echo Enforcing"),
+                           ("sudo", f'echo "$*" >> {cls.tmp}/sudo')):
+            (cls.bin / name).write_text(f"#!/bin/sh\n{body}\n")
+            (cls.bin / name).chmod(0o755)
+
+    def selinux(self, *args):
+        r = subprocess.run([APOD, "selinux", *args], env=self.env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout + r.stderr
+
+    def test_install_then_status(self):
+        self.addCleanup(lambda: self.P.selinux.unlink(missing_ok=True))
+        self.P.selinux.parent.mkdir(parents=True, exist_ok=True)
+        self.P.selinux.write_text("apod\n")  # loaded by an older apod
+        self.assertIn("older than this apod's", self.selinux("status"))
+        out = self.selinux("install")
+        self.assertIn(f"semodule -i {HERE}/selinux/apod.cil", (self.tmp / "sudo").read_text())
+        modsum = hashlib.sha256((HERE / "selinux/apod.cil").read_bytes()).hexdigest()
+        self.assertEqual(self.P.selinux.read_text(), f"apod\n{modsum}\n")
+        out = self.selinux("status")
+        self.assertIn("keep SELinux labelling (module apod)", out)
+        self.assertNotIn("older", out)
 
 
 class VncTest(Launcher, unittest.TestCase):

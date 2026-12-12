@@ -103,6 +103,7 @@ case ${1:-} in
     shift; [ $# -ge 1 ] || set -- ui
     exec python3 "$apoddir/apod-broker" "$@" ;;
   selinux)
+    modsum() { sha256sum < "$apoddir/selinux/apod.cil" | cut -d' ' -f1; }
     # Let pods that use a socket on the host (broker, ssh-key) keep SELinux labelling: load
     # selinux/apod.cil, which lets containers connect to those sockets, or remove it. Without it,
     # those pods run with labelling off.
@@ -115,7 +116,7 @@ case ${1:-} in
         echo "apod: loading the apod SELinux module: sudo semodule -i $apoddir/selinux/apod.cil" >&2
         sudo semodule -i "$apoddir/selinux/apod.cil" || exit 1
         sudo semodule -r apod_container >/dev/null 2>&1 || true  # the first version's module
-        mkdir -p "$(dirname "$mark")"; echo apod > "$mark"
+        mkdir -p "$(dirname "$mark")"; printf 'apod\n%s\n' "$(modsum)" > "$mark"
         echo "apod: pods with a host socket now keep SELinux labelling (as container_t)."
         echo "apod: restart the broker so it runs at level s0: apod broker restart" ;;
       remove)
@@ -125,6 +126,7 @@ case ${1:-} in
         echo "apod: removed: pods with a host socket run without SELinux labelling again. Then: apod broker restart" ;;
       status)
         if [ "$(head -n1 "$mark" 2>/dev/null)" = apod ]; then echo "apod: pods with a host socket keep SELinux labelling (module apod)"
+          [ "$(sed -n 2p "$mark")" = "$(modsum)" ] || echo "apod: the module loaded is older than this apod's (pods can't read the host's Nix store with it): apod selinux install updates it"
         elif [ -f "$mark" ]; then echo "apod: an old version of the module is installed: apod selinux install replaces it"
         else echo "apod: pods with a host socket run without SELinux labelling (apod selinux install changes that)"; fi
         if command -v getenforce >/dev/null; then echo "SELinux: $(getenforce)"; fi ;;
@@ -1545,6 +1547,9 @@ selmark=$(P .selinux)
 seltype=; [ "$(head -n1 "$selmark" 2>/dev/null)" = apod ] && seltype=apod
 if [ -f "$selmark" ] && [ -z "$seltype" ] && { [ -n "$bsid" ] || [ -n "$sshkey" ]; }; then
   echo "apod: the SELinux module is an old version, which breaks these pods: run apod selinux install again (running this pod without labelling)" >&2
+fi
+if [ -n "$seltype" ] && [ "$(sed -n 2p "$selmark")" != "$(sha256sum < "$apoddir/selinux/apod.cil" | cut -d' ' -f1)" ]; then
+  echo "apod: the SELinux module loaded is older than this apod's (a pod can't read the host's Nix store with it): apod selinux install updates it" >&2
 fi
 if [ -n "$seltype" ]; then sockopts=(); else sockopts=(--security-opt label=disable); fi
 if { [ -n "$bsid" ] || [ -n "$sshkey" ]; } && [ -z "$seltype" ]; then
