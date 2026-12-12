@@ -1698,8 +1698,8 @@ class BrokerTest(unittest.TestCase):
             try:
                 s.sendall(data)
                 s.shutdown(socket.SHUT_WR)
-            except (BrokenPipeError, ConnectionResetError):  # the broker closed it first: refused
-                return b""
+            except (BrokenPipeError, ConnectionResetError):  # the broker closed it first: refused,
+                pass  # unless it wrote something before it did, which is read below
             got = b""
             try:
                 while chunk := s.recv(65536):
@@ -1849,11 +1849,22 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("sway exited", r.stderr)
         self.assertIn("no backend", (rt / "display.log").read_text())
-        # A sway with a file capability the pod can't grant: the kernel refuses it, and it's said why.
-        (stubs / "sway").write_text("#!/bin/sh\necho 'sway: Operation not permitted' >&2\nexit 126\n")
+        # sway that runs and says EPERM of something else: not taken for a file capability.
+        (stubs / "sway").write_text("#!/bin/sh\necho 'open: Operation not permitted' >&2\nexit 1\n")
         r = start(e)
         self.assertEqual(r.returncode, 1)
+        self.assertIn("sway exited", r.stderr)
+        self.assertNotIn("setcap", r.stderr)
+        # A sway with a file capability the pod can't grant: the kernel refuses to exec it (setsid
+        # says so), and it's said why.
+        (stubs / "setsid").write_text("#!/bin/sh\necho \"setsid: failed to execute $1: Operation not permitted\" >&2\n"
+                                      "exit 126\n")
+        (stubs / "setsid").chmod(0o755)
+        r = start(e)
+        (stubs / "setsid").unlink()
+        self.assertEqual(r.returncode, 1)
         self.assertIn("setcap -r /usr/bin/sway", r.stderr)
+        self.assertIn(str(rt / "display.log"), r.stderr)
         # An image without wayvnc.
         (stubs / "wayvnc").unlink()
         r = start(e)

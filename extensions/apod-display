@@ -47,8 +47,9 @@ for ((i = 0; i < 100; i++)); do
     [ -S "$s" ] && { found=${s##*/}; break 2; }
   done
   if ! kill -0 "$spid" 2>/dev/null; then
-    grep -q 'Operation not permitted' "$log" 2>/dev/null &&
-      fail "sway can't run: it has a file capability the pod can't grant (setcap -r /usr/bin/sway in the image; apod's guide, A display)"
+    # setsid's own words when the kernel won't exec sway, not sway's (which may say EPERM of anything).
+    grep -q 'execute sway: Operation not permitted' "$log" 2>/dev/null &&
+      fail "sway can't run: it has a file capability the pod can't grant (setcap -r /usr/bin/sway in the image; apod's guide, A display; its output: $log)"
     fail "sway exited (its output: $log)"
   fi
   sleep 0.1
