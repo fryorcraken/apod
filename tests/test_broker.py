@@ -1695,8 +1695,11 @@ class BrokerTest(unittest.TestCase):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(20)
             s.connect(str(sock))
-            s.sendall(data)
-            s.shutdown(socket.SHUT_WR)
+            try:
+                s.sendall(data)
+                s.shutdown(socket.SHUT_WR)
+            except (BrokenPipeError, ConnectionResetError):  # the broker closed it first: refused
+                return b""
             got = b""
             try:
                 while chunk := s.recv(65536):
@@ -1846,6 +1849,11 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("sway exited", r.stderr)
         self.assertIn("no backend", (rt / "display.log").read_text())
+        # A sway with a file capability the pod can't grant: the kernel refuses it, and it's said why.
+        (stubs / "sway").write_text("#!/bin/sh\necho 'sway: Operation not permitted' >&2\nexit 126\n")
+        r = start(e)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("setcap -r /usr/bin/sway", r.stderr)
         # An image without wayvnc.
         (stubs / "wayvnc").unlink()
         r = start(e)

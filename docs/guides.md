@@ -706,13 +706,17 @@ have. Build on it:
 # ~/.config/apod/images/Containerfile.apod-gui
 FROM localhost/apod
 USER root
-RUN dnf install -y sway wayvnc grim wtype google-noto-sans-fonts google-noto-sans-mono-fonts \
-    && dnf clean all
+RUN dnf install -y sway wayvnc grim wtype libcap google-noto-sans-fonts google-noto-sans-mono-fonts \
+    && dnf clean all \
+    && { setcap -r /usr/bin/sway || true; } \
+    && sway --version
 USER agent
 ```
 
 `grim` takes screenshots and `wtype` types text, for the agent; sway and wayvnc are the ones it
-can't do without. Then `apod images rebuild apod-gui`, and `[pod] image = "apod-gui"` (or a
+can't do without. `setcap -r`: Fedora's sway has a file capability, `cap_sys_nice` (for realtime
+scheduling), which a rootless pod can't grant, so the kernel refuses to run it at all
+(`Operation not permitted`); sway runs fine without it. Then `apod images rebuild apod-gui`, and `[pod] image = "apod-gui"` (or a
 preset's, or `-i apod-gui`).
 
 **What happens at launch.** Before the agent, the pod runs `apod-display`: it starts sway,
