@@ -1358,7 +1358,10 @@ if [ -n "$usebroker" ]; then
   [ -z "$keylock" ] || exec {keylock}>&-
   mounts+=(-v "$(jq -r .dir <<< "$binfo"):$(jq -r .pod_dir <<< "$binfo"):z"
     -v "$apoddir/broker/pod-shim:/usr/local/bin/apod-git-forward:ro,z")
-  while IFS=$'\t' read -r src dst mode; do mounts+=(-v "$src:$dst:$mode,z"); done < <(jq -r '.mounts[] | @tsv' <<< "$binfo")
+  # ro-nolabel: the host's own files (the Nix store), read-only and never relabelled.
+  while IFS=$'\t' read -r src dst mode; do
+    if [ "$mode" = ro-nolabel ]; then mounts+=(-v "$src:$dst:ro"); else mounts+=(-v "$src:$dst:$mode,z"); fi
+  done < <(jq -r '.mounts[] | @tsv' <<< "$binfo")
   # Host names, network sysctls and commands to start before the agent, from extensions (gh-api:
   # api.github.com through the broker).
   while IFS=$'\t' read -r n a; do podopts+=(--add-host "$n:$a"); done < <(jq -r '(.hosts // {}) | to_entries[] | [.key, .value] | @tsv' <<< "$binfo")

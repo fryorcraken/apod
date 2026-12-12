@@ -12,6 +12,7 @@ variable.
 - [SSH](#ssh)
 - [Notifications](#notifications)
 - [Pasting images](#pasting-images)
+- [Nix](#nix)
 - [Scope and levels](#scope-and-levels)
 - [Approving requests](#approving-requests)
 - [Without the broker: tokens](#without-the-broker-tokens)
@@ -59,6 +60,7 @@ Everything the broker does for a pod is an extension. These ship with apod:
 | `notify`    | `apod-notify TEXT` sends you a desktop notification.                                 | `[notify] enabled`: [Notifications](#notifications)                     |
 | `gh-api`    | `https://api.github.com` goes through the broker (Claude Code's PR status).          | `[gh-api] enabled`: [GitHub API from the pod](#github-api-from-the-pod) |
 | `clipboard` | Ctrl+V pastes images from the host's clipboard (never its text).                     | `[clipboard] enabled`: [Pasting images](#pasting-images)                |
+| `nix`       | `nix` is the host's: its store, read-only, and its daemon, as an untrusted Nix user. | `[nix] enabled`, and `nix:store` in `allow`: [Nix](#nix)                |
 
 **Loaded, then on per pod.** The broker loads every extension when it starts: each one
 registers its actions, its kinds of target and its routes, and that's all. Whether it does
@@ -67,8 +69,8 @@ anything for a pod is decided at each launch, by the same rules for every extens
 1. It isn't turned off: `[NAME] enabled = false` in the profile's `profile.toml` (or the global `config.toml`)
    turns it off for that profile's pods.
 2. It's set up: what its table needs is there (`[gh] user`, `[git-sign] key`, an `[ssh]` key,
-   `[rad] autodetect`, `[notify] enabled`). Nothing is on just because a folder looks like it
-   could use it.
+   `[rad] autodetect`, `[notify] enabled`, `[nix] enabled`). Nothing is on just because a folder
+   looks like it could use it.
 3. It has something to act on: the pod's scope has a target of one of its kinds (a host for
    `ssh`, a Radicle repository for `rad`, a git repository as the folder for `git-sign`). `gh`
    is the exception, since it acts on what isn't known up front (`gh repo create`, `gh search`)
@@ -596,6 +598,92 @@ wl-paste -l                                        # image/png
 wl-paste --type image/png > /tmp/p.png && file /tmp/p.png
 ```
 
+## Nix
+
+The `nix` extension gives the pod the host's Nix: its store, read-only, and its daemon, through
+the broker. The pod builds with the Nix you have, reuses what you've built, and what it builds is
+in your store, at the same path. It's off unless you turn it on:
+
+```toml
+# a profile's profile.toml (or [nix] alone in ~/.config/apod/config.toml, for every profile)
+allow = ["nix:store"]   # without it, every connection is refused
+[nix]
+enabled = true
+```
+
+**What the pod gets:**
+
+- the host's `/nix/store`, read-only, at the same path. It isn't relabelled for the pod (the
+  other mounts are, with `:z`): that would relabel every file of your store;
+- the host's `nix`, from the store (the daemon's own version), at `/usr/local/bin/nix`, and its
+  classic names beside it (`nix-build`, `nix-shell`, `nix-store`, ...);
+- `NIX_REMOTE=unix:///run/apod-broker/nix.sock`, the broker's socket, never the daemon's own;
+- `NIX_CONFIG` with `experimental-features = nix-command flakes`;
+- `NIX_SSL_CERT_FILE`, the host's CA bundle, with the broker's gh-api CA in it when
+  [gh-api](#github-api-from-the-pod) is on for the pod.
+
+**How it works.** Each connection to `nix.sock` is the action `nix:store`. It has no target, so
+no level holds it: the profile's `allow` does (or a role's). It's checked without asking: a Nix
+command opens several connections and holds them, so one that isn't allowed is refused at once,
+and Nix says it can't reach the daemon (`unexpected end of file`). The refusal is in `apod broker
+log` and the TUI: allow it there for the profile (`p`, or `apod broker allow ID --profile`), then
+retry. While it's allowed, it's logged once every ten minutes, not once per connection.
+
+An allowed connection goes to a process the broker starts on the host, as you, for that
+connection: `nix daemon --stdio --force-untrusted --process-ops`. It treats the pod as an
+untrusted Nix user, whatever your own trust, and passes on to your daemon what that allows: the
+pod adds paths it built or downloaded, and builds in the daemon's sandbox, as its build users; it
+can't add unsigned paths, pick substituters or turn the sandbox off. The pod never gets the
+daemon's socket: to the daemon, the pod is you (`--userns=keep-id`), and if you're in
+`trusted-users`, Nix treats you as root. The session's daemon processes end with the pod.
+
+- **Flake inputs** are fetched in the pod. `github:` inputs come from `api.github.com`: through
+  gh-api when it's on, where a public repository outside the scope is at `read`
+  ([`gh:@public`](#public-repositories)), so nixpkgs comes through without a scope entry.
+  Without gh-api, the pod downloads them over its own network. Substitutes come from the
+  daemon's caches, on the host.
+- **Garbage collection:** a `result` link in the project is a root on the host too, since the
+  project is at the same path. One in the pod's home isn't (`/home/agent` isn't on the host), so
+  what it points to can be collected.
+
+**On the host** it needs a multi-user Nix (a daemon: `/nix/var/nix/daemon-socket/socket`), and a
+broker that finds `nix` (on its `PATH`, or `/nix/var/nix/profiles/default/bin/nix`): the
+extension stays off, with a warning at launch, without either. The pod can't turn on a flake's
+own binary caches (`nixConfig`): an untrusted user can't. Trust them in the daemon's config,
+such as Logos Basecamp's:
+
+```
+# /etc/nix/nix.conf (or nix.custom.conf, depending on the installer); then restart the daemon
+extra-substituters = https://cache.nix.logos.co/public
+extra-trusted-public-keys = public:l4HrXgL4nw246+LBh2SOJyhz64BoGegOYLheT/iIAPU=
+```
+
+**To check on your host.** These depend on your Nix and SELinux, and haven't been tried on every
+setup:
+
+- **Your Nix's version** takes `--force-untrusted` (behind the experimental feature
+  `daemon-trust-override`, which the broker turns on) and `--process-ops`. An older one fails to
+  start, and the pod gets nothing. `nix daemon --help` on the host lists them.
+- **The pod is untrusted:** in the pod, `nix store info` (`nix store ping` before Nix 2.19) says
+  `Trusted: 0`. If you're in `trusted-users`, this is what keeps the pod from being root to Nix.
+- **SELinux:** a labelled pod (after `apod selinux install`) reads and runs the store as your
+  installer labelled it, without relabelling. If `nix --version` in the pod says `Permission
+  denied`, it doesn't: run the pod unlabelled (without the module) for now.
+- **Locked inputs** already in your store are reused, not downloaded again.
+- **`git` inputs** go through the broker's git forwarder only if your Nix fetches them with the
+  `git` command (newer ones use libgit2, which doesn't read the forwarder's config: those go over
+  the pod's own network, without credentials).
+- **Your user `nix.conf`** applies to the broker's daemon process, which runs as you; the pod
+  changes only the settings an untrusted user may.
+
+**Check it:** in the pod (`apod NAME -a bash`):
+
+```sh
+nix --version                       # the host's
+nix store info                      # unix:///run/apod-broker/nix.sock, Trusted: 0
+nix build nixpkgs#hello --no-link --print-out-paths
+```
+
 ## Scope and levels
 
 The **scope** is where a pod may act: a list of entries, each naming a target (or a pattern of
@@ -692,7 +780,8 @@ Radicle, where it's how a delegate lands a patch: to make merges go through pull
 the branch on GitHub. There's no `admin` on repositories: settings and deletions (`repo edit`,
 `repo delete`, `secret`, `release create`, ...) are in no level, nor are `pr merge --admin`,
 `push other-ref` and `repo create --public`. Those wait for you, or the profile's `allow` lets
-them through. So do `notify:send`, `notify:urgent` and `clipboard:image`, which have no target.
+them through. So do `notify:send`, `notify:urgent`, `clipboard:image` and `nix:store`, which have
+no target (`nix:store` doesn't wait: it's refused at once).
 
 Some kinds lend their levels:
 

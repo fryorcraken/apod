@@ -202,6 +202,8 @@ Everything the broker does for a pod is an extension, each with its own guide:
   ([GitHub API from the pod](docs/guides.md#github-api-from-the-pod)).
 - **clipboard:** Ctrl+V pastes images from the host's clipboard, never its text; off until
   `[clipboard] enabled = true` ([Pasting images](docs/guides.md#pasting-images)).
+- **nix:** the host's Nix store, read-only, and its daemon, as an untrusted Nix user; off until
+  `[nix] enabled = true` ([Nix](docs/guides.md#nix)).
 
 The broker loads them all, but each is on for a pod only when it's set up and has something in
 the pod's scope to act on. The [overview](docs/guides.md#built-in-extensions) has the rules,

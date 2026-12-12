@@ -22,10 +22,12 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -464,6 +466,36 @@ class ProfileTomlTest(Launcher, unittest.TestCase):
 
     def test_profile_toml_launches_as_the_old_files_did(self):
         self.run_cases("profile.toml")
+
+    def test_extension_mounts_are_relabelled_but_ro_nolabel(self):
+        """A labelled pod (apod's SELinux module in): an extension's mounts get :z, but for
+        ro-nolabel ones (the host's Nix store), mounted read-only as the host labelled them."""
+        store = self.m / "store"
+        store.mkdir(exist_ok=True)
+        ext = self.P.extensions / "storemount.py"
+        ext.parent.mkdir(parents=True, exist_ok=True)
+        ext.write_text("from api import Provider, provider\n"
+                       "class P(Provider):\n    name = 'storemount'\n"
+                       "    def configure(self, sess, cfg, reg, out):\n"
+                       f"        out['mounts'].append([{str(store)!r}, {str(store)!r}, 'ro-nolabel'])\n"
+                       "        return True\n"
+                       "provider(P())\n")
+        self.P.selinux.parent.mkdir(parents=True, exist_ok=True)
+        self.P.selinux.write_text("apod\n")
+        stop = lambda: subprocess.run([sys.executable, HERE / "apod-broker", "stop"], env=self.env, capture_output=True)
+        self.addCleanup(stop)
+        self.addCleanup(self.P.selinux.unlink)
+        self.addCleanup(ext.unlink)
+        stop()  # the next launch starts a broker that loads it
+        for _ in range(100):  # it exits a moment after it answers, and leaves its socket
+            with socket.socket(socket.AF_UNIX) as s:
+                if s.connect_ex(str(self.P.admin_sock)) != 0:
+                    break
+            time.sleep(0.05)
+        argv, _ = self.launch("brk")
+        self.assertIn("@TMP@/mounts/store:@TMP@/mounts/store:ro", argv)
+        self.assertIn("@REPO@/broker/pod-shim:/usr/local/bin/gh:ro,z", argv)
+        self.assertNotIn("label=disable", argv)
 
     def test_no_warning_without_old_files(self):
         _, err = self.launch("plain")

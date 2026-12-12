@@ -53,7 +53,8 @@ do and leaves a record of what it did.
     `~/.agent-pod/worklog/<id>` in the legacy layout);
   - with the broker, its own folder of the broker's runtime folder (`sessions/<id>/`, read-write, at
     `/run/apod-broker`), the pod-side commands (read-only) and what the extensions on for it mount
-    (read-only: the gh-api CA's certificate, never its key);
+    (read-only: the gh-api CA's certificate, never its key; with `nix`, the host's whole
+    `/nix/store` and its `nix`);
   - with an `[ssh-agent]` key, the per-run ssh-agent's socket alone;
   - the profile's `[pod] ro` and `rw` mounts, those of the launch's presets (`-p`), and those of `--ro`
     and `--rw` (see the guard below);
@@ -105,6 +106,20 @@ do and leaves a record of what it did.
   identity, the role or default levels, the profile's `allow` and `deny`, connectors or an
   extension's table, and the broker never reads it: the scope it ends with, each entry at its
   level, is in the session, and in `apod broker sessions`.
+- **The host's Nix** (off unless `[nix] enabled`, and each connection needs `nix:store` in the
+  profile's `allow`):
+  - **what the pod reads:** the whole `/nix/store`, read-only. It's world-readable on the host, but
+    whatever ended up in it (a config with a token in it, say) the pod can read too;
+  - **what it may do:** build anything, through the broker, as an untrusted Nix user: the broker
+    starts `nix daemon --stdio --force-untrusted --process-ops` on the host for each connection,
+    and the pod never gets the daemon's own socket. To the daemon the pod is you (`keep-id`), and
+    if you're in `trusted-users` Nix treats you as root; forced untrusted, the pod can't add
+    unsigned paths, use substituters of its own or turn the sandbox off. Nix's multi-user model is
+    the boundary, and it has had holes (CVE-2024-27297 let an untrusted user change a
+    fixed-output derivation's output after its hash was checked); builds use the host's CPU and
+    disk, limited only by the daemon's settings;
+  - **what it leaves behind:** what it builds or downloads lands in your store, at the path you'd
+    run it from. A `result` link in the project is a garbage-collection root on the host.
 - **Processes:** the host's processes, other pods and their files are not visible.
 - **The desktop:** no display or Wayland socket is passed in. With `[clipboard] enabled`, the
   pod can ask the broker for an image on your clipboard (`clipboard:image`, checked like any

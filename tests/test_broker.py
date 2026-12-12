@@ -457,6 +457,30 @@ class BrokerTest(unittest.TestCase):
                                        f"--no-newline) [ \"$3\" = \"$(cat {cls.tmp}/clip-is)\" ] && cat {cls.tmp}/clip-data ;;\n"
                                        "*) exit 2 ;;\nesac\n")
         (bin_ / "wl-paste").chmod(0o755)
+        # The host's Nix: a store with a nix in it (a stub that records how it ran, and as nix daemon
+        # --stdio answers what it reads, after daemon:), on PATH through a link as a profile has it, and
+        # the daemon's socket (a plain file: the stub doesn't use it).
+        cls.nix_store = cls.tmp / "nixstore"
+        nixbin = cls.nix_store / "abc123-nix-2.24.0/bin"
+        nixbin.mkdir(parents=True)
+        (nixbin / "nix").write_text(textwrap.dedent(f"""\
+            #!/usr/bin/env python3
+            import json, os, sys
+            with open({str(cls.tmp / "nix-ran")!r}, "a") as f:
+                f.write(json.dumps({{"argv": sys.argv[1:], "NIX_REMOTE": os.environ.get("NIX_REMOTE"),
+                                    "NIX_CONFIG": os.environ.get("NIX_CONFIG")}}) + "\\n")
+            if "daemon" in sys.argv:
+                os.write(1, b"daemon:")
+                while True:
+                    data = os.read(0, 65536)
+                    if not data:
+                        break
+                    os.write(1, data)
+            """))
+        (nixbin / "nix").chmod(0o755)
+        os.symlink("nix", nixbin / "nix-build")
+        os.symlink(nixbin / "nix", bin_ / "nix")
+        (cls.tmp / "nix-daemon-socket").write_text("")
         cls.n = itertools.count()
         # The host's ssh setup: a config entry for "devbox" (an echo server stands in for sshd) and
         # its host key in known_hosts; a user key for logins and one for signing.
@@ -502,6 +526,8 @@ class BrokerTest(unittest.TestCase):
                        APOD_BROKER_ASK_TIMEOUT="4", HOME=str(home), WAYLAND_DISPLAY="wayland-test", APOD_SSH_CONFIG=str(home / ".ssh/config"),
                        APOD_GH_GIT_UPSTREAM=f"http://127.0.0.1:{cls.upstream.server_address[1]}",
                        FAKE_RAD_ONWARD=str(cls.tmp / "radstore"), FAKE_RAD_NID=NID,
+                       NIX_STORE_DIR=str(cls.nix_store), NIX_DAEMON_SOCKET_PATH=str(cls.tmp / "nix-daemon-socket"),
+                       NIX_CONFIG="sandbox = false",  # the broker's own: never passed to the daemon it starts
                        PATH=f"{bin_}:{os.environ['PATH']}")
         for k in list(cls.env):
             if k in ("GH_REPO", "SSH_AUTH_SOCK") or k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_", "GIT_CONFIG")):
@@ -1560,6 +1586,109 @@ class BrokerTest(unittest.TestCase):
             """)
         p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                            env=dict(self.env, **self.layout_env))
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def nix_connect(self, sess, data=b"hello"):
+        """A connection of the pod's Nix to nix.sock: what came back before it closed."""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(20)
+            s.connect(str(Path(sess["dir"]) / "nix.sock"))
+            s.sendall(data)
+            s.shutdown(socket.SHUT_WR)
+            got = b""
+            try:
+                while chunk := s.recv(65536):
+                    got += chunk
+            except ConnectionResetError:  # closed with what it sent unread: refused
+                pass
+        return got
+
+    def nix_ran(self):
+        f = self.tmp / "nix-ran"
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+    def test_nix(self):
+        """[nix] enabled: the host's store (not relabelled) and nix, the broker's socket as the
+        daemon. Each connection needs nix:store (the profile's allow), refused at once otherwise,
+        and goes to a host nix daemon --stdio of its own that forces the pod untrusted."""
+        store, nix = str(self.nix_store), str(self.nix_store / "abc123-nix-2.24.0/bin/nix")
+        on = 'allow = ["nix:store"]\n[nix]\nenabled = true\n'
+        sess = self.register("dev", ["gh:acme/widget"], toml=on, new=True)
+        self.assertIn("nix", sess["providers"])
+        self.assertIn([store, store, "ro-nolabel"], sess["mounts"])
+        self.assertIn([nix, "/usr/local/bin/nix", "ro-nolabel"], sess["mounts"])  # resolved to the store
+        self.assertIn([nix, "/usr/local/bin/nix-build", "ro-nolabel"], sess["mounts"])  # a classic name
+        self.assertEqual(sess["env"]["NIX_REMOTE"], "unix:///run/apod-broker/nix.sock")
+        self.assertEqual(sess["env"]["NIX_CONFIG"], "experimental-features = nix-command flakes")
+        self.assertEqual(sess["env"]["NIX_SSL_CERT_FILE"], "/run/apod-broker/nix-ca.pem")
+        self.assertIn("BEGIN CERTIFICATE", (Path(sess["dir"]) / "nix-ca.pem").read_text())
+        self.assertIn("untrusted Nix user", sess["context"])
+        # Relayed, both ways, to the host's nix daemon, forced untrusted, without the broker's NIX_CONFIG.
+        n = len(self.nix_ran())
+        self.assertEqual(self.nix_connect(sess, b"x" * 200000), b"daemon:" + b"x" * 200000)
+        ran = self.nix_ran()[n:]
+        self.assertEqual(len(ran), 1)
+        self.assertEqual(ran[0]["argv"], ["--extra-experimental-features", "nix-command daemon-trust-override",
+                                          "daemon", "--stdio", "--force-untrusted", "--process-ops"])
+        self.assertEqual((ran[0]["NIX_REMOTE"], ran[0]["NIX_CONFIG"]), ("daemon", None))
+        # A build opens many connections: each checked, logged once.
+        self.assertEqual(self.nix_connect(sess), b"daemon:hello")
+        log = [json.loads(x) for x in self.P.log.read_text().splitlines()]
+        mine = [(e["actions"], e["decision"]) for e in log if e["session"] == sess["id"]]
+        self.assertEqual(mine, [(["nix:store"], "allowed")])
+        # Without nix:store in allow: a warning at launch, and each connection refused at once,
+        # with nothing started on the host; allowed after the fact, the next one goes through.
+        w = []
+        sess = self.register("dev", ["gh:acme/widget"], toml="[nix]\nenabled = true\n", new=True, warnings=w)
+        self.assertIn("doesn't allow nix:store", w[0])
+        n = len(self.nix_ran())
+        t0 = time.time()
+        self.assertEqual(self.nix_connect(sess), b"")
+        self.assertLess(time.time() - t0, 3)  # APOD_BROKER_ASK_TIMEOUT is 4
+        self.assertEqual(len(self.nix_ran()), n)
+        ev = [json.loads(x) for x in self.P.log.read_text().splitlines() if sess["id"] in x][-1]
+        self.assertEqual((ev["actions"], ev["decision"]), (["nix:store"], "rejected"))
+        self.assertEqual(self.admin("allow", str(ev["id"]), "--session").returncode, 0)
+        self.assertEqual(self.nix_connect(sess), b"daemon:hello")
+        # Off: not enabled; no daemon (a single-user Nix); the pod's own nix.sock isn't served.
+        sess = self.register("dev", ["gh:acme/widget"], toml='allow = ["nix:store"]\n', new=True)
+        self.assertNotIn("nix", sess["providers"])
+        self.assertFalse((Path(sess["dir"]) / "nix.sock").exists())
+        sock = self.tmp / "nix-daemon-socket"
+        sock.rename(self.tmp / "nix-daemon-socket.away")
+        self.addCleanup((self.tmp / "nix-daemon-socket.away").rename, sock)
+        w = []
+        sess = self.register("dev", ["gh:acme/widget"], toml=on, new=True, warnings=w)
+        self.assertNotIn("nix", sess["providers"])
+        self.assertIn("pods need a multi-user Nix", w[0])
+
+    def test_nix_with_gh_api(self):
+        """With gh-api on, the pod's Nix trusts the broker's CA for api.github.com too."""
+        if self.gh_api_certs is False:
+            self.skipTest("no openssl and no cryptography module to make the gh-api certificates")
+        sess = self.register("dev", ["gh:acme/widget"],
+                             toml='allow = ["nix:store"]\n[nix]\nenabled = true\n[gh-api]\nenabled = true\n', new=True)
+        self.assertEqual({"gh-api", "nix"} - set(sess["providers"]), set())
+        bundle = (Path(sess["dir"]) / "nix-ca.pem").read_text()
+        self.assertIn((self.P.broker / "gh-api/ca.pem").read_text().strip(), bundle)
+
+    def test_mount_modes(self):
+        """An extension's mount is ro, rw or ro-nolabel, with paths apod can pass to podman."""
+        code = textwrap.dedent(f"""\
+            import sys
+            sys.path.insert(0, {str(HERE / "broker")!r})
+            import core
+            def bad(m):
+                try:
+                    core.check_pod_setup({{"mounts": [m], "hosts": {{}}, "sysctls": {{}}, "start": []}})
+                except core.BrokerError:
+                    return True
+            core.check_pod_setup({{"mounts": [["/a", "/b", "ro"], ["/a", "/c", "rw"], ["/n", "/n", "ro-nolabel"]],
+                                  "hosts": {{}}, "sysctls": {{}}, "start": []}})
+            assert bad(["/a", "/b", "z"]) and bad(["/a", "/b"]) and bad(["/a:x", "/b", "ro"]) and bad(["/a", "/b\\n", "ro"])
+            """)
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                           env=dict(os.environ, **self.layout_env))
         self.assertEqual(p.returncode, 0, p.stderr)
 
     def test_git_push_approved_while_waiting(self):

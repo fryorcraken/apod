@@ -1634,11 +1634,21 @@ def register(r):
             "warnings": out["warnings"]}
 
 
+# How an extension's mount is made: read-only or read-write, relabelled for the pod (:z); or
+# read-only as the host labelled it, for the host's own files (the Nix store: relabelling it would
+# change every file in it on the host).
+MOUNT_MODES = ("ro", "rw", "ro-nolabel")
+
+
 def check_pod_setup(out):
-    """What extensions ask of the pod beyond mounts and env, before apod passes it to podman:
-    host names (--add-host), network sysctls (--sysctl, net.* only: the pod's own network
-    namespace) and commands the pod runs before the agent."""
+    """What extensions ask of the pod, before apod passes it to podman: mounts (their mode, no
+    ':' or line breaks in their paths), host names (--add-host), network sysctls (--sysctl, net.*
+    only: the pod's own network namespace) and commands the pod runs before the agent."""
     line = re.compile(r"[^\t\n\r]+")
+    for m in out["mounts"]:
+        if not isinstance(m, (list, tuple)) or len(m) != 3 or m[2] not in MOUNT_MODES or \
+                not all(isinstance(x, str) and line.fullmatch(x) and ":" not in x for x in m[:2]):
+            raise BrokerError(f"bad pod mount {m!r} (host path, pod path, mode: {', '.join(MOUNT_MODES)})")
     for name, addr in out["hosts"].items():
         if not re.fullmatch(r"[A-Za-z0-9.-]+", name) or not re.fullmatch(r"[0-9.]+|[0-9A-Fa-f:]+", addr):
             raise BrokerError(f"bad pod host entry {name} {addr}")
