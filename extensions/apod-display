@@ -1,0 +1,59 @@
+#!/bin/bash
+# The pod's side of the broker's display extension: apod-display SOCKET starts a headless sway
+# (software rendering, one output of $APOD_DISPLAY_SIZE) and wayvnc serving it on SOCKET (in the
+# pod's folder: the broker relays `apod vnc` there), then returns once both are up. Apps find the
+# compositor through XDG_RUNTIME_DIR and WAYLAND_DISPLAY, which the extension sets for the pod.
+# Their output is in $XDG_RUNTIME_DIR/display.log.
+set -u
+sock=${1:?usage: apod-display SOCKET}
+size=${APOD_DISPLAY_SIZE:-1600x1000}
+rt=${XDG_RUNTIME_DIR:?apod-display: XDG_RUNTIME_DIR is not set}
+name=${WAYLAND_DISPLAY:-wayland-0}
+
+fail() { echo "apod-display: $*: no display in this pod" >&2; exit 1; }
+for c in sway wayvnc; do
+  command -v "$c" >/dev/null || fail "the image has no $c (apod's guide, A display, says what to add)"
+done
+[[ $size =~ ^[0-9]+x[0-9]+$ ]] || fail "APOD_DISPLAY_SIZE $size isn't WIDTHxHEIGHT"
+
+mkdir -p "$rt" && chmod 700 "$rt" || fail "can't make $rt"
+rm -f "$rt"/wayland-*  # an earlier start's: the one sway makes is the one to find
+log=$rt/display.log
+conf=$rt/sway.conf
+cat >"$conf" <<EOF
+# apod-display: the pod's own compositor, headless; you see it with apod vnc on the host.
+output HEADLESS-1 resolution $size position 0 0
+default_border normal
+focus_follows_mouse no
+EOF
+
+wait_for() {  # wait_for TEST PATH: up to 10s
+  local i
+  for ((i = 0; i < 100; i++)); do
+    test "$1" "$2" && return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+# Not a client of anything: no WAYLAND_DISPLAY or DISPLAY for sway itself; the headless backend
+# and pixman, as the pod has no GPU and no input devices (wayvnc's input is virtual).
+env -u WAYLAND_DISPLAY -u DISPLAY WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
+  setsid sway -c "$conf" >"$log" 2>&1 </dev/null &
+spid=$!
+found=
+for ((i = 0; i < 100; i++)); do
+  for s in "$rt"/wayland-[0-9]*; do
+    [ -S "$s" ] && { found=${s##*/}; break 2; }
+  done
+  kill -0 "$spid" 2>/dev/null || fail "sway exited (its output: $log)"
+  sleep 0.1
+done
+[ -n "$found" ] || fail "sway didn't start in 10s (its output: $log)"
+# Clients look for $WAYLAND_DISPLAY: the name sway took, if it's another.
+[ "$found" = "$name" ] || ln -sfn "$found" "$rt/$name"
+
+rm -f "$sock"
+WAYLAND_DISPLAY=$found setsid wayvnc --unix-socket "$sock" >>"$log" 2>&1 </dev/null &
+wait_for -S "$sock" || fail "wayvnc didn't listen on $sock (its output: $log)"
+echo "apod-display: a ${size} display; apod vnc on the host shows it" >&2

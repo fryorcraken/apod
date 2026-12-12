@@ -9,7 +9,7 @@ An extension can check what it gets:
         raise RuntimeError("written for the broker's extension API 2")
 """
 from core import (  # noqa: F401 (re-exported)
-    AGENT, ASK_TIMEOUT, BDIR, BODY_LIMIT, CONFIG_DIR, GIT_BODY_LIMIT, HARD_DENY, LOCK, POD_DIR, ROOT, SHIM,
+    AGENT, ASK_TIMEOUT, BDIR, BODY_LIMIT, CONFIG_DIR, GIT_BODY_LIMIT, HARD_DENY, LOCK, POD_DIR, ROOT, RUNTIME, SHIM,
     BrokerError, Provider, Request,
     agent_refusal, allowed, check, evaluate, event_for, expand, level_actions, live_session, need_key, now, outcome, provider,
     pubkey_of, read_body,
@@ -30,7 +30,8 @@ __all__ = [
     # the pod's HTTP requests
     "read_body", "send_text", "BODY_LIMIT", "GIT_BODY_LIMIT",
     # keys, sockets, files
-    "need_key", "pubkey_of", "unix_listen", "live_session", "AGENT", "BDIR", "CONFIG_DIR", "POD_DIR", "ROOT", "SHIM",
+    "need_key", "pubkey_of", "unix_listen", "live_session", "AGENT", "BDIR", "CONFIG_DIR", "POD_DIR", "ROOT", "RUNTIME",
+    "SHIM",
     # sessions
     "LOCK",
     # utilities

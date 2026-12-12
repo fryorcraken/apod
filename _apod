@@ -19,6 +19,7 @@ _apod_first() {
         'resume:resume a stopped Claude or opencode session started in a folder (this pane'"'"'s, or pick)'
         'history:folders and profiles launched, most recent first'
         'ps:running pods with their profile, folder and session'
+        'vnc:a VNC viewer on a pod'"'"'s display (the display extension)'
         'broker:the broker: approvals, request log, sessions, keys'
         'selinux:let broker and ssh-agent pods keep SELinux labelling (install, remove, status)')
   _describe -t commands 'command' cmds
@@ -137,6 +138,7 @@ case ${words[2]} in
               '(--list --latest --claude)--done[mark sessions done: not offered again]' '2:folder:_directories' \
               ${${launchopts:#-a\[*}:#\(-n --name\)*}; return ;;
   profiles|presets|history|ps) return ;;
+  vnc) _arguments '2:pod folder:_directories'; return ;;
   selinux)  _arguments '1: :(selinux)' '2:action:(install remove status)'; return ;;
   broker|gh)
     if (( CURRENT == 3 )); then

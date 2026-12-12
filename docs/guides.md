@@ -61,6 +61,7 @@ Everything the broker does for a pod is an extension. These ship with apod:
 | `gh-api`    | `https://api.github.com` goes through the broker (Claude Code's PR status).          | `[gh-api] enabled`: [GitHub API from the pod](#github-api-from-the-pod) |
 | `clipboard` | Ctrl+V pastes images from the host's clipboard (never its text).                     | `[clipboard] enabled`: [Pasting images](#pasting-images)                |
 | `nix`       | `nix` is the host's: its store, read-only, and its daemon, as an untrusted Nix user. | `[nix] enabled`, and `nix:store` in `allow`: [Nix](#nix)                |
+| `display`   | A Wayland display of the pod's own, which you watch and use with `apod vnc`.         | `[display] enabled`, and sway and wayvnc in the image: [A display](#a-display) |
 
 **Loaded, then on per pod.** The broker loads every extension when it starts: each one
 registers its actions, its kinds of target and its routes, and that's all. Whether it does
@@ -683,6 +684,94 @@ nix --version                       # the host's
 nix store info                      # unix:///run/apod-broker/nix.sock, Trusted: 0
 nix build nixpkgs#hello --no-link --print-out-paths
 ```
+
+## A display
+
+The `display` extension gives the pod a Wayland display of its own, for apps with a window (such
+as Logos Basecamp): you watch and use it in a VNC viewer on the host. The pod gets nothing of your
+desktop, and its windows never reach it. It's off unless you turn it on:
+
+```toml
+# a profile's profile.toml (or ~/.config/apod/config.toml, for every profile)
+[display]
+enabled = true
+# size = "1600x1000"   # the display's size, in pixels
+```
+
+**The image** needs a compositor, a VNC server and fonts, which the base `apod` image doesn't
+have. Build on it:
+
+```dockerfile
+# ~/.config/apod/images/Containerfile.apod-gui
+FROM localhost/apod
+USER root
+RUN dnf install -y sway wayvnc grim wtype google-noto-sans-fonts google-noto-sans-mono-fonts \
+    && dnf clean all
+USER agent
+```
+
+`grim` takes screenshots and `wtype` types text, for the agent; sway and wayvnc are the ones it
+can't do without. Then `apod images rebuild apod-gui`, and `[pod] image = "apod-gui"` (or a
+preset's, or `-i apod-gui`).
+
+**What happens at launch.** Before the agent, the pod runs `apod-display`: it starts sway,
+headless (no screen, no input devices) and drawing in software (the pod has no GPU), with one
+output of the size you set, then wayvnc, serving it on `vnc.sock` in the pod's broker folder. The
+pod's environment has `XDG_RUNTIME_DIR=/tmp/apod-display`, `WAYLAND_DISPLAY=wayland-0` and
+`QT_QPA_PLATFORM=wayland`, so the apps it starts open their windows there. If something is
+missing, `apod-display` says so at the start, and the agent starts without a display. Their
+output is in `/tmp/apod-display/display.log` in the pod.
+
+**Watching it:** on the host,
+
+```sh
+apod vnc            # the pod in this folder, or the only one with a display
+apod vnc ~/src/app  # the pod in that folder
+apod vnc 3f2a       # the pod whose session starts so (apod ps)
+```
+
+It runs `vncviewer` (TigerVNC's: `dnf install tigervnc`, `apt install tigervnc-viewer`) on the
+broker's socket for that pod; `APOD_VNC_VIEWER` names another viewer, one that takes a unix
+socket's path. You can open and close the viewer as often as you like: the display, and what's
+on it, stays as long as the pod.
+
+**How it's kept apart.** The pod is a VNC server, and you connect to it: it never connects to
+your desktop. The viewer doesn't open the pod's `vnc.sock` (the pod's folder is the pod's: it
+could put any socket there, or a link to one of yours): it opens a socket the broker serves in
+apod's runtime folder, `display/<session>.sock`, mode 0600. The broker relays each connection to
+`vnc.sock` only once it's checked that the process listening there is in the pod's pid namespace
+(it asks podman for the pod's process). There's no VNC password: only you can reach that socket.
+The pod's windows are in a window of the viewer, so none passes for one of yours, and they get
+your keystrokes only while the viewer has focus. The viewer does read what the pod sends: keep it
+up to date.
+
+**The agent** is told the display is there. It sees it with a screenshot (`grim /tmp/screen.png`,
+then it reads the file). For an app with its own inspector (Basecamp's QML inspector, in its
+`.mcp.json`), that's the better way to drive it.
+
+**To check on your host.** These haven't been tried on every setup:
+
+- **Your viewer takes a unix socket's path:** TigerVNC's man page lists `vncviewer [options]
+  [unix socket]`. If yours doesn't, bridge it, for one session, with `socat
+  TCP-LISTEN:5901,bind=127.0.0.1 UNIX-CONNECT:$XDG_RUNTIME_DIR/apod/display/<session>.sock`
+  (any local user can reach a TCP port).
+- **sway runs headless in the pod** with the pixman renderer (`WLR_RENDERER=pixman`, wlroots 0.17
+  or later) and no seat. `display.log` in the pod says why if it doesn't.
+- **The broker reaches wayvnc:** it connects to `vnc.sock`, made in the pod and labelled for it
+  with SELinux; the broker runs `unconfined_t`, which the policy lets connect to it, but it hasn't
+  been tried. Nor has reading the pod's pid namespace (`/proc/PID/ns/pid` of a process in the
+  pod's user namespace, which is yours): if either fails, `apod vnc` opens a viewer that shows
+  the connection closed, and the broker's log (`broker.log` in its state folder) says why (`no
+  display to show`, `refused a viewer`).
+
+**Check it:** in the pod (`apod NAME -a bash`):
+
+```sh
+echo $WAYLAND_DISPLAY                 # wayland-0
+grim /tmp/s.png && ls -l /tmp/s.png   # a screenshot of the display
+```
+
+then `apod vnc` on the host.
 
 ## Scope and levels
 

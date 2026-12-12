@@ -1342,6 +1342,52 @@ class RebuildTest(Launcher, unittest.TestCase):
         self.assertEqual(built, [])
 
 
+class VncTest(Launcher, unittest.TestCase):
+    """apod vnc: a viewer on the broker's socket for a running pod's display (display/<broker
+    session>.sock in the runtime folder), the pod picked by folder or session, or the only one."""
+    LAYOUT = "xdg"
+
+    @classmethod
+    def make_profiles(cls):
+        cls.ddir = cls.P.runtime / "display"
+        cls.ddir.mkdir(parents=True)
+        cls.socks = []
+        for b in ("b1", "b2"):
+            s = socket.socket(socket.AF_UNIX)
+            s.bind(str(cls.ddir / f"{b}.sock"))
+            cls.socks.append(s)
+        cls.addClassCleanup(lambda: [s.close() for s in cls.socks])
+        (cls.bin / "fake-viewer").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {cls.tmp}/viewer\n")
+        (cls.bin / "fake-viewer").chmod(0o755)
+
+    def vnc(self, *args, pods=(), expect=0, cwd=None):
+        """pods: (broker session, session, project); b3 has no display socket."""
+        ps = json.dumps([{"Labels": {"apod.broker": b, "apod.session": s, "apod.project": p}} for b, s, p in pods])
+        (self.tmp / "viewer").unlink(missing_ok=True)
+        r = subprocess.run([APOD, "vnc", *args], env={**self.env, "STUB_PS": ps, "APOD_VNC_VIEWER": "fake-viewer"},
+                           cwd=cwd or self.tmp, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(r.returncode, expect, r.stderr)
+        v = self.tmp / "viewer"
+        return r, (v.read_text().split("\n")[0] if v.exists() else None)
+
+    def test_picks_the_pod(self):
+        a = ("b1", "aaaa1111-0000", str(self.proj))
+        b = ("b2", "bbbb2222-0000", str(self.m / "ro1"))
+        c = ("b3", "cccc3333-0000", str(self.m / "rw1"))  # no display
+        self.assertEqual(self.vnc(pods=[a, c])[1], str(self.ddir / "b1.sock"))  # the only one with a display
+        r, _ = self.vnc(pods=[a, b, c], expect=2)
+        self.assertIn("which pod?", r.stderr)
+        self.assertIn("aaaa1111", r.stderr)
+        self.assertNotIn("cccc3333", r.stderr)
+        self.assertEqual(self.vnc(pods=[a, b], cwd=self.proj)[1], str(self.ddir / "b1.sock"))  # this folder's
+        self.assertEqual(self.vnc(str(self.m / "ro1"), pods=[a, b])[1], str(self.ddir / "b2.sock"))
+        self.assertEqual(self.vnc("bbbb", pods=[a, b])[1], str(self.ddir / "b2.sock"))
+        r, _ = self.vnc("cccc", pods=[a, b, c], expect=2)
+        self.assertIn("no pod with a display matches cccc", r.stderr)
+        r, _ = self.vnc(pods=[c], expect=1)
+        self.assertIn("no running pod has a display", r.stderr)
+
+
 class ResumeTest(Launcher, unittest.TestCase):
     """apod resume: a stopped Claude or opencode session launched in the folder, relaunched with
     the options it was launched with, and the ones given after resume over them."""

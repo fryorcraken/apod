@@ -19,6 +19,7 @@ import json
 import re
 import os
 import shutil
+import signal
 import socketserver
 import ssl
 import stat
@@ -457,6 +458,11 @@ class BrokerTest(unittest.TestCase):
                                        f"--no-newline) [ \"$3\" = \"$(cat {cls.tmp}/clip-is)\" ] && cat {cls.tmp}/clip-data ;;\n"
                                        "*) exit 2 ;;\nesac\n")
         (bin_ / "wl-paste").chmod(0o755)
+        # podman, as the display extension asks it for a pod's pid: $tmp/podman-pid (none: no such
+        # pod). Anything else fails, as without podman (the broker's pruning then leaves sessions be).
+        (bin_ / "podman").write_text(f"#!/bin/sh\ncase \" $* \" in *' label=apod.broker='*) "
+                                     f"cat {cls.tmp}/podman-pid 2>/dev/null; exit 0 ;; esac\nexit 125\n")
+        (bin_ / "podman").chmod(0o755)
         # The host's Nix: a store with a nix in it (a stub that records how it ran, and as nix daemon
         # --stdio answers what it reads, after daemon:), on PATH through a link as a profile has it, and
         # the daemon's socket (a plain file: the stub doesn't use it).
@@ -1671,6 +1677,149 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual({"gh-api", "nix"} - set(sess["providers"]), set())
         bundle = (Path(sess["dir"]) / "nix-ca.pem").read_text()
         self.assertIn((self.P.broker / "gh-api/ca.pem").read_text().strip(), bundle)
+
+    def viewer(self, sock, data=b"hi"):
+        """A VNC viewer's connection to the broker's socket for a pod: what came back."""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(20)
+            s.connect(str(sock))
+            s.sendall(data)
+            s.shutdown(socket.SHUT_WR)
+            got = b""
+            try:
+                while chunk := s.recv(65536):
+                    got += chunk
+            except ConnectionResetError:
+                pass
+        return got
+
+    def test_display(self):
+        """[display] enabled: the pod starts its own compositor and wayvnc, on vnc.sock in its
+        folder; the broker serves a socket for viewers in apod's runtime folder, and relays each
+        connection to vnc.sock only if what listens there is in the pod (its pid namespace)."""
+        sess = self.register("dev", ["gh:acme/widget"], toml='[display]\nenabled = true\nsize = "800x600"\n', new=True)
+        self.assertIn("display", sess["providers"])
+        self.assertIn([str(HERE / "extensions/apod-display"), "/usr/local/bin/apod-display", "ro"], sess["mounts"])
+        self.assertEqual({k: sess["env"].get(k) for k in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM",
+                                                         "APOD_DISPLAY_SIZE")},
+                         {"XDG_RUNTIME_DIR": "/tmp/apod-display", "WAYLAND_DISPLAY": "wayland-0",
+                          "QT_QPA_PLATFORM": "wayland", "APOD_DISPLAY_SIZE": "800x600"})
+        self.assertIn(["/usr/local/bin/apod-display", "/run/apod-broker/vnc.sock"], sess["start"])
+        self.assertIn("apod vnc", sess["context"])
+        host = self.P.runtime / "display" / f"{sess['id']}.sock"
+        self.assertTrue(host.is_socket())
+        self.assertEqual(stat.S_IMODE(host.stat().st_mode), 0o600)
+        self.assertEqual(self.viewer(host), b"")  # nothing listens at vnc.sock yet
+        self.assertIn(f"display: {sess['id']}: no display to show", (self.tmp / "broker.log").read_text())
+        # The pod's wayvnc, here: says hello, then echoes.
+        class Echo(socketserver.BaseRequestHandler):
+            def handle(self):
+                try:
+                    self.request.sendall(b"RFB 003.008\n")
+                    while d := self.request.recv(65536):
+                        self.request.sendall(d)
+                except OSError:  # a viewer the broker refused: closed unread
+                    pass
+        srv = socketserver.ThreadingUnixStreamServer(str(Path(sess["dir"]) / "vnc.sock"), Echo)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        pidf = self.tmp / "podman-pid"
+        self.addCleanup(pidf.unlink, missing_ok=True)
+        # The pod is this process (the test's own pid namespace): relayed, both ways.
+        pidf.write_text(f"{os.getpid()}\n")
+        self.assertEqual(self.viewer(host, b"x" * 100000), b"RFB 003.008\n" + b"x" * 100000)
+        # No such pod: nothing relayed.
+        pidf.unlink()
+        self.assertEqual(self.viewer(host), b"")
+        self.assertIn(f"display: {sess['id']}: refused a viewer", (self.tmp / "broker.log").read_text())
+        # A pod in another pid namespace than what listens at vnc.sock (this process): refused.
+        try:
+            other = subprocess.Popen(["unshare", "-Urpf", "sleep", "30"], stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        except OSError:
+            other = None
+        if other is not None:
+            self.addCleanup(other.wait)
+            self.addCleanup(other.kill)
+            children = Path(f"/proc/{other.pid}/task/{other.pid}/children")
+            for _ in range(100):
+                if other.poll() is not None or children.read_text().split():
+                    break
+                time.sleep(0.05)
+            inner = children.read_text().split() if other.poll() is None else []
+            if inner:
+                pidf.write_text(inner[0] + "\n")
+                self.assertNotEqual(os.stat(f"/proc/{inner[0]}/ns/pid").st_ino, os.stat("/proc/self/ns/pid").st_ino)
+                self.assertEqual(self.viewer(host), b"")
+        # Ends with the session.
+        self.admin("unregister", sess["id"])
+        self.assertFalse(host.exists())
+        # Off unless enabled; a size that isn't WIDTHxHEIGHT: the default, with a warning.
+        sess = self.register("dev", ["gh:acme/widget"], new=True)
+        self.assertNotIn("display", sess["providers"])
+        self.assertFalse((self.P.runtime / "display" / f"{sess['id']}.sock").exists())
+        w = []
+        sess = self.register("dev", ["gh:acme/widget"], toml='[display]\nenabled = true\nsize = "big"\n', new=True,
+                             warnings=w)
+        self.assertEqual(sess["env"]["APOD_DISPLAY_SIZE"], "1600x1000")
+        self.assertIn("isn't WIDTHxHEIGHT", " ".join(w))
+
+    def test_display_starter(self):
+        """apod-display, in the pod: a headless sway in software, the name it took as
+        WAYLAND_DISPLAY, then wayvnc on the socket it's given; it returns once both listen, and
+        says why when the image lacks them or sway fails."""
+        d = Path(tempfile.mkdtemp(dir=self.tmp, prefix="display-"))
+        stubs, rt = d / "bin", d / "rt"
+        stubs.mkdir()
+        listen = ("import json, os, socket, sys, time\n"
+                  "json.dump({'argv': sys.argv[1:], 'env': dict(os.environ), 'pid': os.getpid()}, "
+                  "open(os.path.join(%r, os.path.basename(sys.argv[0])), 'w'))\n"
+                  "s = socket.socket(socket.AF_UNIX); s.bind(%s); s.listen(); time.sleep(30)\n")
+        (stubs / "sway").write_text(f"#!{sys.executable}\n" + listen % (str(d), "os.environ['XDG_RUNTIME_DIR'] + '/wayland-1'"))
+        (stubs / "wayvnc").write_text(f"#!{sys.executable}\n" + listen % (str(d), "sys.argv[-1]"))
+        for f in stubs.iterdir():
+            f.chmod(0o755)
+
+        def ran(name):
+            return json.loads((d / name).read_text())
+
+        def stop():
+            for name in ("sway", "wayvnc"):
+                try:
+                    os.kill(ran(name)["pid"], signal.SIGKILL)
+                except (OSError, ValueError):
+                    pass
+                (d / name).unlink(missing_ok=True)
+        sock = d / "vnc.sock"
+        e = dict(os.environ, PATH=f"{stubs}:{os.environ['PATH']}", XDG_RUNTIME_DIR=str(rt), WAYLAND_DISPLAY="wayland-0",
+                 APOD_DISPLAY_SIZE="800x600")
+        start = lambda env: subprocess.run([HERE / "extensions/apod-display", str(sock)], env=env, capture_output=True,
+                                           text=True, timeout=30)
+        self.addCleanup(stop)
+        r = start(e)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(sock.is_socket())
+        sway, vnc = ran("sway"), ran("wayvnc")
+        self.assertEqual(sway["argv"], ["-c", str(rt / "sway.conf")])
+        self.assertEqual({k: sway["env"].get(k) for k in ("WLR_BACKENDS", "WLR_RENDERER", "WAYLAND_DISPLAY")},
+                         {"WLR_BACKENDS": "headless", "WLR_RENDERER": "pixman", "WAYLAND_DISPLAY": None})
+        self.assertIn("output HEADLESS-1 resolution 800x600", (rt / "sway.conf").read_text())
+        self.assertEqual(stat.S_IMODE(rt.stat().st_mode), 0o700)
+        self.assertEqual(os.readlink(rt / "wayland-0"), "wayland-1")  # the name the pod's apps look for
+        self.assertEqual((vnc["argv"], vnc["env"]["WAYLAND_DISPLAY"]), (["--unix-socket", str(sock)], "wayland-1"))
+        stop()
+        # sway that exits at once: said so, with where its output is.
+        (stubs / "sway").write_text("#!/bin/sh\necho no backend\nexit 1\n")
+        r = start(e)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("sway exited", r.stderr)
+        self.assertIn("no backend", (rt / "display.log").read_text())
+        # An image without wayvnc.
+        (stubs / "wayvnc").unlink()
+        r = start(e)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the image has no wayvnc", r.stderr)
 
     def test_mount_modes(self):
         """An extension's mount is ro, rw or ro-nolabel, with paths apod can pass to podman."""

@@ -32,7 +32,7 @@ read_session() {
 
 usage() {
   echo "usage: apod <profile> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]" >&2
-  echo "       apod new [profile] | migrate [profile|--all] | migrate --layout [profile] | resume [--list|--latest|--claude] [launch options] [dir] | resume --done [dir] | history | ps | profiles | presets | images [list|rebuild [--dry-run]] [--system|--user] [IMAGE...] [-- podman build args...] | token <profile> [--rm] | google-auth <profile>" >&2
+  echo "       apod new [profile] | migrate [profile|--all] | migrate --layout [profile] | resume [--list|--latest|--claude] [launch options] [dir] | resume --done [dir] | history | ps | vnc [pod] | profiles | presets | images [list|rebuild [--dry-run]] [--system|--user] [IMAGE...] [-- podman build args...] | token <profile> [--rm] | google-auth <profile>" >&2
   echo "       apod broker [ui]|log [-f] [-n N]|pending|allow ID [--session|--profile]|deny ID|sessions|roles|grants|scopes [KIND]|keys|restart|stop" >&2
   echo "       apod selinux [install|remove|status]" >&2
   exit 2
@@ -178,6 +178,34 @@ case ${1:-} in
         + (.Labels["apod.preset"] // "" | if . == "" then "" else " -p \(.)" end),
       (.Labels["apod.session"] // "" | .[:8]), .Status, .Labels["apod.project"]] | @tsv' | column -t -s $'\t'
     exit ;;
+  vnc)
+    # A pod's display (the display extension): a VNC viewer on the broker's socket for it, in
+    # apod's runtime folder (display/<broker session>.sock), never on the pod's own. Which pod: the
+    # argument, a folder (its project) or the start of its session (apod ps); without one, the pod
+    # in this folder, or the only one with a display.
+    load_paths; ddir=$(P .runtime)/display; want=${2:-}
+    viewer=${APOD_VNC_VIEWER:-vncviewer}
+    rows=() hits=()
+    while IFS=$'\t' read -r b s p; do
+      [ -n "$b" ] && [ -S "$ddir/$b.sock" ] && rows+=("$b"$'\t'"$s"$'\t'"$p")
+    done < <(podman ps --filter label=apod.broker --format json |
+      jq -r '.[].Labels | [.["apod.broker"] // "", .["apod.session"] // "", .["apod.project"] // ""] | @tsv')
+    [ "${#rows[@]}" -gt 0 ] || { echo "apod: vnc: no running pod has a display ([display] enabled = true)" >&2; exit 1; }
+    here=$(realpath -m -- "${want:-.}")
+    for r in "${rows[@]}"; do
+      IFS=$'\t' read -r b s p <<< "$r"
+      if [ "$p" = "$here" ] || { [ -n "$want" ] && [ -n "$s" ] && [[ $s == "$want"* ]]; }; then hits+=("$r"); fi
+    done
+    [ "${#hits[@]}" -gt 0 ] || [ -n "$want" ] || [ "${#rows[@]}" -ne 1 ] || hits=("${rows[@]}")
+    if [ "${#hits[@]}" -ne 1 ]; then
+      if [ "${#hits[@]}" -eq 0 ] && [ -n "$want" ]; then echo "apod: vnc: no pod with a display matches $want" >&2
+      else echo "apod: vnc: which pod? apod vnc FOLDER, or the start of its session:" >&2; fi
+      for r in "${rows[@]}"; do IFS=$'\t' read -r b s p <<< "$r"; printf '  %s  %s\n' "${s:0:8}" "$p" >&2; done
+      exit 2
+    fi
+    IFS=$'\t' read -r b s p <<< "${hits[0]}"
+    command -v "$viewer" >/dev/null || { echo "apod: vnc: no $viewer here (TigerVNC's; or set APOD_VNC_VIEWER to a viewer that takes a unix socket's path): the socket is $ddir/$b.sock" >&2; exit 1; }
+    exec "$viewer" "$ddir/$b.sock" ;;
   presets)
     # Each preset (presets/NAME.toml in the config folder): what it sets, and its description.
     need_python

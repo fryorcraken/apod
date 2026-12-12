@@ -46,7 +46,7 @@ def ttl_seconds(ttl):
         return 0
     return sum(int(n) * TTL_UNITS[u.lower()] for n, u in re.findall(r"([0-9]+)([smhdwSMHDW])", ttl)) + \
         int(re.search(r"[0-9]*$", ttl).group() or 0)
-COMMANDS = ("new", "migrate", "resume", "history", "ps", "profiles", "presets", "token", "google-auth", "selinux",
+COMMANDS = ("new", "migrate", "resume", "history", "ps", "vnc", "profiles", "presets", "token", "google-auth", "selinux",
             "broker", "gh")
 LEGACY_FOLDERS = ("broker", "broker-extensions", "worklog")  # folders in ~/.agent-pod that aren't profiles
 NOTICE = "legacy layout: apod migrate --layout"

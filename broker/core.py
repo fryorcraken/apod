@@ -50,6 +50,7 @@ ROOT = PATHS.state              # the folder that holds broker/ (the legacy layo
 BDIR = PATHS.broker             # the broker's state: log, approvals, sessions' state, its home, tmp/
 SDIR = PATHS.sessions_state     # <id>.json: each session's saved state, never in a pod's folder
 RDIR = PATHS.sessions_run       # <id>/: each session's folder, mounted in its pod
+RUNTIME = PATHS.runtime        # apod's runtime folder (private): sockets
 ADMIN = PATHS.admin_sock
 AGENT = PATHS.agent_sock        # the broker's own ssh-agent: keys for ssh, signing and rad
 GRANTS = PATHS.grants

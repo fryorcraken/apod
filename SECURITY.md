@@ -121,8 +121,15 @@ do and leaves a record of what it did.
   - **what it leaves behind:** what it builds or downloads lands in your store, at the path you'd
     run it from. A `result` link in the project is a garbage-collection root on the host.
 - **Processes:** the host's processes, other pods and their files are not visible.
-- **The desktop:** no display or Wayland socket is passed in. With `[clipboard] enabled`, the
-  pod can ask the broker for an image on your clipboard (`clipboard:image`, checked like any
+- **The desktop:** no display or Wayland socket of yours is passed in. With `[display] enabled`,
+  the pod runs a compositor of its own and serves it over VNC on a socket in its folder; you
+  connect with `apod vnc`, through a socket of the broker's in apod's runtime folder, which relays
+  only to a process in the pod's pid namespace (the pod could put any socket, or a link to one of
+  yours, in its folder). The pod never connects to your compositor: it gets no clipboard, no
+  screenshots, no input but what you type into the viewer while it has focus, and its windows stay
+  inside the viewer's. What it does get is the viewer itself to talk to: a VNC client parsing what
+  the pod sends, as exposed as any client of a server you don't trust. With `[clipboard] enabled`,
+  the pod can ask the broker for an image on your clipboard (`clipboard:image`, checked like any
   request) and learn whether one is there; it never gets the clipboard's text. An allowed paste
   hands the pod whatever image is copied at that moment, a screenshot of something private
   included.
