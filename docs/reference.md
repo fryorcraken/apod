@@ -240,7 +240,7 @@ with a `role` is an error: give its entries levels instead. The broker's note to
 the pod's network, as it does without presets, so a preset's `network = "host"` turns off gh-api
 as a profile's would. The pod's home is the
 profile's, so a profile's pods share its agent login and history whatever their presets, and the
-history records `-p`, so `apod resume` relaunches with the same ones (a `-p` given to `apod resume` adds to them, so one that collides with a recorded preset is an error: launch afresh instead). `apod presets` lists them
+history records `-p`, so `apod resume` relaunches with the same ones (a `-p` given to `apod resume` replaces them, with a warning, so a resume with `-p` is a launch with those presets alone: the image is the given presets'). `apod presets` lists them
 with what each sets (an invalid one says why); `apod ps` shows them beside the profile
 (`work -p logos`). The legacy layout has no presets: `apod migrate --layout` first.
 

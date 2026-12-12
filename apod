@@ -307,7 +307,8 @@ case ${1:-} in
     done
     [ "$mode" != mark ] || [ ${#more[@]} -eq 0 ] || rusage
     # The relaunch's options, in ropts: the recorded ones (opts), then the given ones (more), as if typed
-    # after them: --scope, --ro, --rw, -p and -c add, --role, -i and --gh-user replace. Recorded ones
+    # after them: --scope, --ro, --rw and -c add, --role, -p, -i and --gh-user replace (a given -p
+    # replaces the recorded presets, with a warning: the image of the one given is the one taken). Recorded ones
     # that a given one makes pointless are left out, so that the history doesn't grow with each
     # resume: the same --scope, a mount of the same path (the given mode wins), the --role, -i or
     # --gh-user replaced. --no-broker given leaves out the recorded --role, --scope and --gh-user,
@@ -315,7 +316,7 @@ case ${1:-} in
     # connectors: if it was launched without -c, to the profile's [pod] connectors, which a -c
     # alone would replace.
     merge() {
-      local i o v msg nobroker='' broker='' conn='' hadc=''
+      local i o v msg nobroker='' broker='' conn='' hadc='' pgiven='' pold=''
       local -A rgiven=() rscope=() rpath=() rbad=()
       local -a rs=()
       # A recorded --scope that's malformed (recorded before the broker checked them) is left out,
@@ -340,6 +341,7 @@ case ${1:-} in
           --gh-user) rgiven[--gh-user]=1; broker=1 ;;
           --scope) rscope[$v]=1; broker=1 ;;
           -i|--image) rgiven[-i]=1 ;;
+          -p|--preset) pgiven=1 ;;
           -m|--ro|--rw) rpath[$(realpath -m "$v")]=1 ;;
           -c|--connectors) conn=1 ;;
         esac
@@ -354,11 +356,15 @@ case ${1:-} in
           --gh-user) [ -z "$nobroker${rgiven[--gh-user]:-}" ] || continue ;;
           --scope) [ -z "$nobroker${rscope[$v]:-}${rbad[$v]:-}" ] || continue ;;
           -i|--image) [ -z "${rgiven[-i]:-}" ] || continue ;;
+          -p|--preset) if [ -n "$pgiven" ]; then pold+=${pold:+,}$v; continue; fi ;;
           -m|--ro|--rw) [ -z "${rpath[$v]:-}" ] || continue ;;
           -c|--connectors) hadc=1 ;;
         esac
         ropts+=("$o" "$v")
       done
+      if [ -n "$pold" ]; then
+        echo "apod: -p replaces the session's recorded preset(s) $pold, so the image is the one the given preset(s) set" >&2
+      fi
       if [ -n "$conn" ] && [ -z "$hadc" ]; then
         v=$(python3 "$apoddir/apod-broker" profile --profile "${opts[0]}" --quiet < /dev/null 2>/dev/null \
           | jq -r '.pod.connectors | join(",")') || v=

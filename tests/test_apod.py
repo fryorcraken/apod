@@ -1403,6 +1403,10 @@ class ResumeTest(Launcher, unittest.TestCase):
     def make_profiles(cls):
         cls.toml_profile("bot", '[gh]\nuser = "agentbot"\n[git]\nname = "Bot"\nemail = "bot@example.org"\n')
         cls.toml_profile("conn", 'broker = false\n[pod]\nconnectors = ["todoist"]\n')
+        for name in ("pa", "pb"):
+            f = cls.P.preset_file(name)
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(f'[pod]\nimage = "{name}image"\n')
 
     def setUp(self):
         self.P.history.unlink(missing_ok=True)
@@ -1526,6 +1530,18 @@ class ResumeTest(Launcher, unittest.TestCase):
         self.assertNotIn("adding", err)
         self.assertEqual(self.broker_note(), ("dev", ["gh:acme/gadget", "gh:acme/other", "gh:acme/widget"]))
         self.assertEqual(self.last_opts(), want)
+
+    def test_a_given_preset_replaces_the_recorded_one(self):
+        """-p given to resume replaces the recorded presets, with a warning, so no collision."""
+        self.launched("-p", "pa")
+        argv, err = self.resume("--latest", "-p", "pb", str(self.proj))
+        self.assertIn("pbimage", argv)
+        self.assertNotIn("paimage", argv)
+        self.assertIn("replaces the session's recorded preset(s) pa", err)
+        self.assertEqual(self.last_opts(), ["bot", "-p", "pb"])
+        argv, err = self.resume("--latest", str(self.proj))  # the next resume keeps pb
+        self.assertIn("pbimage", argv)
+        self.assertNotIn("replaces", err)
 
     def test_the_broker_on_or_off(self):
         """--role, --scope or --gh-user given: a recorded --no-broker is left out. --no-broker
