@@ -1,7 +1,7 @@
 # Design: developing Logos Basecamp in a pod
 
-Status: parts 1 and 2 approved (N2, S3), 2026-12-11, and rewritten for per-entry levels; part 3
-is not built. First draft 2026-11-20.
+Status: parts 1 and 2 approved (N2, S3), 2026-12-11, and rewritten for per-entry levels. Part 3
+approved (D4, VNC from a compositor in the pod), 2026-12-12. First draft 2026-11-20.
 
 ## Goal
 
@@ -15,7 +15,8 @@ Three parts, each usable without the next:
    daemon, through the broker.
 2. **[Public repositories at `read`](#2-public-repositories-at-read):** a pod may read public
    GitHub repositories outside its scope; writes stay in scope.
-3. **[A window](#3-a-window):** `[pod] display`, a Wayland socket apod sets up for the pod.
+3. **[A window](#3-a-window):** `[display] enabled`, a compositor in the pod, which you watch and
+   use over VNC (`apod vnc`).
 
 Part 2 is built first: part 1 needs it, for Nix to download nixpkgs through gh-api.
 
@@ -282,7 +283,8 @@ F2: it reads as what it is, and its level is in plain sight.
 All the options share what the pod needs:
 
 - **Wayland:** Basecamp's launch script picks it when `WAYLAND_DISPLAY` is set.
-- **Software rendering:** the pod has no `/dev/dri` (`QT_QUICK_BACKEND=software`).
+- **Software rendering:** the pod has no `/dev/dri`. Basecamp's Nix wrapper brings Mesa, whose
+  llvmpipe draws without a GPU; `QT_QUICK_BACKEND=software` if it doesn't.
 - **Fonts** in the image.
 - **No `DISPLAY`**, so Qt can't fall back to X11.
 - **No D-Bus session bus.** Yours can start processes on the host, through systemd.
@@ -313,8 +315,8 @@ into your store.
 - Cons: you run code the agent wrote outside the pod, with your user's access to everything (your
   files, keys, session bus). Fine after you've reviewed the change; not as a habit.
 
-**D2. A nested compositor.** apod starts a compositor in a window of yours (weston or labwc, on
-their Wayland backend), and the pod's windows open inside it.
+**D2. A nested compositor on your desktop.** apod starts a compositor in a window of yours (weston
+or labwc, on their Wayland backend), and the pod's windows open inside it.
 
 - Pros:
   - The pod sees nothing of your desktop: not your clipboard, not your other windows, and no
@@ -322,8 +324,8 @@ their Wayland backend), and the pod's windows open inside it.
   - Its windows are framed, so they can't pass for yours (a fake approval or password prompt).
 - Cons:
   - One window holding the pod's windows, not native ones.
-  - No copy and paste with the rest of your desktop (or a bridge to write).
-  - A compositor to install on the host.
+  - The pod is a Wayland client of a compositor on the host, which runs as you, unconfined.
+  - A compositor to install on the host, started at the host's SELinux level, per pod.
 
 **D3. A proxy to your compositor.** Either waypipe (its client on the host, its server in the
 pod), or a socket made with the Wayland security-context protocol, which tells the compositor
@@ -339,40 +341,56 @@ the client is sandboxed.
     security-context protocol stops that, and only on a compositor that supports it.
   - Waypipe has to be in the image and on the host, in versions that work together.
 
-**D4. VNC.** Basecamp draws to Qt's VNC platform in the pod, and a viewer on the host connects.
+**D4. VNC from a compositor in the pod.** The pod runs a headless compositor (sway) and a VNC
+server for it (wayvnc), on a unix socket; you connect with a viewer on the host.
 
-- Pros: the pod gets nothing of the desktop: the host connects to it, not the other way round.
+- Pros:
+  - The pod connects to nothing of your desktop: you connect to it. No clipboard, no screenshots
+    of your screen, no input but what you type into the viewer, and its windows stay inside the
+    viewer's.
+  - It works the same on any desktop: nothing depends on your compositor.
+  - The agent sees what you see: a screenshot in the pod (`grim`) is the display you watch, and
+    it stays up when the viewer is closed.
+  - On the host, only a socket the broker serves, and a viewer you already have.
 - Cons:
-  - A TCP port published from the pod, served by Qt's VNC server with no password: any process on
-    the host could connect.
-  - A viewer to run.
-  - Poor keyboard and clipboard support.
+  - One viewer window, not native windows; no GPU; clunkier clipboard and HiDPI.
+  - The viewer reads what the pod sends: a VNC client facing a server it shouldn't trust.
+  - sway and wayvnc in the image.
 
-Recommended:
+(An earlier D4 had Basecamp draw to Qt's VNC platform, on a TCP port: no password, any process
+on the host could connect, and poor keyboard support. A compositor and wayvnc on a unix socket
+replace it.)
 
-1. D0 first: no new code beyond part 1.
-2. Then D2 as the default display.
-3. D3 opt-in, for compositors that withhold the dangerous protocols.
-4. D1 documented, with its warning.
+**Chosen: D4.** Of the options that show you the app, it's the one that exposes nothing of your
+desktop, and the only one where you and the agent see the same screen. D0 still works alongside
+it (Basecamp's inspector); D3 can come later, opt-in, for native windows on a compositor with
+security-context. D1 isn't documented (decision 6): running the pod's build on the host is a
+choice to make after reviewing it, not a mode.
 
-### Design (D2, D3)
+### Design (D4)
 
-- **The setting:** `[pod] display = "nested" | "host"` (a preset can set it), and `--display` for
-  one launch. No display by default.
-- **The host side** starts as a per-run ssh-agent does:
-  - at level `s0` (`runcon -l s0`, when apod's SELinux module is in);
-  - its socket in apod's runtime folder, mounted into the pod alone (`:z`);
-  - killed when the pod exits.
-
-  The module's rule (`container_t` may connect to `unconfined_t`'s sockets) should cover it:
-  to check.
-- **`nested`:** a compositor per pod, its window titled with the profile and project.
-- **`host`:** waypipe or security-context, picked once we know your compositor.
-- **The pod's environment:** `WAYLAND_DISPLAY` (the mounted socket), a private `XDG_RUNTIME_DIR`,
-  `QT_QPA_PLATFORM=wayland`, `QT_QUICK_BACKEND=software`.
-- **`SECURITY.md`:** "The desktop" says what each mode gives the pod.
-- **The image** (`Containerfile.logos-basecamp`, built from `logos-toolchain` or `apod`): fonts,
-  and waypipe if D3 uses it.
+- **The setting:** `[display] enabled = true` (and `size`, default `1600x1000`), in a profile's
+  `profile.toml` or `config.toml`: the `display` extension.
+- **In the pod**, before the agent, `apod-display` (mounted from `extensions/`) starts sway
+  headless (`WLR_BACKENDS=headless`, `WLR_RENDERER=pixman`, no input devices) with one output of
+  that size, then `wayvnc --unix-socket /run/apod-broker/vnc.sock`, and returns once it listens.
+  Missing sway or wayvnc, or a sway that exits, is reported and the agent starts anyway.
+- **The pod's environment:** `XDG_RUNTIME_DIR=/tmp/apod-display`, `WAYLAND_DISPLAY=wayland-0`
+  (a link to the name sway took, if it's another), `QT_QPA_PLATFORM=wayland`.
+- **On the host,** the broker serves `display/<session>.sock` in apod's runtime folder (mode
+  0600, never mounted in a pod). Each connection is relayed to the pod's `vnc.sock`, once the
+  broker has checked that what listens there is the pod's: the peer's pid (`SO_PEERCRED`) is in
+  the pid namespace of the pod's process (`podman ps --filter label=apod.broker=<session>`). The
+  pod's folder is the pod's: without the check, a link there could point the viewer at any
+  socket of yours. The socket goes with the session.
+- **`apod vnc [folder | session]`** runs `vncviewer` (or `$APOD_VNC_VIEWER`) on that socket: the
+  pod in this folder, the one named, or the only one with a display.
+- **No action and no approval:** the pod gets a display of its own, and only you connect to it.
+- **The agent's context** says the display is there, that it isn't your desktop, and to look at it
+  with `grim`.
+- **The image:** `localhost/apod` plus sway, wayvnc, grim, wtype and fonts; the guide has the
+  Containerfile.
+- **`SECURITY.md`:** "The desktop" says what the pod gets, and what the viewer is exposed to.
 
 ## Order
 
@@ -381,7 +399,7 @@ Recommended:
    stub `nix`.
 3. The image, and a `logos-basecamp` preset.
 4. In a real pod: build Basecamp, run it offscreen and drive it with the inspector (D0).
-5. Part 3.
+5. Part 3: the `display` extension, `apod vnc`, docs and tests with stub sway, wayvnc and podman.
 
 ## To check before relying on it
 
@@ -411,8 +429,17 @@ These need the host; the guide lists them under "To check on your host".
 4. `nix:store` connections are logged once per ten minutes while allowed, not each one.
 5. The mount mode `ro-nolabel` for extensions, and the `nix` client's classic names mounted beside
    it.
+6. D1, running the pod's build on the host, left out of the docs.
+7. A display needs no approval and no action: `[display] enabled` is the only switch, and every
+   connection to it comes from you.
 
-## Questions for part 3
+## To check for part 3
 
-1. Which compositor do you run? It decides D3.
-2. D1, running the pod's build on the host: document it, or leave it out?
+These need the host; the guide lists them under "To check on your host" in [A display](../guides.md#a-display).
+
+- **sway headless in the pod:** with pixman, no seat, no `/dev/dri`. Tested only with a stub.
+- **wayvnc's `--unix-socket`,** and the viewer: TigerVNC's `vncviewer` takes a socket's path
+  (its man page says so); others may not.
+- **The broker's check:** reading `/proc/PID/ns/pid` of the pod's processes, and connecting to
+  `vnc.sock` with SELinux labelling on.
+- **Basecamp's rendering** in software, in a 1600x1000 display.
