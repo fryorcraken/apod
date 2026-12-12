@@ -1167,10 +1167,12 @@ class PresetTest(Launcher, unittest.TestCase):
         for text, msg in (
                 ('[pod]\nconnectors = ["gdoc"]\n', "[pod] connectors: a preset has none, since connectors act as the "
                                                     "profile's own Claude and Google logins"),
-                ('allow = ["gh:issue edit"]\n', "a preset has description, scope and [pod] only, not allow"),
-                ('broker = false\n', "a preset has description, scope and [pod] only, not broker"),
-                ('[gh]\nuser = "x"\n', "a preset has description, scope and [pod] only, not gh"),
-                ('[git]\nname = "x"\n', "a preset has description, scope and [pod] only, not git"),
+                ('allow = ["gh:issue edit"]\n', "allow = ... can't be in a preset (a preset holds description, scope and [pod] only). Move it to the profile's file, "),
+                ('broker = false\n', "broker = ... can't be in a preset"),
+                ('[gh]\nuser = "x"\n', "[gh] can't be in a preset"),
+                ('[git]\nname = "x"\n', "[git] can't be in a preset"),
+                ('[nix]\nenabled = true\n', "[nix] can't be in a preset"),
+                ('nix = 1\n', "nix = ...: a preset holds description, scope and [pod] only"),
                 ('role = "pm"\n', "a preset has no role: give its scope entries levels instead"),
                 ('scope = "gh:acme/*"\n', "scope is a list of strings"),
                 ('[pod]\ndescription = "x"\n', "[pod] has description = ...: move it above [pod]"),

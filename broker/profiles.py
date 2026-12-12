@@ -422,9 +422,22 @@ PRESET_POD = OWN_TABLES["pod"] - {"connectors"}
 PRESET_KEYS = ("description", "scope")
 
 
-def load_preset(name, lay=None):
+def not_in_preset(f, k, v, pfile):
+    """The error for a key or table `k` that a preset can't hold: where it goes instead."""
+    holds = "a preset holds description, scope and [pod] only"
+    if not (isinstance(v, dict) or k in TOP_KEYS):
+        return f"{f}: {k} = ...: {holds}"
+    table = isinstance(v, dict)
+    what, move = (f"[{k}]", f"the [{k}] table") if table else (f"{k} = ...", "it")
+    where = "" if table else ", above any [table] line"
+    return (f"{f}: {what} can't be in a preset ({holds}). Move {move} to the profile's file, "
+            f"{tilde(str(pfile))}{where}: it then applies to every launch of that profile")
+
+
+def load_preset(name, lay=None, profile_file=None):
     """The preset NAME, checked: {name, file, description, scope, pod} (pod as a profile's). Raises ProfileError (in the legacy layout too, which has no
-    presets)."""
+    presets). `profile_file`, the file of the profile it's launched with, is where an error sends
+    what a preset can't hold."""
     lay = lay or paths.layout()
     try:
         f = lay.preset_file(name)
@@ -446,8 +459,7 @@ def load_preset(name, lay=None):
             raise ProfileError(f"{f}: a preset has no role: give its scope entries levels instead "
                                f'(scope = ["gh:OWNER/REPO:read"]); defaults are the profile\'s')
         elif k != "pod":
-            raise ProfileError(f"{f}: a preset has description, scope and [pod] only, not {k}: who acts, and "
-                               f"what else it may do, are the profile's (apod PROFILE -p {name})")
+            raise ProfileError(not_in_preset(f, k, v, profile_file or (lay.profiles / "PROFILE" / "profile.toml")))
     pod = data.get("pod", {})
     if not isinstance(pod, dict):
         raise ProfileError(f"{f}: [pod] is a table")
@@ -574,7 +586,7 @@ def load(spec, project=None, guard=True, presets=()):
     p["presets"] = []
     seen = {}
     for n in presets:
-        pre = load_preset(n)
+        pre = load_preset(n, profile_file=f)
         check_collisions(pre, seen)
         for mode, path in pre["pod"]["mounts"] if guard else []:
             if not (project and real(path) == real(project)):
