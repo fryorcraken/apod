@@ -1252,6 +1252,12 @@ profiles' leftovers in `~/.agent-pod.migrated`). Point `apod` at the new version
 
 ## Mounts, network and images
 
+**PID 1.** Pods run with `podman run --init`: podman's small init (catatonit) is the pod's
+first process, and it reaps processes orphaned in the pod. Without it the agent would be PID 1,
+which never reaps them: every background process that outlives its parent (a test's daemon, an
+ssh-agent, git) would stay a zombie, and a long session would fill the pod's process limit
+(2048) until nothing more could start. A pod started by an older apod has no init: restart it.
+
 **Mounts.** Only the project folder is mounted (read-write), plus the profile's home and
 `[pod] ro` and `rw` paths, your `~/.claude/CLAUDE.md` and `~/.claude/skills` read-only, the session's
 [work log](#work-logs) (`/run/apod-worklog`, read-write) and, with the broker, its folder

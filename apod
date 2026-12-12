@@ -1530,7 +1530,11 @@ if { [ -n "$bsid" ] || [ -n "$sshkey" ]; } && [ -z "$seltype" ]; then
     m=${m%:z}; m=${m/%,z/}; mounts[i]=$m
   done
 fi
-run=(podman run --rm "${tty[@]}" --userns=keep-id
+# --init: a small init (podman's catatonit) is the pod's PID 1 and reaps what's orphaned there.
+# Without it the agent is PID 1, and never reaps: background processes that outlive their parent
+# (test daemons, ssh-agents, git) stay as zombies, until a long session hits the pod's pids limit
+# (2048) and nothing more can start.
+run=(podman run --rm --init "${tty[@]}" --userns=keep-id
   --name "apod-$profile-$(basename "$proj")-$$"
   --hostname "apod-$profile"
   "${ghsecret[@]}"
