@@ -363,7 +363,7 @@ case ${1:-} in
         ropts+=("$o" "$v")
       done
       if [ -n "$pold" ]; then
-        echo "apod: -p replaces the session's recorded preset(s) $pold, so the image is the one the given preset(s) set" >&2
+        echo "apod: -p replaces the session's recorded preset(s) $pold, so the given preset(s) alone apply, as in a fresh launch" >&2
       fi
       if [ -n "$conn" ] && [ -z "$hadc" ]; then
         v=$(python3 "$apoddir/apod-broker" profile --profile "${opts[0]}" --quiet < /dev/null 2>/dev/null \
@@ -905,7 +905,7 @@ for e in "${presets[@]}"; do ldargs+=(--preset "$e"); done
 pjson=$(python3 "$apoddir/apod-broker" profile "${ldargs[@]}") || exit 2
 pget() { jq -r "$@" <<< "$pjson"; }
 plist() { jq -j "$1" <<< "$pjson"; }
-# Image: -i, else the preset's that sets one (two that differ collide), else the profile's [pod] image, else $APOD_IMAGE,
+# Image: -i, else the preset's that sets one (two that differ: the last listed wins, with a warning), else the profile's [pod] image, else $APOD_IMAGE,
 # else apod. The loader has applied the presets: .pod is the profile's with theirs over it.
 [ -n "$image" ] || image=$(pget '.pod.image // empty')
 image=${image:-${APOD_IMAGE:-apod}}

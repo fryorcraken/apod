@@ -465,8 +465,9 @@ def load_preset(name, lay=None):
 
 def check_collisions(pre, seen):
     """Presets are merged: what each one sets is added to the others'. Two that set the same thing
-    differently collide, and that is an error, not one winning: the same image, mount mode,
-    volume or variable value twice is no collision. `seen` is what the earlier presets set, as
+    differently collide, and that is an error, not one winning: the same mount mode,
+    volume or variable value twice is no collision. (The image is the exception: the last preset's
+    wins, with a warning on stderr.) `seen` is what the earlier presets set, as
     {what: (preset, value)}, and is updated with `pre`'s. (A preset over the profile's own
     settings is no collision: that is what a preset is for.) Raises ProfileError."""
     q = pre["pod"]
@@ -481,6 +482,11 @@ def check_collisions(pre, seen):
     sets.update({f"the variable {k}": f"the value {v!r}" for k, v in q["env"].items()})
     sets.update({f"the variable {k}": "its host value" for k in q["env_from"]})
     for what, v in sets.items():
+        if what == "image" and what in seen and seen[what][1] != v:
+            print(f"apod: warning: preset {pre['name']}'s image {v} replaces preset {seen[what][0]}'s "
+                  f"{seen[what][1]}: the last preset listed decides the image", file=sys.stderr)
+            seen[what] = (pre["name"], v)
+            continue
         if what in seen and seen[what][1] != v:
             raise ProfileError(f"presets {seen[what][0]} and {pre['name']} collide on {what}: {seen[what][1]} and {v} "
                                f"(presets add to each other and don't override each other: change one, or leave one out)")

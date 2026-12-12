@@ -220,7 +220,7 @@ are `connectors`, which act as the profile's own Claude and Google logins (the p
 
 The presets are merged, over the profile, and the command line over them. What several presets
 set is added together, whatever the order; two that set the same thing *differently* collide, and
-that is an error naming both (`presets logos and rust collide on image: 'a' and 'b'`), not one
+that is an error naming both (`presets logos and rust collide on network: 'a' and 'b'`), not one
 winning. The same setting twice (the same read-only mount, the same variable and value) is no
 collision. A preset over the profile's own settings is no collision either: that is what it's for.
 

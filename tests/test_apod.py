@@ -1088,8 +1088,6 @@ class PresetTest(Launcher, unittest.TestCase):
         f = self.preset("nix2", '[pod]\nvolumes = { "apod-other" = "/nix" }\n')
         self.addCleanup(f.unlink)
         for presets, msg in (
-                ("tools,second", "presets tools and second collide on image: 'toolsimage' and 'secondimage'"),
-                ("second,tools", "presets second and tools collide on image: 'secondimage' and 'toolsimage'"),
                 ("tools,rw-cli", "presets tools and rw-cli collide on the mount of @TMP@/mounts/cli-ro: ro and rw"),
                 ("tools,host-over", "collide on the variable B: the value '2' and its host value"),
                 ("tools,net", "presets tools and net collide on network: 'host' and 'none'"),
@@ -1101,6 +1099,15 @@ class PresetTest(Launcher, unittest.TestCase):
                 self.assertIn(msg, err.replace(str(self.tmp), "@TMP@"))
         # A preset over the profile's own settings is no collision, and neither is a preset twice.
         self.launch("who", "-p", "tools,tools")
+        # The image is no collision: the last preset's wins, with a warning.
+        for n in ("imga", "imgb"):
+            f = self.preset(n, f'[pod]\nimage = "{n}"\n')
+            self.addCleanup(f.unlink)
+        for presets, win, lose in (("imga,imgb", "imgb", "imga"), ("imgb,imga", "imga", "imgb")):
+            argv, err = self.launch("who", "-p", presets)
+            self.assertIn(win, argv)
+            self.assertNotIn(lose, argv)
+            self.assertIn(f"{win}' replaces preset", err)
 
     def test_a_broker_profile_with_a_preset(self):
         argv, _ = self.launch("bot", "-p", "tools", "-a", "bash")
