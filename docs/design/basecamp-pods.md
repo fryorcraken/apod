@@ -421,17 +421,25 @@ These need the host; the guide lists them under "To check on your host".
 
 ## Decisions to confirm
 
-1. `gh:@public`, implied, with `[gh] public = false` to leave it out (F2), rather than a setting
-   alone (F1).
+Confirmed 2026-12-12: 1 (the profiles act as the user's own account, which sees private
+repositories, so `gh:*:read` would be too broad) and 6 (VNC is the display).
+
+1. **Confirmed.** `gh:@public`, implied, with `[gh] public = false` to leave it out (F2), rather
+   than a setting alone (F1).
 2. With `gh:@public` left out, a public repository's git fetch outside the scope waits for you.
    Before, it always went through.
 3. A level written with `gh:@public` is ignored (it's shown as `read`), rather than stopping the launch.
 4. `nix:store` connections are logged once per ten minutes while allowed, not each one.
 5. The mount mode `ro-nolabel` for extensions, and the `nix` client's classic names mounted beside
    it.
-6. D1, running the pod's build on the host, left out of the docs.
+6. **Confirmed.** D1, running the pod's build on the host, left out of the docs.
 7. A display needs no approval and no action: `[display] enabled` is the only switch, and every
    connection to it comes from you.
+8. With `gh:@public`, these go through without asking: `gh search --repo` on a public repository;
+   forking a public repository into an owner whose `gh-owner` entry is at `create`; the read step
+   before a push to a public repository (the push itself still needs `write`).
+9. A `nix:store` connection that isn't allowed fails at once rather than waiting for you: Nix opens
+   several at a time, and a build would hang. Allow it afterwards, then retry.
 
 ## To check for part 3
 
