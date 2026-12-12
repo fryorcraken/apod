@@ -1679,6 +1679,39 @@ class BrokerTest(unittest.TestCase):
         sess = self.register("dev", ["gh:acme/widget"], toml=on, new=True, warnings=w)
         self.assertNotIn("nix", sess["providers"])
         self.assertIn("pods need a multi-user Nix", w[0])
+        # The test's store is the test user's, as a single-user Nix's is: said so.
+        if os.getuid() != 0:
+            self.assertIn("the host's Nix is single-user", w[0])
+        self.assertIn("Setting up the host", w[0])
+
+    def test_nix_finds_the_stores_nix(self):
+        """The broker uses the first nix that resolves into the store, on its PATH or a profile's: a
+        distribution's (/usr/bin/nix) may come first. Without one, the warning says why."""
+        distro = self.tmp / "distro-bin"
+        distro.mkdir(exist_ok=True)
+        (distro / "nix").write_text("#!/bin/sh\n")
+        (distro / "nix").chmod(0o755)
+        code = textwrap.dedent(f"""\
+            import os, sys
+            sys.path.insert(0, {str(HERE / "broker")!r})
+            import core
+            core.load_extensions()
+            import nix
+            print(nix.host_nix())
+            os.environ["PATH"] = {str(distro)!r}
+            print(nix.host_nix())
+            out = {{"warnings": [], "mounts": [], "env": {{}}, "hosts": {{}}, "context": []}}
+            s = core.Session({{"id": "x", "profile": "nobody"}})
+            print(nix.NixProvider().configure(s, {{"enabled": True}}, {{}}, out), out["warnings"][0])
+            """)
+        e = dict(self.env, PATH=f"{distro}:{self.shim_bin}:{os.environ['PATH']}", HOME=str(self.tmp / "nohome"))
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=e)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        found, none, warned = p.stdout.splitlines()
+        self.assertEqual(found, str(self.nix_store / "abc123-nix-2.24.0/bin/nix"))  # past the distribution's
+        self.assertEqual(none, "None")
+        self.assertIn(f"the host's nix ({distro / 'nix'}) isn't from {self.nix_link}", warned)
+        self.assertTrue(warned.startswith("False "), warned)
 
     def test_nix_with_gh_api(self):
         """With gh-api on, the pod's Nix trusts the broker's CA for api.github.com too."""
