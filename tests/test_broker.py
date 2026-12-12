@@ -1646,7 +1646,7 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(self.nix_connect(sess, b"x" * 200000), b"daemon:" + b"x" * 200000)
         ran = self.nix_ran()[n:]
         self.assertEqual(len(ran), 1)
-        self.assertEqual(ran[0]["argv"], ["--extra-experimental-features", "nix-command daemon-trust-override",
+        self.assertEqual(ran[0]["argv"], ["--extra-experimental-features", "nix-command daemon-trust-override mounted-ssh-store",
                                           "daemon", "--stdio", "--force-untrusted", "--process-ops"])
         self.assertEqual((ran[0]["NIX_REMOTE"], ran[0]["NIX_CONFIG"]), ("daemon", None))
         # A build opens many connections: each checked, logged once.

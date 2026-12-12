@@ -25,7 +25,8 @@ Nix treats as root.
 
 Action: nix:store; no target, and in no level: the profile's allow. Needs a multi-user Nix (the
 daemon's socket, /nix/var/nix/daemon-socket/socket) whose daemon takes --force-untrusted
-(experimental feature daemon-trust-override) and --process-ops."""
+(experimental feature daemon-trust-override) and --process-ops (mounted-ssh-store): the broker turns
+both features on for that command only."""
 import os
 import socket
 import socketserver
@@ -126,8 +127,12 @@ _procs = {}  # session id -> the daemon processes of its open connections
 _procs_lock = threading.Lock()
 
 
+# --force-untrusted is behind the experimental feature daemon-trust-override, and --process-ops
+# behind mounted-ssh-store (the flag was made for that store type): Nix 2.35 refuses the flag
+# without it. Turning it on here only lets the flag through, for this process: the client opens no
+# store of its own (the daemon's is NIX_REMOTE), and its trust is --force-untrusted's alone.
 def daemon_cmd(nix):
-    return [nix, "--extra-experimental-features", "nix-command daemon-trust-override",
+    return [nix, "--extra-experimental-features", "nix-command daemon-trust-override mounted-ssh-store",
             "daemon", "--stdio", "--force-untrusted", "--process-ops"]
 
 

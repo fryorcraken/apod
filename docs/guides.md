@@ -705,9 +705,10 @@ extra-trusted-public-keys = public:l4HrXgL4nw246+LBh2SOJyhz64BoGegOYLheT/iIAPU=
 **To check on your host.** These depend on your Nix and SELinux, and haven't been tried on every
 setup:
 
-- **Your Nix's version** takes `--force-untrusted` (behind the experimental feature
-  `daemon-trust-override`, which the broker turns on) and `--process-ops`. An older one fails to
-  start, and the pod gets nothing. `nix daemon --help` on the host lists them.
+- **Your Nix's version** takes `--force-untrusted` and `--process-ops` (behind the experimental
+  features `daemon-trust-override` and `mounted-ssh-store`, which the broker turns on for that
+  command only, not in your `nix.conf`). An older one fails to start, and the pod gets nothing.
+  `nix daemon --help` on the host lists them.
 - **The pod is untrusted:** in the pod, `nix store info` (`nix store ping` before Nix 2.19) says
   `Trusted: 0`. If you're in `trusted-users`, this is what keeps the pod from being root to Nix.
 - **SELinux:** a labelled pod (after `apod selinux install`) reads and runs the store as your
