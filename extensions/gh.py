@@ -1,7 +1,12 @@
 """gh provider: the pod's gh is a shim; the broker runs the real gh on the host as one of the
 host's gh accounts, in an empty directory with a config and home of its own, after classifying
 the command line into actions ("gh:pr create", "gh:api GET /repos/{repo}/pulls",
-"gh:graphql mutation addComment") and targets (repositories, owners, projects)."""
+"gh:graphql mutation addComment") and targets (repositories, owners, projects).
+
+gh:@public, in every pod's scope unless [gh] public = false: a public repository that no other
+gh: entry covers is at read, for gh, gh api, gh-api and git fetches alike. Its visibility is
+looked up as the account sees it (cached five minutes); internal and private ones, and one the
+lookup fails for, aren't covered."""
 import base64
 import fnmatch
 import itertools
@@ -128,6 +133,38 @@ def gh_query(sess, args, timeout=30):
     """gh_run's stdout, or None if gh failed."""
     r = gh_run(sess, args, timeout)
     return r.stdout if r is not None and r.returncode == 0 else None
+
+
+_repo_info = {}
+
+
+def repo_info(sess, repo):
+    """A repository's default branch and visibility, as the session's account sees it; cached for
+    five minutes, so a repository made private or a renamed default branch is seen soon.
+    {"missing": True} when GitHub answers 404 (no such repository, or the account can't see it;
+    not cached, so one created since is seen at once); {} when GitHub couldn't be asked."""
+    key = (gh_user(sess), repo)
+    info, ts = _repo_info.get(key, (None, 0))
+    if info is None or now() - ts > 300:
+        r = gh_run(sess, ["api", f"repos/{repo}", "--jq", "{default_branch, private, visibility}"])
+        if r is None or r.returncode:
+            # gh: "gh: Not Found (HTTP 404)", or "gh: HTTP 404" when the body has no message
+            return {"missing": True} if r is not None and re.search(r"\bHTTP 404\b", r.stderr) else {}
+        try:
+            info = json.loads(r.stdout)
+        except ValueError:
+            return {}
+        if not isinstance(info, dict):
+            return {}
+        _repo_info[key] = (info, now())
+    return info
+
+
+def repo_public(sess, repo):
+    """Whether GitHub says the repository is public (not private, not internal). A lookup that
+    failed says no."""
+    info = repo_info(sess, repo)
+    return info.get("private") is False and info.get("visibility", "public") in ("public", None)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1256,9 +1293,18 @@ class GhProvider(Provider):
             return False
         sess.cfg["gh"] = {"user": user, "login": login}
         for r in dict.fromkeys(github_repo(u) for u in reg.get("remotes", [])):
-            if r and not sess.in_scope(("gh", r)):
+            if r and not named(sess, r):
                 out["warnings"].append(f"the project's remote github.com/{r} isn't in scope (gh alone covers origin and "
                                        f"its forks): add --scope gh:{r} to work with it")
+        # gh:@public: every pod's, like a project entry, unless the profile leaves it out; written
+        # in a scope, it's there anyway. Always at read, whatever level it was written with.
+        if cfg.get("public", True) is not False:
+            sess.set_entry("gh", PUBLIC, "read", implied=True)
+        if PUBLIC in sess.entries("gh"):
+            sess.levels.setdefault("gh", {})[PUBLIC] = "read"
+            out["context"].append(
+                "gh:@public is in scope: a public GitHub repository that no other gh: entry names is at read "
+                "(view, list, API and GraphQL reads, git fetches); private and internal ones aren't.")
         out["mounts"].append([str(SHIM), "/usr/local/bin/gh", "ro"])
         out["context"].append(
             f"gh is a shim: commands run on the host as GitHub user {login}. gh auth token and "
@@ -1277,6 +1323,26 @@ def _owner_level(sess, v):
     """gh-owner:OWNER is read with gh:OWNER (every repository of OWNER) at read or above: listing
     repositories you can read all of tells nothing more."""
     return "read" if sess.at_least(("gh", f"{v}/*"), "read") else None
+
+
+PUBLIC = "@public"  # gh:@public: every public repository, at read
+_PLAIN_REPO = re.compile(r"[a-z0-9_.-]+/[a-z0-9_.-]+")
+
+
+def named(sess, repo):
+    """Whether a gh: entry other than gh:@public covers the repository."""
+    repo = repo.lower()
+    return any(fnmatch.fnmatchcase(repo, p.lower()) for p in sess.entries("gh") if p != PUBLIC)
+
+
+def _public_level(sess, v):
+    """gh:@public: a public repository (OWNER/REPO, never a pattern) that no other gh: entry
+    covers is at read. The others keep their entry's level, with no lookup."""
+    v = v.lower()
+    if PUBLIC not in sess.entries("gh") or not _PLAIN_REPO.fullmatch(v) or \
+            v.split("/")[1] in (".", "..") or named(sess, v):
+        return None
+    return "read" if repo_public(sess, v) else None
 
 
 def _projects_of_level(sess, v):
@@ -1333,7 +1399,10 @@ def _gh_value(v, second=None):
 
 
 def _repo_value(v):
-    """gh:OWNER/REPO as written -> as stored; gh:OWNER is every repository of OWNER (OWNER/*)."""
+    """gh:OWNER/REPO as written -> as stored; gh:OWNER is every repository of OWNER (OWNER/*);
+    gh:@public, every public repository."""
+    if v.strip().lower() == PUBLIC:
+        return PUBLIC
     v = _gh_value(v, "REPO")
     return v if "/" in v else f"{v}/*"
 
@@ -1423,8 +1492,9 @@ scope_kind("gh", provider="gh", parse=_repo_value, remote=github_repo,
                    ("triage", "create, comment on, edit and close issues; labels", _gh(TRIAGE)),
                    ("write", "open and edit PRs, push branches, sign commits", _gh(WRITE)),
                    ("maintain", "merge and review PRs, CI runs, push the default branch and tags", _gh(MAINTAIN))],
-           default="write", project=project_repos, implied=lambda cfg: True,
-           help="gh:OWNER/REPO, gh:OWNER (every repository of OWNER); gh alone: the project's origin and its forks")
+           default="write", project=project_repos, implied=lambda cfg: True, level=_public_level,
+           help="gh:OWNER/REPO, gh:OWNER (every repository of OWNER); gh alone: the project's origin and its forks; "
+                "gh:@public: every public repository, at read (in every pod unless [gh] public = false)")
 scope_kind("gh-owner", provider="gh", parse=_gh_value,
            levels=[("read", "list its repositories, read its profile",
                     _gh(["repo list", "graphql query organization", "graphql query user",

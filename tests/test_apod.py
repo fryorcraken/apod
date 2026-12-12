@@ -286,12 +286,13 @@ class Launcher:
         self.assertEqual("\n".join(argv) + "\n", f.read_text(), f"podman arguments of {name} changed")
 
     def broker_note(self):
-        """The broker's role ("" for none) and its gh: scope entries, in the agent's note."""
+        """The broker's role ("" for none) and its gh: scope entries, in the agent's note (but
+        gh:@public, which every pod has)."""
         raw = self.log.read_text()
         role = re.search(r"apod broker: role ([^\s,.]+)", raw)
         scope = re.search(r"Scope \(the repositories[^)]*\), each entry at its level \([^)]*\): (.*)\.\n", raw).group(1)
         return (role.group(1) if role else "",
-                [e.split(" ")[0] for e in scope.split(", ") if e.startswith("gh:")])
+                [e.split(" ")[0] for e in scope.split(", ") if e.startswith("gh:") and not e.startswith("gh:@public ")])
 
     def test_profiles_listing(self):
         """apod profiles: the same answer whichever way a profile is written."""

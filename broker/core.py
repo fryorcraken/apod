@@ -282,7 +282,7 @@ def scope_kind(prefix, *, parse=None, covers=None, grant=None, label=None, entry
     level of an entry written without one (required with levels); setting=False: users can't
     change it ([PROVIDER] default_level = {PREFIX = LEVEL} in profile.toml otherwise). A kind
     without levels lists its actions=[...] instead: being in scope allows them. An action of a
-    kind's lowest level with no target at all (a fetch of a public repository) needs no entry.
+    kind's lowest level with no target at all (gh api /rate_limit) needs no entry.
     project(cfg, reg) -> [values]: what
     the entry PREFIX alone (the project entry) covers for this launch; implied(cfg): whether
     every pod has it. levels_of: share another kind's levels (for entry=False kinds);
@@ -707,7 +707,7 @@ class Session:
 
     def holds(self, action):
         """For a request with no target: whether an entry of a kind that lists the action is at a
-        level that has it. An action of a kind's lowest level (a fetch of a public repository)
+        level that has it. An action of a kind's lowest level (gh api /rate_limit)
         needs no entry at all; one of a kind without levels, any entry of the kind."""
         for k in SCOPES.values():
             need = k.need(action) if k.entry else None

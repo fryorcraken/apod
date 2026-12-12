@@ -203,10 +203,11 @@ account can do.
    says which are forks), at `write` unless you set another default. Another GitHub remote of the
    project gets a launch warning naming the entry to add. Add more with
    `scope = ["gh:ORG:read"]` or `--scope gh:ORG/REPO` ([Scope and levels](#scope-and-levels), which
-   has what each level allows). A fetch goes through at any level. Outside the scope,
-   a fetch of a public repository goes through (`github:fetch public`), one of a private
-   repository the account can see waits for you, and one GitHub answers 404 for (a wrong name, or
-   a repository the account can't see) fails at once.
+   has what each level allows). A fetch goes through at any level. Outside the scope, a public
+   repository is at `read` ([`gh:@public`](#public-repositories)): viewing it, reading it through
+   the API and fetching it go through, writing to it waits. A fetch of a private repository the
+   account can see waits for you, and one GitHub answers 404 for (a wrong name, or a repository
+   the account can't see) fails at once.
 6. **Check it** in a pod (`apod bot -a bash ~/src/org/repo`): `gh auth status` shows the account,
    the scope with each entry's level, and what each level allows; then `gh pr list` and a push of
    a branch.
@@ -262,7 +263,8 @@ enabled = true
 `api.github.com` can't point at the pod's relay. Only `api.github.com` is covered; `github.com`
 itself (git, web pages) goes the usual ways. The REST and GraphQL reads of `read` cover Claude
 Code's PR status, for the repositories in scope at `read` or above (the project's own, at `write`,
-included).
+included), and public repositories outside it ([`gh:@public`](#public-repositories)): a Nix
+flake's `github:` inputs, say. A private one outside it is refused.
 
 **Check it** after a launch: `apod broker log` shows `GET https://api.github.com/repos/...
 (direct)` lines once Claude Code is on a branch with a PR. In the pod (`apod bot -a bash`):
@@ -610,8 +612,9 @@ repository of `acme`, and anything else waits for you.
   provides is ignored, with a warning at launch.
 - The **value** says which one. Values take shell-style patterns (`*`), case-insensitive;
   `gh:OWNER` is every repository of OWNER (as is `gh:OWNER/*`). Each kind checks its values:
-  `gh:` takes `OWNER` or `OWNER/REPO` (GitHub's characters only, so not `,`, `:` or a space),
-  `rad:` a RID, `ssh:` a host name, `git-local:` an absolute path (`~` is your home) or a pattern.
+  `gh:` takes `OWNER` or `OWNER/REPO` (GitHub's characters only, so not `,`, `:` or a space)
+  or `@public` ([public repositories](#public-repositories)), `rad:` a RID, `ssh:` a host name,
+  `git-local:` an absolute path (`~` is your home) or a pattern.
 - The **level**, after the last `:`, is one of the kind's levels. Without a level, the entry is
   at its kind's [default](#defaults).
 - An entry its kind can't mean, such as a level that isn't one (`gh:o/r:wrte`) or one with a
@@ -629,12 +632,40 @@ repository of `acme`, and anything else waits for you.
 The scope is the project entries, the profile's `scope`, the presets', `--scope`, and what you
 approved for the profile. Forks and repositories the session creates join it.
 
+<a id="public-repositories"></a>**Public repositories** are at `read`, through `gh:@public`, an
+entry in every pod's scope (implied, like a project entry), alongside the others: `gh auth status`
+shows `gh:@public read (implied)`. A public repository that no other `gh:` entry covers counts as
+being in the scope at `read`, for gh, `gh api` (REST and GraphQL), [gh-api](#github-api-from-the-pod)
+and git fetches alike: `gh pr view -R NixOS/nixpkgs 1` and a fetch of nixpkgs go through,
+`gh pr create` there waits (`needs write on gh:nixos/nixpkgs, which is read`). Reading them gives
+the pod nothing it couldn't read over its own network, but for doing it as the account (its rate
+limit, its name).
+
+- Whether a repository is public is asked of GitHub, as the account sees it, once every five
+  minutes. Private and internal repositories, and any the lookup fails for, aren't covered: they
+  wait for you, as before.
+- A repository an entry covers keeps that entry's level: `gh:nixos:triage` puts nixpkgs at
+  `triage`.
+- Owners (`gh-owner:`, `gh repo list`, `gh search --owner`) and searches across GitHub
+  (`gh-search:*`) aren't covered. A search limited to one public repository (`gh search --repo R`)
+  is, as it is where `gh:` reads. So is what needs only scope on a repository, with its level held
+  elsewhere: forking a public repository where `gh-owner:` is at `create`, adding a public issue to
+  a board at `write`.
+- `gh:@public` is always at `read`: a level written with it (`gh:@public:write`) is ignored.
+- To leave it out for a profile, set `public = false` in its `[gh]` table (or in `config.toml`, for
+  every profile). A launch, or a preset, can still put it back: `--scope gh:@public`. `x` in the
+  TUI's sessions view takes it out of a running pod's scope.
+- A git fetch of such a repository is still the action `github:fetch public`, so a profile's
+  `deny = ["github:fetch public"]` still stops those fetches, and an `allow` or saved approval
+  naming it still reads. Without `gh:@public` they wait for you (an apod from before it let them
+  all through).
+
 **Levels.** Each kind lists its levels in order, each including the ones before it, so every
 entry allows at least its kind's lowest level (for `gh:` and `rad:`, `read`, with fetches). The
 shipped kinds, with their defaults (`apod broker scopes KIND` lists every action of each level, as
 does the [reference](reference.md#scope-kinds)):
 
-- **`gh:`**, a repository; default `write`:
+- **`gh:`**, a repository (`gh:@public`: every public one, always at `read`); default `write`:
   - `read`: fetch; view PRs, issues, CI runs, releases and labels; API and GraphQL reads;
   - `triage`: create, comment on, edit and close issues; comment on PRs; labels;
   - `write`: create and edit PRs, review comments; push branches, force pushes too; sign commits

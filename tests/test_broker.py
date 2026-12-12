@@ -1275,7 +1275,7 @@ class BrokerTest(unittest.TestCase):
     def test_projects_pm(self):
         w = []
         pm = self.register("pm", ["gh:acme/widget", "gh-project:acme/5"], warnings=w)
-        self.assertEqual(pm["scope"][:2], ["gh:acme/widget", "gh-project:acme/5"])
+        self.assertEqual([e for e in pm["scope"] if e != "gh:@public"][:2], ["gh:acme/widget", "gh-project:acme/5"])
         self.ran("project", "item-list", "5", "--owner", "acme", sess=pm)
         r = self.gh("project", "item-edit", "--project-id", "PVT_kwDOBBB222", "--id", "PVTI_lADOAAA444", sess=pm, expect=1)
         self.assertIn("gh-project:evil/9", r.stderr)
@@ -1439,13 +1439,13 @@ class BrokerTest(unittest.TestCase):
         log = self.admin("log", "-n", "2").stdout
         self.assertIn("allowed              git push github.com/acme/widget refs/heads/topic", log)
         self.assertIn("allowed              git push --force github.com/acme/widget refs/heads/topic", log)
-        # Out of scope: a public repo can be fetched, not pushed.
+        # Out of scope: a public repo can be fetched (it's at read, through gh:@public), not pushed.
         r = subprocess.run(["git", "ls-remote", "https://github.com/other/public"], env=e, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         r = subprocess.run(["git", "-C", d, "push", "https://github.com/other/public", "HEAD:refs/heads/x"], env=e,
                            capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("out of this session's scope", r.stderr)
+        self.assertIn("github:push branch needs write on gh:other/public, which is read", r.stderr)
 
     def test_git_fetch_of_a_repo_github_doesnt_show(self):
         # Out of scope, and GitHub answers 404 for the account: refused at once, nobody is asked.
@@ -1472,6 +1472,95 @@ class BrokerTest(unittest.TestCase):
             _, err = p.communicate(timeout=20)
             self.assertNotEqual(p.returncode, 0)
             self.assertIn("out of this session's scope", err)
+
+    def test_public_repositories_at_read(self):
+        """gh:@public, in every pod's scope: a public repository that no other entry names is at
+        read, for gh, gh api, GraphQL and git fetches; private ones, owners and writes aren't
+        covered. [gh] public = false leaves it out; written in the scope, it's there anyway."""
+        sess = self.register("dev", ["gh:acme/widget"])
+        self.assertIn("gh:@public", sess["scope"])
+        self.assertIn("gh:@public is in scope", sess["context"])
+        self.assertIn("gh:@public read (implied)", self.gh("auth", "status", sess=sess).stdout)
+        self.assertEqual(self.levels(sess)["gh:@public"], "read")
+        # Reads of other/public (public, says the stub gh), by gh, gh api and GraphQL.
+        self.assertEqual(self.ran("pr", "view", "3", "-R", "other/public", sess=sess)["argv"][:2], ["pr", "view"])
+        self.ran("api", "repos/other/public/pulls", sess=sess)
+        q = 'query{ repository(owner:"other", name:"public"){ issues(first:1){nodes{title}} } }'
+        self.ran("api", "graphql", "-f", f"query={q}", sess=sess)
+        self.ran("search", "issues", "--repo", "other/public", "crash", sess=sess)  # searching where it reads
+        # Writes there wait: the repository is at read.
+        r = self.gh("pr", "create", "-R", "other/public", "--title", "t", "--body", "b", sess=sess, expect=1)
+        self.assertIn("gh:pr create needs write on gh:other/public, which is read", r.stderr)
+        # A private repository, an owner, a search across GitHub: still out of scope.
+        r = self.gh("pr", "view", "3", "-R", "other/secret", sess=sess, expect=1)
+        self.assertIn("out of this session's scope: gh:other/secret", r.stderr)
+        r = self.gh("repo", "list", "other", sess=sess, expect=1)
+        self.assertIn("out of this session's scope: gh-owner:other", r.stderr)
+        # A repository an entry names keeps that entry's level, with no lookup.
+        sess = self.register("reader", ["gh:other/public:triage"])
+        self.ran("issue", "comment", "1", "-R", "other/public", "--body", "x", sess=sess)
+        # A level written with gh:@public is ignored: it's at read.
+        sess = self.register("maintainer", ["gh:@public:write"])
+        self.assertEqual(self.levels(sess)["gh:@public"], "read")
+        r = self.gh("pr", "merge", "3", "-R", "other/public", sess=sess, expect=1)
+        self.assertIn("needs maintain on gh:other/public, which is read", r.stderr)
+        # [gh] public = false: left out, so other/public is out of scope, git fetches included.
+        off = self.register("dev", ["gh:acme/widget"], toml='[gh]\nuser = "agentbot"\npublic = false\n', user="")
+        self.assertNotIn("gh:@public", off["scope"])
+        self.assertNotIn("gh:@public", off["context"])
+        r = self.gh("pr", "view", "3", "-R", "other/public", sess=off, expect=1)
+        self.assertIn("out of this session's scope: gh:other/public", r.stderr)
+        r = subprocess.run(["git", "ls-remote", "https://github.com/other/public"], env=self.git_env(off),
+                           capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("out of this session's scope: gh:other/public", r.stderr)
+        # ... unless the launch names it.
+        on = self.register("dev", ["gh:acme/widget", "gh:@public"], toml='[gh]\nuser = "agentbot"\npublic = false\n',
+                           user="")
+        self.assertEqual(self.levels(on)["gh:@public"], "read")
+        self.ran("pr", "view", "3", "-R", "other/public", sess=on)
+        # github:fetch public keeps its name: deny stops those fetches, and only those.
+        no = self.register("dev", ["gh:acme/widget"], toml='deny = ["github:fetch public"]\n')
+        e = self.git_env(no)
+        r = subprocess.run(["git", "ls-remote", "https://github.com/other/public"], env=e, capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("never allowed: github:fetch public", r.stderr)
+        r = subprocess.run(["git", "ls-remote", "https://github.com/acme/widget"], env=e, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = [json.loads(x) for x in self.P.log.read_text().splitlines()]
+        fetch = [x for x in log if x["session"] == no["id"] and x["request"] == "git fetch github.com/other/public"][-1]
+        self.assertEqual((fetch["actions"], fetch["targets"]), (["github:fetch public"], [["gh", "other/public"]]))
+
+    def test_public_repositories_through_gh_api(self):
+        """gh-api checks as gh api does: a public repository outside the scope is at read (a
+        github: flake input's tarball), refused at once otherwise. Checked without TLS, so it runs
+        without openssl."""
+        code = textwrap.dedent(f"""\
+            import json, sys
+            sys.path.insert(0, {str(HERE / "broker")!r})
+            import core
+            core.load_extensions()
+            import gh_api
+            def sess(*scope):
+                return core.Session({{"id": "x", "profile": "nobody", "scope": {{"gh": list(scope)}},
+                                     "levels": {{"gh": {{v: "read" for v in scope}}}},
+                                     "cfg": {{"gh": {{"user": "agentbot", "login": "agentbot"}}}}}})
+            def verdict(s, method, path, body=b""):
+                return core.evaluate(s, gh_api.classify(s, method, path, body))
+            s = sess("acme/widget", "@public")
+            assert verdict(s, "GET", "/repos/other/public/tarball/abc")[0] == "allow", verdict(s, "GET", "/repos/other/public/tarball/abc")
+            q = json.dumps({{"query": 'query {{ repository(owner: "other", name: "public") {{ id }} }}'}}).encode()
+            assert verdict(s, "POST", "/graphql", q)[0] == "allow", verdict(s, "POST", "/graphql", q)
+            v = verdict(s, "GET", "/repos/other/secret/tarball/abc")
+            assert v[0] == "ask" and v[2] == [["gh", "other/secret"]], v
+            v = verdict(s, "POST", "/repos/other/public/issues/1/comments")
+            assert v[0] == "ask" and "needs triage on gh:other/public, which is read" in v[3], v
+            v = verdict(sess("acme/widget"), "GET", "/repos/other/public/tarball/abc")  # without gh:@public
+            assert v[0] == "ask" and v[2] == [["gh", "other/public"]], v
+            """)
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                           env=dict(self.env, **self.layout_env))
+        self.assertEqual(p.returncode, 0, p.stderr)
 
     def test_git_push_approved_while_waiting(self):
         e = self.git_env(self.sess)

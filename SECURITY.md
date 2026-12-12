@@ -289,9 +289,14 @@ The broker turns each request into actions and targets, and checks them before a
   use a separate signing key for pods.
 - **Radicle identity.** Pushes go out as the host's Radicle identity unless `[rad] home` points at
   a separate one, so a pod's patches look like yours.
-- **Reads within the scope.** `read` allows broad reads, such as `api GET /repos/{repo}/*`;
-  every level allows fetching; and `github:fetch public` (any public
-  repository) is always allowed.
+- **Reads within the scope, and of public repositories.** `read` allows broad reads, such as
+  `api GET /repos/{repo}/*`, and every level allows fetching. Every public GitHub repository is
+  at `read` too (`gh:@public`, in every pod's scope unless `[gh] public = false`): the pod reads
+  them through the broker as the account, which costs the account's rate limit and puts its name
+  on the requests, but tells the pod nothing it couldn't read over its own network. Whether a
+  repository is public is GitHub's answer to the account, cached five minutes: one made private
+  in that time is still read as public until the cache expires. Private and internal repositories
+  outside the scope aren't covered.
   A fetch outside the scope also tells a pod whether the account can see a private repository:
   one GitHub answers 404 for is refused at once, while one the account can see asks you.
   Private data in scope is readable. A read can also reach past the scope: a GraphQL query is

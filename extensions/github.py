@@ -1,8 +1,9 @@
 """github provider: the pod's github.com remotes point at the broker (through apod-git-forward
 in the pod), which checks each fetch and each pushed ref and forwards the request to GitHub with
 the host gh account's token. Actions: github:fetch, github:fetch public (a public repository
-outside the scope), github:push branch|default-branch|tag|delete|other-ref, and github:push force
-for a branch update that isn't a fast-forward (with or without a lease: the broker can't tell).
+that no scope entry names, at read through gh:@public), github:push
+branch|default-branch|tag|delete|other-ref, and github:push force for a branch update that isn't
+a fast-forward (with or without a lease: the broker can't tell).
 A fetch of a repository outside the scope that GitHub answers 404 for (no such repository, or
 the account can't see it) is refused at once: approving it would only lead to a failed fetch.
 GitHub's answer to a push is read as it's relayed: a refusal of what the scope allowed (the
@@ -10,7 +11,6 @@ token lacks the workflow scope, the account can't write there, ...) gets a line 
 saying why and whether the pod can fix it, and shows in the TUI ("Needs you" when it can't)."""
 import base64
 import http.client
-import json
 import os
 import re
 import urllib.parse
@@ -18,32 +18,12 @@ import zlib
 from pathlib import Path
 
 import gitwire
-from api import (GIT_BODY_LIMIT, BrokerError, Provider, Request, check, evaluate, event_for, level_actions, now,
+from api import (GIT_BODY_LIMIT, BrokerError, Provider, Request, check, evaluate, event_for, level_actions,
                  outcome, provider, read_body, recently_allowed, rejected_msg, send_text)
-from gh import github_refusal, gh_login_of, gh_query, gh_run, gh_user, login_problem, token_for, token_scopes
+from gh import (github_refusal, gh_login_of, gh_query, gh_user, login_problem, named, repo_info, token_for,
+                token_scopes)
 
 UPSTREAM = os.environ.get("APOD_GH_GIT_UPSTREAM", "https://github.com")
-_repo_info = {}
-
-
-def repo_info(sess, repo):
-    """A repository's default branch and visibility, as the session's account sees it; cached for
-    five minutes, so a repository made private or a renamed default branch is seen soon.
-    {"missing": True} when GitHub answers 404 (no such repository, or the account can't see it;
-    not cached, so one created since is seen at once); {} when GitHub couldn't be asked."""
-    key = (gh_user(sess), repo)
-    info, ts = _repo_info.get(key, (None, 0))
-    if info is None or now() - ts > 300:
-        r = gh_run(sess, ["api", f"repos/{repo}", "--jq", "{default_branch, private}"])
-        if r is None or r.returncode:
-            # gh: "gh: Not Found (HTTP 404)", or "gh: HTTP 404" when the body has no message
-            return {"missing": True} if r is not None and re.search(r"\bHTTP 404\b", r.stderr) else {}
-        try:
-            info = json.loads(r.stdout)
-        except ValueError:
-            return {}
-        _repo_info[key] = (info, now())
-    return info
 
 
 def upstream_request(sess, method, path, body, h, gzip_ok=True):
@@ -200,7 +180,7 @@ def handle(h, sess, method):
 
     if not push:
         req.actions = ["github:fetch"]
-        info = {} if sess.in_scope(("gh", repo)) else repo_info(sess, repo)
+        info = {} if named(sess, repo) else repo_info(sess, repo)
         if info.get("missing"):
             # GitHub would answer "not found" whatever the user said, so nobody is asked.
             who = gh_login_of(sess)
@@ -209,8 +189,9 @@ def handle(h, sess, method):
                 return forward()
             return send_text(h, f"github.com/{repo}: not found as {who} (GitHub answers 404: no such repository, "
                                 "or the account can't see it), so the user wasn't asked. Check the name.", 404)
-        if info.get("private") is False:
-            req.actions, req.targets = ["github:fetch public"], []
+        if info.get("private") is False and info.get("visibility", "public") in ("public", None):
+            # A public repository no entry names: at read through gh:@public, if that's in scope.
+            req.actions = ["github:fetch public"]
         if method == "POST":
             # Checked (and logged) at the ref advertisement; the negotiation rounds follow it.
             if evaluate(sess, req)[0] != "allow" and not recently_allowed(sess, req):
@@ -320,7 +301,7 @@ class GithubProvider(Provider):
 
 provider(GithubProvider())
 # In gh's levels: a fetch at the lowest, so any entry allows it (it only reads into the pod's own
-# clone), and a public repository's, which has no target, always; pushes like gh's write and maintain.
+# clone), a public repository's too (at read through gh:@public); pushes like gh's write and maintain.
 level_actions("gh", "read", ["github:fetch", "github:fetch public"])
 level_actions("gh", "write", ["github:push branch", "github:push force"])
 level_actions("gh", "maintain", ["github:push default-branch", "github:push tag", "github:push delete"])
