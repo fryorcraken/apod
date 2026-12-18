@@ -3717,7 +3717,7 @@ class ProfileLoaderTest(unittest.TestCase):
         self.assertIn(str(self.pdir / "profile.toml"), err)
         self.assertIn("is inside apod's folder", err)
         self.assertIn("rewrite its own configuration", err)
-        self.assertIn(f"{root.resolve()}/history.jsonl, {root.resolve()}/broker/log.jsonl and "
+        self.assertIn(f"{root.resolve()}/history.jsonl, {root.resolve()}/broker/log.jsonl, {root.resolve()}/images and "
                       f"{root.resolve()}/<profile>/home/.claude/projects are allowed.)", err)
         self.assertIn(str(self.pdir / "mounts"), self.mount_error("rw", root, old=True))
         self.assertTrue(self.mount_error("rw", root, cli=True).startswith("apod: --rw: rw mount"))
@@ -3826,13 +3826,13 @@ class ProfileLoaderTest(unittest.TestCase):
                           or "allowed the broker's home")
         e = err("rw", d / "r")
         self.assertIn("holds the broker's sockets", e)
-        self.assertIn(f"(Only read-only mounts of {d}/d/worklog, {d}/s/history.jsonl, {d}/s/broker/log.jsonl, "
+        self.assertIn(f"(Only read-only mounts of {d}/d/worklog, {d}/s/history.jsonl, {d}/s/broker/log.jsonl, {d}/c/images, "
                       f"{d}/h/.agent-pod/worklog, {d}/h/.agent-pod/history.jsonl, {d}/h/.agent-pod/broker/log.jsonl, "
                       f"{d}/d/profiles/<profile>/home/.claude/projects and "
                       f"{d}/h/.agent-pod/<profile>/home/.claude/projects are allowed.)", e)
         # Without the old folder, only the new layout's.
         shutil.rmtree(d / "h/.agent-pod")
-        self.assertIn(f"(Only read-only mounts of {d}/d/worklog, {d}/s/history.jsonl, {d}/s/broker/log.jsonl and "
+        self.assertIn(f"(Only read-only mounts of {d}/d/worklog, {d}/s/history.jsonl, {d}/s/broker/log.jsonl, {d}/c/images and "
                       f"{d}/d/profiles/<profile>/home/.claude/projects are allowed.)", err("rw", d / "r"))
         self.assertIn(str(pf), e)
         # A data folder that's a symlink (moved to another disk, say): what's in it is as before.

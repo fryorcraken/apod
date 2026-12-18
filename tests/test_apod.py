@@ -863,6 +863,16 @@ class NewLayoutTest(ProfileTomlTest):
         self.assertIn("@TMP@/data/worklog:@TMP@/data/worklog:ro,z", argv)
         self.assertIn("@TMP@/state/history.jsonl:@TMP@/state/history.jsonl:ro,z", argv)
         self.assertIn("@TMP@/home/.agent-pod/worklog:@TMP@/home/.agent-pod/worklog:ro,z", argv)
+        # So are the images' Containerfiles, but not the presets beside them (their [pod.env]), nor read-write.
+        (self.tmp / "config/images").mkdir(exist_ok=True)
+        (self.tmp / "config/presets").mkdir(exist_ok=True)
+        argv, _ = self.launch("plain", "--ro", str(self.tmp / "config/images"))
+        self.assertIn("@TMP@/config/images:@TMP@/config/images:ro,z", argv)
+        for opts in (["--rw", str(self.tmp / "config/images")], ["--ro", str(self.tmp / "config/presets")]):
+            r = subprocess.run([APOD, "plain", *opts, str(self.proj)], env=self.env, cwd=self.tmp,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2, opts)
+            self.assertIn("apod's config folder", r.stderr)
         for opts in (["--rw", str(old / "worklog")], ["--ro", str(old)]):
             r = subprocess.run([APOD, "plain", *opts, str(self.proj)], env=self.env, cwd=self.tmp,
                                stdin=subprocess.DEVNULL, capture_output=True, text=True)
