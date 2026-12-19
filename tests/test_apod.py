@@ -863,16 +863,22 @@ class NewLayoutTest(ProfileTomlTest):
         self.assertIn("@TMP@/data/worklog:@TMP@/data/worklog:ro,z", argv)
         self.assertIn("@TMP@/state/history.jsonl:@TMP@/state/history.jsonl:ro,z", argv)
         self.assertIn("@TMP@/home/.agent-pod/worklog:@TMP@/home/.agent-pod/worklog:ro,z", argv)
-        # So are the images' Containerfiles, but not the presets beside them (their [pod.env]), nor read-write.
+        # So is the config folder, but for its profiles and presets (their [pod.env] may hold secrets),
+        # what's in them and what contains them; not read-write.
         (self.tmp / "config/images").mkdir(exist_ok=True)
         (self.tmp / "config/presets").mkdir(exist_ok=True)
-        argv, _ = self.launch("plain", "--ro", str(self.tmp / "config/images"))
+        (self.tmp / "config/roles.toml").touch()
+        argv, _ = self.launch("plain", "--ro", str(self.tmp / "config/images"), "--ro", str(self.tmp / "config/roles.toml"))
         self.assertIn("@TMP@/config/images:@TMP@/config/images:ro,z", argv)
-        for opts in (["--rw", str(self.tmp / "config/images")], ["--ro", str(self.tmp / "config/presets")]):
+        self.assertIn("@TMP@/config/roles.toml:@TMP@/config/roles.toml:ro,z", argv)
+        for opts, what in ((["--rw", str(self.tmp / "config/images")], "is inside apod's config folder"),
+                           (["--ro", str(self.tmp / "config/presets")], "is @TMP@/config/presets, whose files may hold secrets"),
+                           (["--ro", str(self.tmp / "config/profiles/plain.toml")], "is inside @TMP@/config/profiles,"),
+                           (["--ro", str(self.tmp / "config")], "contains @TMP@/config/profiles,")):
             r = subprocess.run([APOD, "plain", *opts, str(self.proj)], env=self.env, cwd=self.tmp,
                                stdin=subprocess.DEVNULL, capture_output=True, text=True)
             self.assertEqual(r.returncode, 2, opts)
-            self.assertIn("apod's config folder", r.stderr)
+            self.assertIn(what.replace("@TMP@", str(self.tmp)), r.stderr)
         for opts in (["--rw", str(old / "worklog")], ["--ro", str(old)]):
             r = subprocess.run([APOD, "plain", *opts, str(self.proj)], env=self.env, cwd=self.tmp,
                                stdin=subprocess.DEVNULL, capture_output=True, text=True)

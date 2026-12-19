@@ -71,8 +71,8 @@ do and leaves a record of what it did.
   the state folder the broker's approvals, sessions and the gh-api CA's key, and the runtime
   folder its sockets (through the admin socket, a pod could approve its own requests: a socket on
   a read-only mount still answers). The only exceptions are read-only mounts of the work logs
-  (`worklog/`, or one in it), `history.jsonl`, the broker's `log.jsonl`, the config folder's `images/`
-  (Containerfiles, no secret; not `presets/` or `profiles/`, whose `[pod.env]` may hold one) and a profile's Claude
+  (`worklog/`, or one in it), `history.jsonl`, the broker's `log.jsonl`, the config folder (not its `profiles/` and `presets/`:
+  their `[pod.env]` may hold secrets, and `profiles/` the Google clients) and a profile's Claude
   transcripts (`profiles/<profile>/home/.claude/projects` in the data folder, or a folder in it),
   for a pod that reviews them (those in `~/.agent-pod` too, while an older apod runs beside this
   one). The check follows symlinks and `..`, and refuses a path that goes through a symlink in

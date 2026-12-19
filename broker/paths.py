@@ -195,9 +195,11 @@ class Layout:
         self.agent_sock = self.runtime / "agent.sock"      # the broker's ssh-agent
         # Read-only mounts that are fine although they're in a guarded folder: these, and a
         # profile's Claude transcripts (<profile>/home/.claude/projects in a folder of
-        # transcripts_in). The images' Containerfiles hold no secret, unlike the profiles and
-        # presets beside them (their [pod.env]).
-        self.readable = [self.worklog, self.history, self.log, self.images]
+        # transcripts_in). The config folder is, but for what's in `secret`: the profiles and
+        # presets, whose [pod.env] may hold tokens, and the profiles' Google clients. (The legacy
+        # layout's folder holds the logins too: only its images, Containerfiles, are.)
+        self.readable = [self.worklog, self.history, self.log, self.images if self.legacy else self.config]
+        self.secret = [] if self.legacy else [self.profiles, self.presets]
         self.transcripts_in = [self.homes]
         if not self.legacy and self.legacy_root.is_dir():  # (legacy) the old apod's too, while one runs beside this one
             r = self.legacy_root

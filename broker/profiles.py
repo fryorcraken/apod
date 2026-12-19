@@ -297,8 +297,8 @@ def inside(a, b):
 GUARDED_WHY = {
     "apod's folder": "holds every profile's login, the broker's keys and state, and the profiles' settings: a pod "
                      "could read them, or rewrite its own configuration",
-    "apod's config folder": "holds the profiles' settings, your roles and broker extensions: a pod could rewrite "
-                            "its own configuration",
+    "apod's config folder": "holds the profiles' settings (their [pod.env] may hold secrets), your roles and broker "
+                            "extensions: a pod could read those secrets, or rewrite its own configuration",
     "apod's data folder": "holds every profile's home, with its logins: a pod could read another profile's",
     "apod's state folder": "holds the broker's state (its approvals, sessions and keys): a pod could read or change it",
     "apod's runtime folder": "holds the broker's sockets: a pod could approve its own requests",
@@ -360,8 +360,8 @@ def check_mount(mode, path, where, lay=None):
     broker's keys, state and sockets) or, read-write, this checkout (the code the host runs), one whose path
     goes through a symlink in them (a pod's, maybe: it writes its home and work log), and a
     read-write mount of your home folder. A read-only mount of the work logs (or one of them), the
-    history, the broker's request log or a profile's Claude transcripts (or what's in them) is
-    fine. `where` says what asked for it; `lay` is the layout (the current one by default)."""
+    history, the broker's request log, the config folder but for its profiles and presets (their
+    [pod.env] may hold secrets) or a profile's Claude transcripts (or what's in them) is fine. `where` says what asked for it; `lay` is the layout (the current one by default)."""
     lay, p = lay or paths.layout(), real(path)
     guarded = [(label, real(str(x))) for label, x in lay.guarded + [("the apod checkout", CHECKOUT)]]
     links = symlinks(path)
@@ -376,8 +376,18 @@ def check_mount(mode, path, where, lay=None):
                                    f"leads to. Mount where it leads instead, if that's what you mean")
     readable = [real(str(x)) for x in lay.readable]
     homes = [real(str(x)) for x in lay.transcripts_in]
+    secret = next((s for s in map(real, map(str, lay.secret)) if inside(p, s) or inside(s, p)), None)
+    if mode == "ro" and secret and any(inside(p, x) for x in readable):
+        rel = "is" if p == secret else "is inside" if inside(p, secret) else "contains"
+        raise ProfileError(f"{where}: ro mount {path}{'' if p == expand(path) else f' ({p})'} is refused: it {rel} "
+                           f"{secret}, whose files may hold secrets (the [pod.env] values of the profiles and "
+                           f"presets, the profiles' Google clients). Mount what else of {os.path.dirname(secret)} "
+                           f"the pod needs instead")
     if mode == "ro" and (any(inside(p, x) for x in readable) or in_transcripts(p, homes)):
         return
+    kept = [real(str(s)) for s in lay.secret]
+    but = " (but its " + " and ".join(os.path.basename(s) + "/" for s in kept) + ")" if kept else ""
+    readable = [x + but if kept and x == os.path.dirname(kept[0]) else x for x in readable]
     readable += [f"{x}/<profile>/{'/'.join(TRANSCRIPTS)}" for x in homes]
     for label, x in guarded:
         if mode == "ro" and label == "the apod checkout":

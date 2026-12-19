@@ -466,7 +466,8 @@ apod's folders (and `~/.agent-pod`, which an older apod may still read; in the l
 `~/.agent-pod` alone) or, read-write, the apod checkout, and a read-write mount
 of your home folder: they hold the profiles' logins and settings and the broker's state. The
 exceptions are read-only mounts of the work logs (or one of them), `history.jsonl`, the
-broker's `log.jsonl`, the config folder's `images/` (for a pod that works on your images) and a profile's Claude transcripts (`profiles/<profile>/home/.claude/projects`
+broker's `log.jsonl`, the config folder (but its `profiles/` and `presets/`, whose `[pod.env]`
+may hold secrets: mount what else of it the pod needs) and a profile's Claude transcripts (`profiles/<profile>/home/.claude/projects`
 in the data folder, or a folder in it), for a pod that reviews them (those in `~/.agent-pod` too,
 while it's there). A path that goes through a symlink in apod's folders is refused, wherever it
 leads: pods write there ([SECURITY.md](../SECURITY.md#the-container)).

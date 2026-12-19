@@ -3785,9 +3785,18 @@ class ProfileLoaderTest(unittest.TestCase):
                                env=env, capture_output=True, text=True)
             return r.stderr if r.returncode else None
         for cli in (False, True):
+            # The config folder: read-write, none of it; read-only, all but its profiles and presets
+            # (their [pod.env] may hold secrets), what's in them and what contains them.
             for path, what in ((d / "c", "is apod's config folder"), (d / "c/profiles", "is inside apod's config folder"),
-                               (pf, "is inside apod's config folder"), (d / "c/roles.toml", "is inside apod's config folder"),
-                               (d / "d", "is apod's data folder"), (d / "d/profiles/work/home", "is inside apod's data folder"),
+                               (pf, "is inside apod's config folder"), (d / "c/roles.toml", "is inside apod's config folder")):
+                self.assertIn(f"is refused: it {what}", err("rw", path, cli) or f"allowed rw {path}")
+            for path, what in ((d / "c", f"contains {d}/c/profiles, whose files may hold secrets"),
+                               (d / "c/profiles", f"is {d}/c/profiles,"), (pf, f"is inside {d}/c/profiles,"),
+                               (d / "c/presets/x.toml", f"is inside {d}/c/presets,")):
+                self.assertIn(f"ro mount {path} is refused: it {what}", err("ro", path, cli) or f"allowed ro {path}")
+            for path in (d / "c/roles.toml", d / "c/config.toml", d / "c/extensions", d / "c/images/Containerfile.x"):
+                self.assertIsNone(err("ro", path, cli), path)
+            for path, what in ((d / "d", "is apod's data folder"), (d / "d/profiles/work/home", "is inside apod's data folder"),
                                (d / "s", "is apod's state folder"), (d / "s/broker/grants.json", "is inside apod's state folder"),
                                (d / "s/broker/sessions", "is inside apod's state folder"),
                                (d / "r", "is apod's runtime folder"), (d / "r/sessions/x", "is inside apod's runtime folder"),
@@ -3826,13 +3835,13 @@ class ProfileLoaderTest(unittest.TestCase):
                           or "allowed the broker's home")
         e = err("rw", d / "r")
         self.assertIn("holds the broker's sockets", e)
-        self.assertIn(f"(Only read-only mounts of {d}/d/worklog, {d}/s/history.jsonl, {d}/s/broker/log.jsonl, {d}/c/images, "
+        self.assertIn(f"(Only read-only mounts of {d}/d/worklog, {d}/s/history.jsonl, {d}/s/broker/log.jsonl, {d}/c (but its profiles/ and presets/), "
                       f"{d}/h/.agent-pod/worklog, {d}/h/.agent-pod/history.jsonl, {d}/h/.agent-pod/broker/log.jsonl, "
                       f"{d}/d/profiles/<profile>/home/.claude/projects and "
                       f"{d}/h/.agent-pod/<profile>/home/.claude/projects are allowed.)", e)
         # Without the old folder, only the new layout's.
         shutil.rmtree(d / "h/.agent-pod")
-        self.assertIn(f"(Only read-only mounts of {d}/d/worklog, {d}/s/history.jsonl, {d}/s/broker/log.jsonl, {d}/c/images and "
+        self.assertIn(f"(Only read-only mounts of {d}/d/worklog, {d}/s/history.jsonl, {d}/s/broker/log.jsonl, {d}/c (but its profiles/ and presets/) and "
                       f"{d}/d/profiles/<profile>/home/.claude/projects are allowed.)", err("rw", d / "r"))
         self.assertIn(str(pf), e)
         # A data folder that's a symlink (moved to another disk, say): what's in it is as before.
