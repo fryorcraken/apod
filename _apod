@@ -138,7 +138,7 @@ case ${words[2]} in
               '(--list --latest --claude)--done[mark sessions done: not offered again]' '2:folder:_directories' \
               ${${launchopts:#-a\[*}:#\(-n --name\)*}; return ;;
   profiles|presets|history|ps) return ;;
-  vnc) _arguments '2:pod folder:_directories'; return ;;
+  vnc) _arguments '--port[a bridge on 127.0.0.1 for a viewer that takes host:port]' '*:pod folder:_directories'; return ;;
   selinux)  _arguments '1: :(selinux)' '2:action:(install remove status)'; return ;;
   broker|gh)
     if (( CURRENT == 3 )); then

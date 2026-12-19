@@ -32,7 +32,7 @@ read_session() {
 
 usage() {
   echo "usage: apod <profile> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]" >&2
-  echo "       apod new [profile] | migrate [profile|--all] | migrate --layout [profile] | resume [--list|--latest|--claude] [launch options] [dir] | resume --done [dir] | history | ps | vnc [pod] | profiles | presets | images [list|rebuild [--dry-run]] [--system|--user] [IMAGE...] [-- podman build args...] | token <profile> [--rm] | google-auth <profile>" >&2
+  echo "       apod new [profile] | migrate [profile|--all] | migrate --layout [profile] | resume [--list|--latest|--claude] [launch options] [dir] | resume --done [dir] | history | ps | vnc [--port [N]] [pod] | profiles | presets | images [list|rebuild [--dry-run]] [--system|--user] [IMAGE...] [-- podman build args...] | token <profile> [--rm] | google-auth <profile>" >&2
   echo "       apod broker [ui]|log [-f] [-n N]|pending|allow ID [--session|--profile]|deny ID|sessions|roles|grants|scopes [KIND]|keys|restart|stop" >&2
   echo "       apod selinux [install|remove|status]" >&2
   exit 2
@@ -103,6 +103,7 @@ case ${1:-} in
     shift; [ $# -ge 1 ] || set -- ui
     exec python3 "$apoddir/apod-broker" "$@" ;;
   selinux)
+    modsum() { sha256sum < "$apoddir/selinux/apod.cil" | cut -d' ' -f1; }
     # Let pods that use a socket on the host (broker, ssh-key) keep SELinux labelling: load
     # selinux/apod.cil, which lets containers connect to those sockets, or remove it. Without it,
     # those pods run with labelling off.
@@ -115,7 +116,7 @@ case ${1:-} in
         echo "apod: loading the apod SELinux module: sudo semodule -i $apoddir/selinux/apod.cil" >&2
         sudo semodule -i "$apoddir/selinux/apod.cil" || exit 1
         sudo semodule -r apod_container >/dev/null 2>&1 || true  # the first version's module
-        mkdir -p "$(dirname "$mark")"; echo apod > "$mark"
+        mkdir -p "$(dirname "$mark")"; printf 'apod\n%s\n' "$(modsum)" > "$mark"
         echo "apod: pods with a host socket now keep SELinux labelling (as container_t)."
         echo "apod: restart the broker so it runs at level s0: apod broker restart" ;;
       remove)
@@ -125,6 +126,7 @@ case ${1:-} in
         echo "apod: removed: pods with a host socket run without SELinux labelling again. Then: apod broker restart" ;;
       status)
         if [ "$(head -n1 "$mark" 2>/dev/null)" = apod ]; then echo "apod: pods with a host socket keep SELinux labelling (module apod)"
+          [ "$(sed -n 2p "$mark")" = "$(modsum)" ] || echo "apod: the module loaded is older than this apod's (pods can't read the host's Nix store with it): apod selinux install updates it"
         elif [ -f "$mark" ]; then echo "apod: an old version of the module is installed: apod selinux install replaces it"
         else echo "apod: pods with a host socket run without SELinux labelling (apod selinux install changes that)"; fi
         if command -v getenforce >/dev/null; then echo "SELinux: $(getenforce)"; fi ;;
@@ -184,8 +186,26 @@ case ${1:-} in
     # argument, a folder (its project) or the start of its session (apod ps); without one, the pod
     # in this folder, or the only one with a display. Fields apart by \x1f, not tabs: read collapses
     # a run of whitespace IFS, and a pod may have no session (-a bash).
-    load_paths; ddir=$(P .runtime)/display; want=${2:-}
+    # --port [N], or no viewer to run: a bridge from 127.0.0.1:N (default $APOD_VNC_PORT, else
+    # 5901, or the next free one) to that socket, for viewers that take host:port, with its URL.
+    load_paths; ddir=$(P .runtime)/display; want='' port='' bridge=''
     viewer=${APOD_VNC_VIEWER:-vncviewer}
+    shift
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --port) bridge=1; if [[ ${2:-} =~ ^[0-9]+$ ]]; then port=$2; shift; fi ;;
+        --port=*) bridge=1; port=${1#--port=} ;;
+        -*) echo "apod: vnc: unknown option $1 (apod vnc [--port [N]] [folder | session])" >&2; exit 2 ;;
+        *) [ -z "$want" ] || { echo "apod: vnc: one pod at a time" >&2; exit 2; }; want=$1 ;;
+      esac
+      shift
+    done
+    if [ -n "$port" ] && { ! [[ $port =~ ^[0-9]+$ ]] || [ "$port" -lt 1024 ] || [ "$port" -gt 65535 ]; }; then
+      echo "apod: vnc: --port takes a port from 1024 to 65535, not $port" >&2; exit 2
+    fi
+    if [ -z "$port" ] && [ -n "${APOD_VNC_PORT:-}" ] && { ! [[ $APOD_VNC_PORT =~ ^[0-9]+$ ]] || [ "$APOD_VNC_PORT" -lt 1024 ] || [ "$APOD_VNC_PORT" -gt 65535 ]; }; then
+      echo "apod: vnc: APOD_VNC_PORT takes a port from 1024 to 65535, not $APOD_VNC_PORT" >&2; exit 2
+    fi
     rows=() hits=()
     while IFS=$'\x1f' read -r b s p; do
       [ -n "$b" ] && [ -S "$ddir/$b.sock" ] && rows+=("$b"$'\x1f'"$s"$'\x1f'"$p")
@@ -205,8 +225,13 @@ case ${1:-} in
       exit 2
     fi
     IFS=$'\x1f' read -r b s p <<< "${hits[0]}"
-    command -v "$viewer" >/dev/null || { echo "apod: vnc: no $viewer here (TigerVNC's; or set APOD_VNC_VIEWER to a viewer that takes a unix socket's path): the socket is $ddir/$b.sock" >&2; exit 1; }
-    exec "$viewer" "$ddir/$b.sock" ;;
+    sock=$ddir/$b.sock
+    if [ -z "$bridge" ]; then
+      command -v "$viewer" >/dev/null && exec "$viewer" "$sock"
+      echo "apod: vnc: no $viewer here: install TigerVNC's (dnf install tigervnc; apt install tigervnc-viewer), or set APOD_VNC_VIEWER to a viewer that takes a unix socket's path. Meanwhile, a bridge for a viewer that takes host:port (GNOME Connections, Remmina...):" >&2
+    fi
+    need_python
+    exec python3 "$apoddir/broker/vncbridge.py" "$sock" "${port:-${APOD_VNC_PORT:-5901}}" "$([ -n "$port" ] && echo exact || echo next)" ;;
   presets)
     # Each preset (presets/NAME.toml in the config folder): what it sets, and its description.
     need_python
@@ -1529,6 +1554,9 @@ seltype=; [ "$(head -n1 "$selmark" 2>/dev/null)" = apod ] && seltype=apod
 if [ -f "$selmark" ] && [ -z "$seltype" ] && { [ -n "$bsid" ] || [ -n "$sshkey" ]; }; then
   echo "apod: the SELinux module is an old version, which breaks these pods: run apod selinux install again (running this pod without labelling)" >&2
 fi
+if [ -n "$seltype" ] && [ "$(sed -n 2p "$selmark")" != "$(sha256sum < "$apoddir/selinux/apod.cil" | cut -d' ' -f1)" ]; then
+  echo "apod: the SELinux module loaded is older than this apod's (a pod can't read the host's Nix store with it): apod selinux install updates it" >&2
+fi
 if [ -n "$seltype" ]; then sockopts=(); else sockopts=(--security-opt label=disable); fi
 if { [ -n "$bsid" ] || [ -n "$sshkey" ]; } && [ -z "$seltype" ]; then
   for i in "${!mounts[@]}"; do
@@ -1536,7 +1564,11 @@ if { [ -n "$bsid" ] || [ -n "$sshkey" ]; } && [ -z "$seltype" ]; then
     m=${m%:z}; m=${m/%,z/}; mounts[i]=$m
   done
 fi
-run=(podman run --rm "${tty[@]}" --userns=keep-id
+# --init: a small init (podman's catatonit) is the pod's PID 1 and reaps what's orphaned there.
+# Without it the agent is PID 1, and never reaps: background processes that outlive their parent
+# (test daemons, ssh-agents, git) stay as zombies, until a long session hits the pod's pids limit
+# (2048) and nothing more can start.
+run=(podman run --rm --init "${tty[@]}" --userns=keep-id
   --name "apod-$profile-$(basename "$proj")-$$"
   --hostname "apod-$profile"
   "${ghsecret[@]}"

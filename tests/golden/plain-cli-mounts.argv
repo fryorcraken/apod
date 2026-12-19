@@ -1,5 +1,6 @@
 run
 --rm
+--init
 -i
 --userns=keep-id
 --name

@@ -50,17 +50,17 @@ edit the file afterwards for the rest.
 
 Everything the broker does for a pod is an extension. These ship with apod:
 
-| Extension   | In the pod                                                                           | Set up with                                                             |
-| ----------- | ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------- |
-| `gh`        | `gh` is a shim; the broker runs the real `gh` as the host account the profile names. | `[gh] user`: [GitHub](#github)                                          |
-| `github`    | git's github.com remotes go through the broker, with that account's token.           | `[gh] user`                                                             |
-| `rad`       | `rad://` remotes go through the broker, which pushes as the host's Radicle identity. | `[rad] autodetect` or `enabled`: [Radicle](#radicle)                    |
-| `git-sign`  | git signs commits and tags with a key the broker holds.                              | `[git-sign] key`: [Signing commits](#signing-commits)                   |
-| `ssh`       | `ssh HOST` logs in with the broker's agent, to the hosts in scope, through the host. | an `[ssh]` key, and hosts in scope: [SSH](#ssh)                         |
-| `notify`    | `apod-notify TEXT` sends you a desktop notification.                                 | `[notify] enabled`: [Notifications](#notifications)                     |
-| `gh-api`    | `https://api.github.com` goes through the broker (Claude Code's PR status).          | `[gh-api] enabled`: [GitHub API from the pod](#github-api-from-the-pod) |
-| `clipboard` | Ctrl+V pastes images from the host's clipboard (never its text).                     | `[clipboard] enabled`: [Pasting images](#pasting-images)                |
-| `nix`       | `nix` is the host's: its store, read-only, and its daemon, as an untrusted Nix user. | `[nix] enabled`, and `nix:store` in `allow`: [Nix](#nix)                |
+| Extension   | In the pod                                                                           | Set up with                                                                    |
+| ----------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
+| `gh`        | `gh` is a shim; the broker runs the real `gh` as the host account the profile names. | `[gh] user`: [GitHub](#github)                                                 |
+| `github`    | git's github.com remotes go through the broker, with that account's token.           | `[gh] user`                                                                    |
+| `rad`       | `rad://` remotes go through the broker, which pushes as the host's Radicle identity. | `[rad] autodetect` or `enabled`: [Radicle](#radicle)                           |
+| `git-sign`  | git signs commits and tags with a key the broker holds.                              | `[git-sign] key`: [Signing commits](#signing-commits)                          |
+| `ssh`       | `ssh HOST` logs in with the broker's agent, to the hosts in scope, through the host. | an `[ssh]` key, and hosts in scope: [SSH](#ssh)                                |
+| `notify`    | `apod-notify TEXT` sends you a desktop notification.                                 | `[notify] enabled`: [Notifications](#notifications)                            |
+| `gh-api`    | `https://api.github.com` goes through the broker (Claude Code's PR status).          | `[gh-api] enabled`: [GitHub API from the pod](#github-api-from-the-pod)        |
+| `clipboard` | Ctrl+V pastes images from the host's clipboard (never its text).                     | `[clipboard] enabled`: [Pasting images](#pasting-images)                       |
+| `nix`       | `nix` is the host's: its store, read-only, and its daemon, as an untrusted Nix user. | `[nix] enabled`, and `nix:store` in `allow`: [Nix](#nix)                       |
 | `display`   | A Wayland display of the pod's own, which you watch and use with `apod vnc`.         | `[display] enabled`, and sway and wayvnc in the image: [A display](#a-display) |
 
 **Loaded, then on per pod.** The broker loads every extension when it starts: each one
@@ -601,6 +601,23 @@ wl-paste --type image/png > /tmp/p.png && file /tmp/p.png
 
 ## Nix
 
+A pod can use Nix in two ways:
+
+- **Its own Nix**, in the image, with its own store. Nothing on the host, and any host will do
+  (one without Nix too). Each profile's pods build and download everything again, into a store
+  of their own: keep it between runs with a volume, or it goes with the pod.
+
+  ```toml
+  # a profile's profile.toml; the image installs Nix single-user, its /nix owned by agent
+  [pod]
+  volumes = { "apod-work-nix" = "/nix" }   # podman fills it from the image's /nix at first use
+  ```
+
+- **The host's Nix**, through the `nix` extension (below): one store for the host and every pod.
+  What a pod builds or downloads, your shell and the other pods reuse, and the other way round,
+  so it saves the space and the time of a store per profile. It needs a multi-user Nix on the
+  host ([setting up the host](#setting-up-the-host-for-nix)).
+
 The `nix` extension gives the pod the host's Nix: its store, read-only, and its daemon, through
 the broker. The pod builds with the Nix you have, reuses what you've built, and what it builds is
 in your store, at the same path. It's off unless you turn it on:
@@ -648,11 +665,36 @@ daemon's socket: to the daemon, the pod is you (`--userns=keep-id`), and if you'
   project is at the same path. One in the pod's home isn't (`/home/agent` isn't on the host), so
   what it points to can be collected.
 
-**On the host** it needs a multi-user Nix (a daemon: `/nix/var/nix/daemon-socket/socket`), and a
-broker that finds `nix` (on its `PATH`, or `/nix/var/nix/profiles/default/bin/nix`): the
-extension stays off, with a warning at launch, without either. The pod can't turn on a flake's
-own binary caches (`nixConfig`): an untrusted user can't. Trust them in the daemon's config,
-such as Logos Basecamp's:
+<a id="setting-up-the-host-for-nix"></a>**Setting up the host.** The extension needs:
+
+- **A multi-user Nix:** a daemon, running as root, with its socket at
+  `/nix/var/nix/daemon-socket/socket`, and a store that belongs to root. To tell which you have:
+
+  ```sh
+  stat -c %U /nix/store                     # root: multi-user; your name: single-user
+  ls -l /nix/var/nix/daemon-socket/socket   # there: the daemon is running
+  ```
+
+  A **single-user** Nix (the store is yours, no daemon) can't be shared with a pod: its builds
+  would run as you, on the host, outside the pod, where a derivation the agent wrote could do
+  anything you can. Use the pod's own Nix (above), or move to a multi-user one: back up what you
+  need (`nix profile list`), remove the single-user install (`sudo rm -rf /nix`, then
+  `~/.nix-profile`, `~/.nix-defexpr`, `~/.nix-channels`, `~/.local/state/nix`, `~/.cache/nix`,
+  and the lines that source `nix.sh` in your shell's startup files), and install multi-user. On
+  Fedora, with SELinux enforcing, the Determinate Systems installer sets up its SELinux policy:
+  `curl -fsSL https://install.determinate.systems/nix | sh -s -- install`. A multi-user Nix whose
+  daemon is stopped: `sudo systemctl enable --now nix-daemon.socket`.
+- **A `nix` in the store:** the broker mounts it in the pod, and only one from the store has its
+  libraries there too. It takes the first on its `PATH` that resolves into `/nix/store`, then the
+  default profile's (`/nix/var/nix/profiles/default/bin/nix`) and yours (`~/.nix-profile`). A
+  distribution's package (Fedora's `nix`, in `/usr/bin`) isn't one; with only that, install a nix
+  in the store too (`nix profile install nixpkgs#nix`).
+- **A daemon that takes `--force-untrusted` and `--process-ops`:** `nix daemon --help | grep -E
+  'force-untrusted|process-ops'` lists both.
+
+Without the first two, the extension stays off, with a warning at launch that says which. The
+pod can't turn on a flake's own binary caches (`nixConfig`): an untrusted user can't. Trust them
+in the daemon's config, such as Logos Basecamp's:
 
 ```
 # /etc/nix/nix.conf (or nix.custom.conf, depending on the installer); then restart the daemon
@@ -663,14 +705,19 @@ extra-trusted-public-keys = public:l4HrXgL4nw246+LBh2SOJyhz64BoGegOYLheT/iIAPU=
 **To check on your host.** These depend on your Nix and SELinux, and haven't been tried on every
 setup:
 
-- **Your Nix's version** takes `--force-untrusted` (behind the experimental feature
-  `daemon-trust-override`, which the broker turns on) and `--process-ops`. An older one fails to
-  start, and the pod gets nothing. `nix daemon --help` on the host lists them.
+- **Your Nix's version** takes `--force-untrusted` and `--process-ops` (behind the experimental
+  features `daemon-trust-override` and `mounted-ssh-store`, which the broker turns on for that
+  command only, not in your `nix.conf`). An older one fails to start, and the pod gets nothing.
+  `nix daemon --help` on the host lists them.
 - **The pod is untrusted:** in the pod, `nix store info` (`nix store ping` before Nix 2.19) says
   `Trusted: 0`. If you're in `trusted-users`, this is what keeps the pod from being root to Nix.
-- **SELinux:** a labelled pod (after `apod selinux install`) reads and runs the store as your
-  installer labelled it, without relabelling. If `nix --version` in the pod says `Permission
-  denied`, it doesn't: run the pod unlabelled (without the module) for now.
+- **SELinux:** a labelled pod (after `apod selinux install`) gets the store as your installer
+  labelled it, never relabelled: its paths are `default_t`, which apod's module lets containers
+  read and run (see [SELinux](#selinux)). `Permission denied` on every store path in the pod means
+  the module loaded is from an older apod: `apod selinux install` again (apod says so at launch).
+  If apod doesn't say so, the store isn't `default_t`: `ls -Zd "$(realpath /nix/store)"` shows
+  its type (`/nix` a link to `/var/nix`, say, makes it `var_t`), which the module doesn't cover:
+  run the pod unlabelled (without the module).
 - **Locked inputs** already in your store are reused, not downloaded again.
 - **`git` inputs** go through the broker's git forwarder only if your Nix fetches them with the
   `git` command (newer ones use libgit2, which doesn't read the forwarder's config: those go over
@@ -698,6 +745,10 @@ desktop, and its windows never reach it. It's off unless you turn it on:
 enabled = true
 # size = "1600x1000"   # the display's size, in pixels
 ```
+
+**On the host** you need a VNC viewer. `apod vnc` runs TigerVNC's `vncviewer` (`sudo dnf install
+tigervnc`, `sudo apt install tigervnc-viewer`), which opens the broker's socket directly. A viewer
+that only takes `host:port` (GNOME Connections, Remmina) works through `apod vnc`'s bridge, below.
 
 **The image** needs a compositor, a VNC server and fonts, which the base `apod` image doesn't
 have. Build on it:
@@ -735,10 +786,22 @@ apod vnc ~/src/app  # the pod in that folder
 apod vnc 3f2a       # the pod whose session starts so (apod ps)
 ```
 
-It runs `vncviewer` (TigerVNC's: `dnf install tigervnc`, `apt install tigervnc-viewer`) on the
-broker's socket for that pod; `APOD_VNC_VIEWER` names another viewer, one that takes a unix
-socket's path. You can open and close the viewer as often as you like: the display, and what's
-on it, stays as long as the pod.
+It runs `vncviewer` on the broker's socket for that pod; `APOD_VNC_VIEWER` names another viewer,
+one that takes a unix socket's path. You can open and close the viewer as often as you like: the
+display, and what's on it, stays as long as the pod.
+
+**A viewer that takes `host:port`** (GNOME Connections, Remmina): `apod vnc --port` (or `--port
+N`), or `apod vnc` when there's no `vncviewer`, starts a bridge instead. It listens on
+`127.0.0.1:5901` (`APOD_VNC_PORT` for another; without `--port N`, the next free one when that's
+taken), prints the URL to open, `vnc://127.0.0.1:5901`, and relays to the broker's socket until
+Ctrl-C:
+
+```sh
+apod vnc --port      # apod: vnc: open vnc://127.0.0.1:5901 in your viewer ...
+```
+
+While it runs, any user of the machine can connect to that port, without a password: the
+broker's socket is yours alone, the port isn't. Stop it when you're done.
 
 **How it's kept apart.** The pod is a VNC server, and you connect to it: it never connects to
 your desktop. The viewer doesn't open the pod's `vnc.sock` (the pod's folder is the pod's: it
@@ -1252,6 +1315,12 @@ profiles' leftovers in `~/.agent-pod.migrated`). Point `apod` at the new version
 
 ## Mounts, network and images
 
+**PID 1.** Pods run with `podman run --init`: podman's small init (catatonit) is the pod's
+first process, and it reaps processes orphaned in the pod. Without it the agent would be PID 1,
+which never reaps them: every background process that outlives its parent (a test's daemon, an
+ssh-agent, git) would stay a zombie, and a long session would fill the pod's process limit
+(2048) until nothing more could start. A pod started by an older apod has no init: restart it.
+
 **Mounts.** Only the project folder is mounted (read-write), plus the profile's home and
 `[pod] ro` and `rw` paths, your `~/.claude/CLAUDE.md` and `~/.claude/skills` read-only, the session's
 [work log](#work-logs) (`/run/apod-worklog`, read-write) and, with the broker, its folder
@@ -1480,9 +1549,9 @@ exception: SELinux stops a container from connecting to a socket of one of your 
 by default these pods run with labelling off (`label=disable`, and their mounts aren't
 relabelled).
 
-`apod selinux install` lets them keep it. It loads a one-rule policy module,
+`apod selinux install` lets them keep it. It loads a small policy module,
 [`selinux/apod.cil`](../selinux/apod.cil), with sudo: containers (`container_t`) may connect to
-unix sockets of unconfined processes. These pods then run as ordinary containers with relabelled
+unix sockets of unconfined processes (and read the Nix store, below). These pods then run as ordinary containers with relabelled
 mounts, and the broker and per-run ssh-agents run at the plain `s0` level. That's what limits the
 rule to apod's sockets: a container can only reach a socket file mounted into it and relabelled
 (apod does that for its own sockets only), served by a process at a level its categories
@@ -1493,6 +1562,21 @@ apod selinux install       # sudo semodule -i ...; records it in ~/.local/state/
 apod broker restart        # the broker now runs at s0
 apod selinux status        # or remove, to go back to label=disable
 ```
+
+**The Nix store.** The [Nix](#nix) extension mounts your `/nix/store` read-only, without
+relabelling it (that would relabel every store path on the host). Its paths are `default_t`, the
+type of a path no file-context rule names (new ones take `/nix/store`'s), which containers may
+not read. The module's other rules let `container_t` read, map and run `default_t` files, and
+nothing more: no write, create, rename or relabel. A container still reaches only what's mounted
+into it, and the store is readable by every user of the host by design. They apply to any
+`default_t` path, though: `sudo find / -xdev -context '*:default_t:*' -prune` lists yours on
+the root filesystem (on a typical host, `/nix` alone); `-xdev` stays on one filesystem, so run it
+again for each other one (`findmnt -t ext4,xfs,btrfs` lists them; a btrfs subvolume such as
+`/home` counts as another). Giving the store a type of its own instead would mean relabelling all
+of it, and could take the daemon's `bin_t` (from the Determinate installer's policy) with it.
+
+apod records the module's checksum when it loads it: a launch, and `apod selinux status`, say
+when the module loaded is older than this apod's (`apod selinux install` again).
 
 If a pod can't reach the broker after this, SELinux has denied something the module doesn't
 allow yet: `sudo ausearch -m avc -ts recent` shows what, and `apod selinux remove` goes back to

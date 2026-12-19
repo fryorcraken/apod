@@ -25,9 +25,9 @@ Nix treats as root.
 
 Action: nix:store; no target, and in no level: the profile's allow. Needs a multi-user Nix (the
 daemon's socket, /nix/var/nix/daemon-socket/socket) whose daemon takes --force-untrusted
-(experimental feature daemon-trust-override) and --process-ops."""
+(experimental feature daemon-trust-override) and --process-ops (mounted-ssh-store): the broker turns
+both features on for that command only."""
 import os
-import shutil
 import socket
 import socketserver
 import ssl
@@ -68,14 +68,35 @@ def daemon_socket():
     return os.environ.get("NIX_DAEMON_SOCKET_PATH") or "/nix/var/nix/daemon-socket/socket"
 
 
+PROFILES = ("/nix/var/nix/profiles/default/bin/nix", "/run/current-system/sw/bin/nix", "~/.nix-profile/bin/nix")
+
+
+def nix_candidates():
+    """Every nix the broker could use, in order: each on its PATH, then the usual profiles."""
+    found = [os.path.join(d, "nix") for d in os.environ.get("PATH", "").split(os.pathsep) if d]
+    return [p for p in dict.fromkeys(found + [os.path.expanduser(p) for p in PROFILES])
+            if os.path.isfile(p) and os.access(p, os.X_OK)]
+
+
 def host_nix():
-    """The host's nix, resolved to its path in the store; None when there's none there."""
-    found = shutil.which("nix") or next((p for p in ("/nix/var/nix/profiles/default/bin/nix",
-                                                       "/run/current-system/sw/bin/nix") if os.path.exists(p)), None)
-    if not found:
-        return None
-    real = os.path.realpath(found)
-    return real if real.startswith(store_real() + "/") and os.access(real, os.X_OK) else None
+    """The host's nix, resolved to its path in the store: the first that is (a distribution's
+    nix, /usr/bin/nix, can come first on the PATH and isn't: its libraries are the host's, not
+    the store's, and wouldn't be in the pod). None when there's none there."""
+    store = store_real() + "/"
+    for p in nix_candidates():
+        real = os.path.realpath(p)
+        if real.startswith(store) and os.access(real, os.X_OK):
+            return real
+    return None
+
+
+def single_user():
+    """Whether the host's Nix is single-user: the store belongs to the broker's user (a
+    multi-user store is root's)."""
+    try:
+        return os.stat(store_real()).st_uid == os.getuid() != 0
+    except OSError:
+        return False
 
 
 def system_cas():
@@ -106,8 +127,12 @@ _procs = {}  # session id -> the daemon processes of its open connections
 _procs_lock = threading.Lock()
 
 
+# --force-untrusted is behind the experimental feature daemon-trust-override, and --process-ops
+# behind mounted-ssh-store (the flag was made for that store type): Nix 2.35 refuses the flag
+# without it. Turning it on here only lets the flag through, for this process: the client opens no
+# store of its own (the daemon's is NIX_REMOTE), and its trust is --force-untrusted's alone.
 def daemon_cmd(nix):
-    return [nix, "--extra-experimental-features", "nix-command daemon-trust-override",
+    return [nix, "--extra-experimental-features", "nix-command daemon-trust-override mounted-ssh-store",
             "daemon", "--stdio", "--force-untrusted", "--process-ops"]
 
 
@@ -199,13 +224,21 @@ class NixProvider(Provider):
         if cfg.get("enabled") is not True:
             return False
         store, nix = store_dir(), host_nix()
+        setup = "see apod's guide, Nix, Setting up the host"
         if not os.path.isdir(store) or not nix:
-            out["warnings"].append(f"[nix] is on, but the host has no nix in {store} that the broker can find "
-                                   f"(on its PATH, or the default profile's): nix is off for this pod")
+            others = nix_candidates()
+            why = (f"the host's nix ({others[0]}) isn't from {store} (a distribution's package?): the pod needs "
+                   f"one that is, with its libraries" if others and os.path.isdir(store)
+                   else f"the host has no nix in {store} that the broker can find (on its PATH, or a profile's)")
+            out["warnings"].append(f"[nix] is on, but {why}; nix is off for this pod ({setup})")
             return False
         if not os.path.exists(daemon_socket()):
-            out["warnings"].append(f"[nix] is on, but the host's Nix daemon isn't running ({daemon_socket()} "
-                                   f"doesn't exist): pods need a multi-user Nix; nix is off for this pod")
+            why = (f"the host's Nix is single-user ({store} is yours, and there's no daemon): the pod can't use it "
+                   f"safely, as its builds would run as you on the host; pods need a multi-user Nix"
+                   if single_user() else
+                   f"the host's Nix daemon isn't running ({daemon_socket()} doesn't exist: sudo systemctl enable "
+                   f"--now nix-daemon.socket); pods need a multi-user Nix")
+            out["warnings"].append(f"[nix] is on, but {why}; nix is off for this pod ({setup})")
             return False
         sess.cfg["nix"] = {"nix": nix}
         out["mounts"].append([store_real(), store, "ro-nolabel"])  # at the path its files name

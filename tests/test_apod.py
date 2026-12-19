@@ -18,15 +18,18 @@ Run: python3 tests/test_apod.py   (RECORD=1 rewrites tests/golden/, from the apo
 temp dir; APOD_TEST_TMP=DIR puts it there instead of tmp/, when the checkout's path is too long for the legacy layout's
 unix sockets)
 """
+import hashlib
 import json
 import os
 import re
 import shutil
 import socket
 import subprocess
+import socketserver
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -481,7 +484,8 @@ class ProfileTomlTest(Launcher, unittest.TestCase):
                        "        return True\n"
                        "provider(P())\n")
         self.P.selinux.parent.mkdir(parents=True, exist_ok=True)
-        self.P.selinux.write_text("apod\n")
+        modsum = hashlib.sha256((HERE / "selinux/apod.cil").read_bytes()).hexdigest()
+        self.P.selinux.write_text(f"apod\n{modsum}\n")
         stop = lambda: subprocess.run([sys.executable, HERE / "apod-broker", "stop"], env=self.env, capture_output=True)
         self.addCleanup(stop)
         self.addCleanup(self.P.selinux.unlink)
@@ -492,10 +496,18 @@ class ProfileTomlTest(Launcher, unittest.TestCase):
                 if s.connect_ex(str(self.P.admin_sock)) != 0:
                     break
             time.sleep(0.05)
-        argv, _ = self.launch("brk")
+        argv, err = self.launch("brk")
         self.assertIn("@TMP@/mounts/store:@TMP@/mounts/store:ro", argv)
         self.assertIn("@REPO@/broker/pod-shim:/usr/local/bin/gh:ro,z", argv)
         self.assertNotIn("label=disable", argv)
+        self.assertNotIn("SELinux module", err)
+        # A module loaded from an older apod (its marker has no checksum, or another one): the pod
+        # keeps labelling, and the user hears the store needs the new one.
+        self.P.selinux.write_text("apod\n")
+        argv, err = self.launch("brk")
+        self.assertNotIn("label=disable", argv)
+        self.assertIn("the SELinux module loaded is older than this apod's", err)
+        self.assertIn("apod selinux install updates it", err)
 
     def test_no_warning_without_old_files(self):
         _, err = self.launch("plain")
@@ -1174,10 +1186,12 @@ class PresetTest(Launcher, unittest.TestCase):
         for text, msg in (
                 ('[pod]\nconnectors = ["gdoc"]\n', "[pod] connectors: a preset has none, since connectors act as the "
                                                     "profile's own Claude and Google logins"),
-                ('allow = ["gh:issue edit"]\n', "a preset has description, scope and [pod] only, not allow"),
-                ('broker = false\n', "a preset has description, scope and [pod] only, not broker"),
-                ('[gh]\nuser = "x"\n', "a preset has description, scope and [pod] only, not gh"),
-                ('[git]\nname = "x"\n', "a preset has description, scope and [pod] only, not git"),
+                ('allow = ["gh:issue edit"]\n', "allow = ... can't be in a preset (a preset holds description, scope and [pod] only). Move it to the profile's file, "),
+                ('broker = false\n', "broker = ... can't be in a preset"),
+                ('[gh]\nuser = "x"\n', "[gh] can't be in a preset"),
+                ('[git]\nname = "x"\n', "[git] can't be in a preset"),
+                ('[nix]\nenabled = true\n', "[nix] can't be in a preset"),
+                ('nix = 1\n', "nix = ...: a preset holds description, scope and [pod] only"),
                 ('role = "pm"\n', "a preset has no role: give its scope entries levels instead"),
                 ('scope = "gh:acme/*"\n', "scope is a list of strings"),
                 ('[pod]\ndescription = "x"\n', "[pod] has description = ...: move it above [pod]"),
@@ -1349,6 +1363,38 @@ class RebuildTest(Launcher, unittest.TestCase):
         self.assertEqual(built, [])
 
 
+class SelinuxTest(Launcher, unittest.TestCase):
+    """apod selinux install records the module's checksum; status says when the module loaded is
+    older than this apod's (it lacks the rules for the Nix store)."""
+    LAYOUT = "xdg"
+
+    @classmethod
+    def make_profiles(cls):
+        for name, body in (("selinuxenabled", "exit 0"), ("getenforce", "echo Enforcing"),
+                           ("sudo", f'echo "$*" >> {cls.tmp}/sudo')):
+            (cls.bin / name).write_text(f"#!/bin/sh\n{body}\n")
+            (cls.bin / name).chmod(0o755)
+
+    def selinux(self, *args):
+        r = subprocess.run([APOD, "selinux", *args], env=self.env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout + r.stderr
+
+    def test_install_then_status(self):
+        self.addCleanup(lambda: self.P.selinux.unlink(missing_ok=True))
+        self.P.selinux.parent.mkdir(parents=True, exist_ok=True)
+        self.P.selinux.write_text("apod\n")  # loaded by an older apod
+        self.assertIn("older than this apod's", self.selinux("status"))
+        out = self.selinux("install")
+        self.assertIn(f"semodule -i {HERE}/selinux/apod.cil", (self.tmp / "sudo").read_text())
+        modsum = hashlib.sha256((HERE / "selinux/apod.cil").read_bytes()).hexdigest()
+        self.assertEqual(self.P.selinux.read_text(), f"apod\n{modsum}\n")
+        out = self.selinux("status")
+        self.assertIn("keep SELinux labelling (module apod)", out)
+        self.assertNotIn("older", out)
+
+
 class VncTest(Launcher, unittest.TestCase):
     """apod vnc: a viewer on the broker's socket for a running pod's display (display/<broker
     session>.sock in the runtime folder), the pod picked by folder or session, or the only one."""
@@ -1393,11 +1439,122 @@ class VncTest(Launcher, unittest.TestCase):
         self.assertIn("no pod with a display matches cccc", r.stderr)
         r, _ = self.vnc(pods=[c], expect=1)
         self.assertIn("no running pod has a display", r.stderr)
+        r, _ = self.vnc("--nope", pods=[a], expect=2)
+        self.assertIn("unknown option --nope", r.stderr)
+        r, _ = self.vnc("--port", "80", pods=[a], expect=2)
+        self.assertIn("from 1024 to 65535", r.stderr)
         # A pod without a session (-a bash): found by its folder all the same.
         d = ("b2", "", str(self.m / "ro1"))
         self.assertEqual(self.vnc(pods=[a, d], cwd=self.m / "ro1")[1], str(self.ddir / "b2.sock"))
         r, _ = self.vnc(pods=[a, d], expect=2)
         self.assertIn(f"            {self.m / 'ro1'}", r.stderr)  # an empty session column, the folder in its own
+
+
+class VncBridgeTest(Launcher, unittest.TestCase):
+    """apod vnc --port, and apod vnc without a viewer: a bridge from 127.0.0.1 to the broker's
+    socket for the pod's display, with the vnc:// URL to open."""
+    LAYOUT = "xdg"
+
+    @classmethod
+    def make_profiles(cls):
+        ddir = cls.P.runtime / "display"
+        ddir.mkdir(parents=True)
+        # The broker's socket for the pod: says hello, then echoes.
+        class Echo(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.sendall(b"RFB 003.008\n")
+                while d := self.request.recv(65536):
+                    self.request.sendall(d)
+        cls.srv = socketserver.ThreadingUnixStreamServer(str(ddir / "b1.sock"), Echo)
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.addClassCleanup(cls.srv.server_close)
+        cls.addClassCleanup(cls.srv.shutdown)
+
+    def bridge(self, *args, viewer="fake-viewer-not-there"):
+        ps = json.dumps([{"Labels": {"apod.broker": "b1", "apod.session": "aaaa1111", "apod.project": str(self.proj)}}])
+        p = subprocess.Popen([APOD, "vnc", *args], env={**self.env, "STUB_PS": ps, "APOD_VNC_VIEWER": viewer},
+                             cwd=self.proj, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.terminate)
+        lines = []
+        while "vnc://" not in "".join(lines):
+            line = p.stderr.readline()
+            self.assertTrue(line, "".join(lines))
+            lines.append(line)
+        port = int(re.search(r"vnc://127\.0\.0\.1:(\d+)", lines[-1]).group(1))
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as c:
+            c.sendall(b"hi")
+            c.shutdown(socket.SHUT_WR)
+            got = b""
+            while d := c.recv(65536):
+                got += d
+        self.assertEqual(got, b"RFB 003.008\nhi")
+        return "".join(lines), port
+
+    def free_port(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    def test_at_most_eight_viewers(self):
+        """Any local user can reach the port: at most 8 connections at once, the rest refused, and
+        the bridge goes on serving."""
+        ps = json.dumps([{"Labels": {"apod.broker": "b1", "apod.session": "aaaa1111", "apod.project": str(self.proj)}}])
+        port = self.free_port()
+        p = subprocess.Popen([APOD, "vnc", "--port", str(port)], env={**self.env, "STUB_PS": ps}, cwd=self.proj,
+                             stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.terminate)
+        while "vnc://" not in p.stderr.readline():
+            pass
+        held = []
+        for _ in range(8):
+            c = socket.create_connection(("127.0.0.1", port), timeout=10)
+            self.assertEqual(c.recv(12), b"RFB 003.008\n")
+            held.append(c)
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as c:
+            self.assertEqual(c.recv(64), b"")  # closed at once
+        self.assertIn("refused a viewer: 8 already connected", p.stderr.readline())
+        held.pop().close()
+        time.sleep(0.3)
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as c:
+            self.assertEqual(c.recv(12), b"RFB 003.008\n")  # a slot again
+        for c in held:
+            c.close()
+
+    def test_bad_default_port(self):
+        ps = json.dumps([{"Labels": {"apod.broker": "b1", "apod.session": "aaaa1111", "apod.project": str(self.proj)}}])
+        for bad in ("70000", "abc", "80"):
+            r = subprocess.run([APOD, "vnc", "--port"], env={**self.env, "STUB_PS": ps, "APOD_VNC_PORT": bad},
+                               cwd=self.proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn(f"APOD_VNC_PORT takes a port from 1024 to 65535, not {bad}", r.stderr)
+
+    def test_without_a_viewer(self):
+        out, _ = self.bridge()
+        self.assertIn("no fake-viewer-not-there here: install TigerVNC's", out)
+        self.assertIn("Any user of this machine can connect", out)
+
+    def test_port(self):
+        port = self.free_port()
+        out, got = self.bridge("--port", str(port), viewer="true")  # a viewer here, but --port: the bridge
+        self.assertEqual(got, port)
+        self.assertNotIn("install TigerVNC", out)
+        with socket.create_server(("127.0.0.1", 0)) as busy:
+            n = busy.getsockname()[1]
+            # The default port (APOD_VNC_PORT) in use: the next free one.
+            self.env["APOD_VNC_PORT"] = str(n)
+            try:
+                _, got = self.bridge()
+            finally:
+                del self.env["APOD_VNC_PORT"]
+            self.assertGreater(got, n)
+            # The port asked for in use: refused.
+            ps = json.dumps([{"Labels": {"apod.broker": "b1", "apod.session": "aaaa1111", "apod.project": str(self.proj)}}])
+            r = subprocess.run([APOD, "vnc", "--port", str(n)], env={**self.env, "STUB_PS": ps}, cwd=self.proj,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn(f"can't listen on 127.0.0.1:{n}", r.stderr)
 
 
 class ResumeTest(Launcher, unittest.TestCase):

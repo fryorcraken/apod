@@ -104,7 +104,12 @@ A broker extension, `nix`:
 - **What the pod gets:**
   - the host's `/nix/store`, read-only, at `/nix/store`, **not relabelled**: an extension's mounts
     are relabelled for the pod (`:z`) today, which on the store would relabel every file in it on
-    the host. Extensions get a third mount mode, `ro-nolabel`, which apod passes as `:ro` alone;
+    the host. Extensions get a third mount mode, `ro-nolabel`, which apod passes as `:ro` alone.
+    A labelled pod (`container_t`) can't read the store's `default_t` paths, so apod's SELinux
+    module lets `container_t` read, map and run `default_t` files (not write them): the store is
+    world-readable by design, and a container reaches only what's mounted. A type of the store's
+    own was rejected: it means relabelling the whole store, and could strip the labels the
+    Determinate installer's policy gives the daemon's binary;
   - the host's `nix` on `PATH`: resolved on the host to its store path
     (`/nix/store/...-nix-2.x/bin/nix`), mounted at `/usr/local/bin/nix`, and its classic names
     that link to it (`nix-build`, `nix-shell`, `nix-store`, ...) beside it (`ro-nolabel` too: they
@@ -121,13 +126,16 @@ A broker extension, `nix`:
   - Logged once per ten minutes while it's allowed (`recently_allowed`), not once per
     connection: a build opens dozens.
   - An allowed connection is relayed to
-    `nix --extra-experimental-features 'nix-command daemon-trust-override' daemon --stdio --force-untrusted --process-ops`,
+    `nix --extra-experimental-features 'nix-command daemon-trust-override mounted-ssh-store' daemon --stdio --force-untrusted --process-ops`,
     which the broker starts on the host, as you, for that connection, with `NIX_REMOTE=daemon`
     and a short list of your environment's variables (no `NIX_CONFIG`). That process applies an
     untrusted user's rules to what the pod sends and passes on to the host's daemon what they
     allow. `--process-ops` makes sure it does: with `--stdio`, a `nix daemon` whose own store is
     a daemon may otherwise forward the bytes unread, and the host's daemon would see you, maybe
     trusted. A Nix too old for either flag fails to start, so the pod gets nothing.
+    `--process-ops` is behind the experimental feature `mounted-ssh-store` (the store type it
+    was made for); Nix 2.35 refuses it without that. The feature only lets the flag through:
+    the client opens no store of its own, and its trust is `--force-untrusted`'s alone.
   - Ended with the session: the broker kills the session's daemon processes.
 - **Garbage collection:**
   - A `result` link in the project is a root on the host too, since the project is at the same

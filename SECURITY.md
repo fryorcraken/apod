@@ -128,11 +128,13 @@ do and leaves a record of what it did.
   yours, in its folder). The pod never connects to your compositor: it gets no clipboard, no
   screenshots, no input but what you type into the viewer while it has focus, and its windows stay
   inside the viewer's. What it does get is the viewer itself to talk to: a VNC client parsing what
-  the pod sends, as exposed as any client of a server you don't trust. With `[clipboard] enabled`,
-  the pod can ask the broker for an image on your clipboard (`clipboard:image`, checked like any
-  request) and learn whether one is there; it never gets the clipboard's text. An allowed paste
-  hands the pod whatever image is copied at that moment, a screenshot of something private
-  included.
+  the pod sends, as exposed as any client of a server you don't trust. `apod vnc --port` (or `apod
+  vnc` without a viewer) bridges a port on `127.0.0.1` to that socket while it runs, without a
+  password: any user of the machine can watch and use the pod's display meanwhile. With
+  `[clipboard] enabled`, the pod can ask the broker for an image on your clipboard
+  (`clipboard:image`, checked like any request) and learn whether one is there; it never gets the
+  clipboard's text. An allowed paste hands the pod whatever image is copied at that moment, a
+  screenshot of something private included.
 - **Profiles are separate:** each has its own home, so its own Claude login, history and
   settings. One profile's pod can't read another's, but for the transcripts you mount in it. A
   profile's transcripts hold what its sessions saw (the files they read, their commands' output,
@@ -332,11 +334,14 @@ The broker turns each request into actions and targets, and checks them before a
   search across GitHub returns titles and numbers from every repository the account can read.
 - **SELinux is off for broker pods unless you install apod's module.** By default they run with
   `label=disable`, because SELinux stops a container from connecting to the broker's socket; the
-  same goes for pods with an `[ssh-agent]` key. `apod selinux install` loads a one-rule module that lets
-  containers connect to sockets of unconfined processes, limited in practice to sockets mounted
-  into a pod and served at level `s0` (the broker, per-run ssh-agents), so these pods keep SELinux
-  labelling as ordinary containers. Other pods always
-  keep it.
+  same goes for pods with an `[ssh-agent]` key. `apod selinux install` loads a small module that
+  lets containers connect to sockets of unconfined processes, limited in practice to sockets
+  mounted into a pod and served at level `s0` (the broker, per-run ssh-agents), so these pods keep
+  SELinux labelling as ordinary containers. Other pods always keep it. The module also lets every
+  container read and run (not write) `default_t` files, for the host's Nix store, which the `nix`
+  extension mounts without relabelling: on a typical host that's `/nix` alone, which every local
+  user can read anyway, but it covers any path no file-context rule names, for any container that
+  has it mounted (or escapes).
 - **Denial of service.** There is no rate limit: a pod can flood you with approval requests or
   notifications. Deny them, and stop the pod.
 - **Bugs in the broker.** The broker parses untrusted input from pods: HTTP, git pkt-lines,
