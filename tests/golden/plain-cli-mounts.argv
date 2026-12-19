@@ -42,6 +42,7 @@ apod.worklog=@TMP@/apod/worklog/00000000-0000-4000-8000-000000000001
 other-img
 bash
 -lc
+( trap "" TSTP TTIN TTOU; while sleep 1; do s=$(< /proc/$$/stat) || exit 0; s=${s##*) }; [ "${s%% *}" != T ] || kill -CONT $$; done ) </dev/null >/dev/null 2>&1 &
 gh auth setup-git >/dev/null 2>&1 || true; exec "$@"
 _
 claude

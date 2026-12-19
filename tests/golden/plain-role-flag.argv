@@ -46,6 +46,7 @@ apod.broker=000000000000
 myimage
 bash
 -lc
+( trap "" TSTP TTIN TTOU; while sleep 1; do s=$(< /proc/$$/stat) || exit 0; s=${s##*) }; [ "${s%% *}" != T ] || kill -CONT $$; done ) </dev/null >/dev/null 2>&1 &
 u=$(apod-git-forward) || { echo "apod: the git forwarder did not start; git cannot reach the broker" >&2; exec "$@"; }
 for ((i = 0; i < ${GIT_CONFIG_COUNT:-0}; i++)); do k=GIT_CONFIG_KEY_$i; v=${!k}; [[ $v == *"{forward}"* ]] && export "$k=${v//"{forward}"/$u}"; done
 exec "$@"

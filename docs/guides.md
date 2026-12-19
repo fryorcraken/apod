@@ -1321,6 +1321,12 @@ which never reaps them: every background process that outlives its parent (a tes
 ssh-agent, git) would stay a zombie, and a long session would fill the pod's process limit
 (2048) until nothing more could start. A pod started by an older apod has no init: restart it.
 
+**Ctrl+Z.** No shell runs above the agent in the pod, so nothing could `fg` it after Ctrl+Z
+suspends it (Claude Code: "Run `fg` to bring it back"): the terminal would be stuck. The pod's
+start script leaves a small watcher behind, which resumes the agent within a second of it
+stopping: Ctrl+Z does nothing lasting. A pod started by an older apod doesn't have it: from
+another terminal, `podman exec POD kill -CONT 2` (`podman ps` names the pod) brings it back.
+
 **Mounts.** Only the project folder is mounted (read-write), plus the profile's home and
 `[pod] ro` and `rw` paths, your `~/.claude/CLAUDE.md` and `~/.claude/skills` read-only, the session's
 [work log](#work-logs) (`/run/apod-worklog`, read-write) and, with the broker, its folder
