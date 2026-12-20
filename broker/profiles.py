@@ -376,14 +376,23 @@ def check_mount(mode, path, where, lay=None):
                                    f"leads to. Mount where it leads instead, if that's what you mean")
     readable = [real(str(x)) for x in lay.readable]
     homes = [real(str(x)) for x in lay.transcripts_in]
-    secret = next((s for s in map(real, map(str, lay.secret)) if inside(p, s) or inside(s, p)), None)
+    # Without regard to case: on a case-insensitive disk (macOS's, by default) config/Profiles is
+    # config/profiles, and realpath keeps the case it's given.
+    cp = p.casefold()
+    secret = next((s for s in map(real, map(str, lay.secret))
+                   if inside(cp, s.casefold()) or inside(s.casefold(), cp)), None)
     if mode == "ro" and secret and any(inside(p, x) for x in readable):
-        rel = "is" if p == secret else "is inside" if inside(p, secret) else "contains"
+        cs = secret.casefold()
+        rel = "is" if cp == cs else "is inside" if inside(cp, cs) else "contains"
         raise ProfileError(f"{where}: ro mount {path}{'' if p == expand(path) else f' ({p})'} is refused: it {rel} "
                            f"{secret}, whose files may hold secrets (the [pod.env] values of the profiles and "
                            f"presets, the profiles' Google clients). Mount what else of {os.path.dirname(secret)} "
                            f"the pod needs instead")
-    if mode == "ro" and (any(inside(p, x) for x in readable) or in_transcripts(p, homes)):
+    # apod's other folders may be in the config folder (APOD_DATA_DIR=$APOD_CONFIG_DIR/data, say):
+    # a readable folder doesn't make readable one of them that's in it, or what's in that.
+    others = [real(str(x)) for _, x in lay.guarded if x is not lay.config]
+    fine = [x for x in readable if not any(inside(o, x) and (inside(p, o) or inside(o, p)) for o in others)]
+    if mode == "ro" and (any(inside(p, x) for x in fine) or in_transcripts(p, homes)):
         return
     kept = [real(str(s)) for s in lay.secret]
     but = " (but its " + " and ".join(os.path.basename(s) + "/" for s in kept) + ")" if kept else ""

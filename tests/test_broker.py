@@ -3792,7 +3792,9 @@ class ProfileLoaderTest(unittest.TestCase):
                 self.assertIn(f"is refused: it {what}", err("rw", path, cli) or f"allowed rw {path}")
             for path, what in ((d / "c", f"contains {d}/c/profiles, whose files may hold secrets"),
                                (d / "c/profiles", f"is {d}/c/profiles,"), (pf, f"is inside {d}/c/profiles,"),
-                               (d / "c/presets/x.toml", f"is inside {d}/c/presets,")):
+                               (d / "c/presets/x.toml", f"is inside {d}/c/presets,"),
+                               # Whatever the case: on a case-insensitive disk, Profiles is profiles.
+                               (d / "c/Profiles", f"is {d}/c/profiles,"), (d / "c/PRESETS/x.toml", f"is inside {d}/c/presets,")):
                 self.assertIn(f"ro mount {path} is refused: it {what}", err("ro", path, cli) or f"allowed ro {path}")
             for path in (d / "c/roles.toml", d / "c/config.toml", d / "c/extensions", d / "c/images/Containerfile.x"):
                 self.assertIsNone(err("ro", path, cli), path)
@@ -3851,6 +3853,12 @@ class ProfileLoaderTest(unittest.TestCase):
             self.assertIsNone(err("ro", path), path)
         self.assertIn("is inside apod's data folder", err("ro", d / "dlink/profiles/work/home") or "")
         self.assertIn(f"goes through {tr}/out, a symlink in apod's data folder", err("ro", d / "dlink/profiles/work/home/.claude/projects/out") or "")
+        # The other folders in the config folder: the config folder being readable doesn't make them so.
+        env.update(APOD_DATA_DIR=str(d / "c/d"), APOD_STATE_DIR=str(d / "c/s"), APOD_RUNTIME_DIR=str(d / "c/r"))
+        for path in (d / "c/d", d / "c/d/profiles/work/home", d / "c/s/broker/grants.json", d / "c/r"):
+            self.assertIn(f"ro mount {path} is refused", err("ro", path) or f"allowed ro {path}")
+        for path in (d / "c/roles.toml", d / "c/d/worklog", d / "c/s/history.jsonl"):
+            self.assertIsNone(err("ro", path), path)
 
     def test_needs_no_broker_and_no_extensions(self):
         # The old-files reading too: nothing is started, and the user's extensions aren't run.

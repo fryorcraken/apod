@@ -47,7 +47,7 @@ def ttl_seconds(ttl):
     return sum(int(n) * TTL_UNITS[u.lower()] for n, u in re.findall(r"([0-9]+)([smhdwSMHDW])", ttl)) + \
         int(re.search(r"[0-9]*$", ttl).group() or 0)
 COMMANDS = ("new", "migrate", "resume", "history", "ps", "vnc", "profiles", "presets", "token", "google-auth", "selinux",
-            "broker", "gh")
+            "broker", "gh", "images")
 LEGACY_FOLDERS = ("broker", "broker-extensions", "worklog")  # folders in ~/.agent-pod that aren't profiles
 NOTICE = "legacy layout: apod migrate --layout"
 
@@ -197,8 +197,13 @@ class Layout:
         # profile's Claude transcripts (<profile>/home/.claude/projects in a folder of
         # transcripts_in). The config folder is, but for what's in `secret`: the profiles and
         # presets, whose [pod.env] may hold tokens, and the profiles' Google clients. (The legacy
-        # layout's folder holds the logins too: only its images, Containerfiles, are.)
-        self.readable = [self.worklog, self.history, self.log, self.images if self.legacy else self.config]
+        # layout's folder holds the logins too: only its images, Containerfiles, are, unless images/
+        # is a profile's folder, made before that name was reserved.)
+        self.readable = [self.worklog, self.history, self.log]
+        if not self.legacy:
+            self.readable.append(self.config)
+        elif not (self.images / "home").exists() and not (self.images / "profile.toml").exists():
+            self.readable.append(self.images)
         self.secret = [] if self.legacy else [self.profiles, self.presets]
         self.transcripts_in = [self.homes]
         if not self.legacy and self.legacy_root.is_dir():  # (legacy) the old apod's too, while one runs beside this one

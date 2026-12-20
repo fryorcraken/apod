@@ -1232,6 +1232,8 @@ class PresetTest(Launcher, unittest.TestCase):
         r = subprocess.run([APOD, "presets", str(self.proj)], env=self.env, capture_output=True, text=True)
         self.assertIn("usage: apod presets", r.stderr)
         self.assertIn("'presets' is an apod command or folder", paths.name_error("presets"))
+        # So is images: the legacy layout's images/, read-only mounts of which are allowed, is no profile's.
+        self.assertIn("'images' is an apod command or folder", paths.name_error("images"))
 
     def test_apod_presets_lists_them(self):
         f = self.preset("broken", '[pod]\nconnectors = ["gdoc"]\n')
