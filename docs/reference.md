@@ -17,8 +17,6 @@ Every command, file, setting and variable. For how to set things up, see the
 ```
 apod <identity> [options] [dir] [-- agent args]           run an agent in a pod, in dir (default: the current folder)
 apod new [identity]                                       create an identity, step by step (writes identities/NAME.toml)
-apod migrate [identity | --all] [--yes]                   legacy layout: old identity files to one identity.toml (the old files move to .old/)
-apod migrate --layout [identity] [--yes]                  the legacy layout (~/.agent-pod) to the new one: all of it, or one identity
 apod resume [--list|--latest|--claude] [options] [dir]   resume a stopped Claude or opencode session started in dir, options added to its own
 apod resume --done [dir]                                 mark sessions started in dir done: resume doesn't offer them again
 apod history                                             folders and identities launched, most recent first
@@ -76,11 +74,8 @@ and `--no-broker` and the broker options drop each other ([guide](guides.md#hist
 
 ## identity.toml
 
-An identity is one file, `identities/NAME.toml` in apod's [config folder](#where-apod-keeps-its-files)
-(in the legacy layout, a folder, `~/.agent-pod/NAME/`, with the file in it: `identity.toml`); this
-section calls it `identity.toml` either way. An identity's name is letters, digits, `.`, `_` and `-`,
-not an apod command or `broker`, `broker-extensions` or `worklog`, and doesn't end in
-`.google-credentials`. Put the top-level keys first: a key written
+An identity is one file, `identities/NAME.toml` in apod's [config folder](#where-apod-keeps-its-files). An identity's name is letters, digits, `.`, `_` and `-`,
+not an apod command, and doesn't end in `.google-credentials`. Put the top-level keys first: a key written
 after a `[table]` line belongs to that table (`scope` after `[gh]` would be `gh.scope`), so apod
 refuses a `role`, `scope`, `allow`, `deny` or `broker` inside a table. Unknown keys in `[pod]`,
 `[git]`, `[token]` and `[ssh-agent]` are errors too, and so are wrong types. `apod-broker identity
@@ -159,37 +154,16 @@ default_level = { gh-project = "write" }
 | `[notify] urgent`            | Arguments added for `apod-notify --urgent` (default `["-u", "critical"]`).                                                                                                                                                                                                                                                                                                                                                                                             |
 
 Extensions read their own `[NAME]` table. The names `pod`, `git`, `token` and `ssh-agent` are the identity's
-own, `keys` is `config.toml`'s only (the key lifetime), and `config.toml` in apod's config folder (`broker.toml` in the legacy layout) holds the extension tables shared by every identity (key by key within
+own, `keys` is `config.toml`'s only (the key lifetime), and `config.toml` in apod's config folder holds the extension tables shared by every identity (key by key within
 each table; an identity's own value wins; it has no `role`, `scope`, `allow`, `deny` or `broker`).
 
 Next to `NAME.toml`, `identities/NAME.google-credentials.json` is an OAuth client for google-docs-mcp, instead of
-the checkout's (`google-credentials.json` in the identity's folder in the legacy layout). The identity's home,
-`identities/NAME/home/` in the data folder (`home/` in its folder in the legacy layout), is the pod's persistent
+the checkout's. The identity's home,
+`identities/NAME/home/` in the data folder, is the pod's persistent
 `$HOME`: the agent's login, settings and history, and the Google login; every pod of the identity shares it.
 Nothing from the config folder is mounted in a pod (but the identity's Google client, read-only, with
 google-docs-mcp), so a pod can't change its own `identity.toml`. An empty `NAME.toml` is an identity with the
-broker (`broker = true` is the default); in the legacy layout, a folder with no settings file at all (a bare
-`mkdir ~/.agent-pod/me`) launches without the broker, as `broker = false` does.
-
-### The old files
-
-Identities made before `identity.toml` have their settings in several files, in their folder of the
-legacy layout. They're still read, as they always were, when there is no `identity.toml` (with a
-warning at launch); `apod migrate` writes the `identity.toml` for them and moves the files to
-`.old/`. The new layout has no old files. With both, `identity.toml` is
-used and the old files are ignored, with a warning.
-
-| File               | Now                                                                                                                 |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------- |
-| `broker.toml`      | The top-level keys and the extension tables of `identity.toml`. Without it, `broker = false`.                        |
-| `env`              | `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`: `[git]`; the rest: `[pod.env]`. |
-| `mounts`           | `[pod] ro` and `rw`: one path per line, read-only unless prefixed `rw`.                                             |
-| `image`, `network` | `[pod] image`, `[pod] network` (first line).                                                                        |
-| `volumes`          | `[pod] volumes`: `NAME /path` per line.                                                                             |
-| `connectors`       | `[pod] connectors`.                                                                                                 |
-| `github`           | `[token] identity`.                                                                                                  |
-| `ssh-key`          | `[ssh-agent] key`.                                                                                                  |
-| `ssh-confirm`      | `[ssh-agent] confirm = true`.                                                                                       |
+broker (`broker = true` is the default).
 
 ## Presets
 
@@ -243,7 +217,7 @@ as an identity's would. The pod's home is the
 identity's, so an identity's pods share its agent login and history whatever their presets, and the
 history records `-p`, so `apod resume` relaunches with the same ones (a `-p` given to `apod resume` replaces them, with a warning, so a resume with `-p` is a launch with those presets alone: the image is the given presets'). `apod presets` lists them
 with what each sets (an invalid one says why); `apod ps` shows them beside the identity
-(`work -p logos`). The legacy layout has no presets: `apod migrate --layout` first.
+(`work -p logos`).
 
 ## roles.toml
 
@@ -420,7 +394,6 @@ On the host:
 | `APOD_CONFIG_DIR`, `APOD_DATA_DIR`, `APOD_STATE_DIR`                             | apod's folders, over the XDG variables ([where apod keeps its files](#where-apod-keeps-its-files)).                                                                               |
 | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`                             | Where apod's folders go when `APOD_*_DIR` isn't set (defaults `~/.config`, `~/.local/share`, `~/.local/state`).                                                                   |
 | `APOD_RUNTIME_DIR`, `XDG_RUNTIME_DIR`                                            | apod's runtime folder (its sockets): `APOD_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/apod`, else `$TMPDIR/apod-$UID`.                                                                  |
-| `APOD_ROOT`                                                                      | The legacy layout, rooted at this folder (`~/.agent-pod` otherwise): everything in one folder.                                                                                    |
 | `APOD_IMAGE`                                                                     | The default image (default `apod`).                                                                                                                                               |
 | `APOD_VNC_VIEWER`                                                                | The viewer `apod vnc` runs, with the socket's path (default `vncviewer`).                                                                                                         |
 | `APOD_VNC_PORT`                                                                  | The port of `apod vnc`'s bridge (default `5901`; the next free one when it's taken, unless `--port N` names it).                                                                  |
@@ -452,25 +425,13 @@ apod's files are in four folders, after the XDG Base Directory specification (on
 
 `apod broker paths` (`apod-broker paths`) prints where they are (`--json` for scripts).
 
-**The legacy layout.** Installs from before this layout keep everything in one folder,
-`~/.agent-pod`: identities as folders in it (`<identity>/identity.toml`, `<identity>/home/`),
-`broker.toml` (now `config.toml`), `roles.toml`, `broker-extensions/` (now `extensions/`),
-`broker/` (with the sockets), `history.jsonl`, `worklog/`, `selinux`. apod uses it when none of
-the config, data and state folders exists and `~/.agent-pod` does, and says so at launch; `apod
-migrate --layout` moves it to the new layout ([guide](guides.md#migrating-to-the-new-layout)).
-With one of the new folders there too, apod uses the new layout, and says that `~/.agent-pod`
-isn't used. `APOD_ROOT=DIR` means the legacy
-layout rooted at `DIR`, whatever the other variables say.
-
 apod refuses a mount (`[pod] ro`/`rw`, `--ro`, `--rw`) that is, contains or is inside one of
-apod's folders (and `~/.agent-pod`, which an older apod may still read; in the legacy layout,
-`~/.agent-pod` alone) or, read-write, the apod checkout, and a read-write mount
+apod's folders or, read-write, the apod checkout, and a read-write mount
 of your home folder: they hold the identities' logins and settings and the broker's state. The
 exceptions are read-only mounts of the work logs (or one of them), `history.jsonl`, the
 broker's `log.jsonl`, the config folder (but its `identities/` and `presets/`, whose `[pod.env]`
 may hold secrets: mount what else of it the pod needs) and an identity's Claude transcripts (`identities/<identity>/home/.claude/projects`
-in the data folder, or a folder in it), for a pod that reviews them (those in `~/.agent-pod` too,
-while it's there). A path that goes through a symlink in apod's folders is refused, wherever it
+in the data folder, or a folder in it), for a pod that reviews them. A path that goes through a symlink in apod's folders is refused, wherever it
 leads: pods write there ([SECURITY.md](../SECURITY.md#the-container)).
 The project folder, mounted read-write, can't be, contain or be inside one of apod's folders
 either: launching in `~` or `~/.config` is refused. It may be the apod checkout.

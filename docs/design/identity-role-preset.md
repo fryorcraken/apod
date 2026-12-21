@@ -105,6 +105,24 @@ by the order above); the role's `default_level`; the kind's own default (a kind 
 name). A specific is more particular than a role wherever each is written; this drops the quirk
 that `--role` beat `[gh] default_level` while a configured role lost to it.
 
+### Resume is best effort
+
+`apod resume` relaunches with the arguments the session was launched with. Those name things
+(an identity, presets, a pod, a role) that may be gone by now. A name that no longer exists is not
+a reason to refuse: resume warns (`apod: identity work no longer exists: using the defaults`) and
+carries on as if it hadn't been given, so the defaults above apply: `config.toml`'s identity, the
+`reader` role, the built-in pod.
+
+- The one thing a launch can't do without is an identity. If the recorded one is gone and there is
+  no default (`identity =` in `config.toml`), resume says so and asks for `--as`, as a plain
+  launch with no identity does: it doesn't guess.
+- A recorded preset that is gone is dropped, with a warning. So are a recorded pod and role.
+  Other recorded arguments (`--scope`, `--ro`, `-i`...) still apply: they name no file.
+- Arguments given to `apod resume` come after the recorded ones and win, as now. `--as` replaces a
+  recorded identity, which is also the way out of the case above.
+- A preset that exists but no longer loads (a syntax error, a key it can't hold) is still an
+  error: it's there, and silently ignoring it would launch with other settings than the user wrote.
+
 ## Role and scope
 
 They answer different questions:

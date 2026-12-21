@@ -7,7 +7,7 @@ notify-send on the host, titled with the agent session's name.
 It's shipped, so it's always loaded; it's active for identities that turn it on:
 
     # ~/.config/apod/identities/<identity>.toml (or ~/.config/apod/config.toml for every identity;
-    # `apod broker paths` says where they are, in the legacy layout too)
+    # `apod broker paths` says where they are)
     [notify]
     enabled = true
     # command = ["notify-send", "-a", "apod"]    # the default; called with TITLE TEXT

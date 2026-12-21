@@ -16,8 +16,6 @@ variable.
 - [Scope and levels](#scope-and-levels)
 - [Approving requests](#approving-requests)
 - [Without the broker: tokens](#without-the-broker-tokens)
-- [Migrating to identity.toml](#migrating-to-identitytoml)
-- [Migrating to the new layout](#migrating-to-the-new-layout)
 - [Mounts, network and images](#mounts-network-and-images)
 - [A clone for worktree flows](#a-clone-for-worktree-flows)
 - [SELinux](#selinux)
@@ -1206,7 +1204,7 @@ key isn't loaded in the broker's ssh-agent says to run `apod broker keys`.
 
 ## Without the broker: tokens
 
-An identity with `broker = false` in its `identity.toml` (an old one without a `broker.toml`) can use a GitHub token instead: `apod token bot` stores a
+An identity with `broker = false` in its file can use a GitHub token instead: `apod token bot` stores a
 fine-grained one as the podman secret `gh-bot` (prompted without echo), and `gh` and `git push` in
 the pod have whatever it allows. `[token] identity = "other"` uses another identity's token.
 Without either, `gh` and HTTPS pushes are unauthenticated.
@@ -1219,123 +1217,10 @@ tokens no identity launches with. For each identity:
 2. In its `identity.toml`, remove `broker = false` and add `[gh] user`, any extra scope and, if the
    default levels don't fit, a `role` (top-level keys first). For an identity with an `[ssh-agent]`
    key, an `[ssh]` table with the key, and the hosts as `scope = ["ssh:HOST"]` entries,
-   replaces `[ssh-agent]` and, if that was only for ssh, `[pod] network`. An identity still in the
-   old files: `apod migrate IDENTITY` first.
+   replaces `[ssh-agent]` and, if that was only for ssh, `[pod] network`.
 3. Relaunch, check `gh auth status` and a push in the pod, then remove what the broker made
    redundant: `apod token IDENTITY --rm`, `[token]`, and the token itself on GitHub
    (Settings → Developer settings → Personal access tokens).
-
-## Migrating to identity.toml
-
-Identities made before `identity.toml` have their settings in up to eleven files (`broker.toml`,
-`env`, `mounts`, `image`, `network`, `volumes`, `connectors`, `github`, `ssh-key`, `ssh-confirm`).
-They still launch, as they always did, with a warning that names the fix. To convert one:
-
-```sh
-apod migrate work          # one identity
-apod migrate --all         # every identity
-```
-
-For each identity, `apod migrate` shows the `identity.toml` it would write, and the old files it
-would move, and asks. On yes it writes the file and moves the old files into
-`~/.agent-pod/<identity>/.old/`; nothing is deleted, and nothing in `.old/` is read or mounted.
-
-- An identity with a `broker.toml` keeps that file's text, comments included, as the start of its
-  `identity.toml`; an identity without one gets `broker = false`.
-- `env` becomes `[git]` (the four `GIT_AUTHOR_*` and `GIT_COMMITTER_*` names) and `[pod.env]` (the
-  rest); `mounts` becomes `[pod] ro` and `rw`, read-only ones first; `github` becomes
-  `[token] identity`; `ssh-key` and `ssh-confirm` become `[ssh-agent]`.
-- Before it writes, it reads the new file back and checks that it means what the old files did. If it
-  doesn't (a `scope` that sits under `[gh]` in the old `broker.toml` was `gh.scope` all along),
-  it says so and changes nothing.
-- It's safe to run again: a migrated identity says so. With both a `identity.toml` and old files
-  (the old files are ignored, with a warning at every launch), it offers to move the old files.
-- `--yes` doesn't ask.
-
-One behaviour changes when an identity is read, migrated or not: the `env` file is no longer passed to
-podman as `--env-file`. Its variables, and `[pod.env]`, are `-e` options, with the quotes stripped
-from an old file's values as the broker always did. And mounts that would expose apod's own files
-are refused (see [SECURITY.md](../SECURITY.md#the-container)).
-
-## Migrating to the new layout
-
-apod used to keep everything in `~/.agent-pod`: your settings, the identities' logins, the broker's
-state and its sockets. It now keeps them in four folders ([where](reference.md#where-apod-keeps-its-files)):
-what you write in `~/.config/apod` (which can go in a dotfiles repository: no logins or logs
-there), the identities' homes and the work logs in `~/.local/share/apod`, what the tools write in
-`~/.local/state/apod`, and the sockets in `$XDG_RUNTIME_DIR/apod`. An install that has only
-`~/.agent-pod` keeps working as it did, and says `apod: legacy layout: apod migrate --layout` at
-launch. The legacy layout will go in a later release. To move:
-
-```sh
-apod broker stop                 # and exit the pods first: it refuses while they run
-apod migrate --layout            # shows what moves where, and asks; --yes doesn't ask
-apod broker paths                # where things are now
-```
-
-The broker starts again with the next pod that uses it, from the new folders, with its saved
-approvals; `apod broker keys` loads its keys.
-
-- Each identity becomes one file, `identities/NAME.toml`: its `identity.toml`, or its old files
-  converted on the way (with the same check as `apod migrate`; mode 0600), or `broker = false` for
-  a folder with no settings (which launched without the broker). Its `home/` goes to
-  `~/.local/share/apod/identities/NAME/home/`, its `google-credentials.json` beside its file, as
-  `NAME.google-credentials.json`.
-- `broker.toml` becomes `config.toml`; `roles.toml` and `broker-extensions/` (now `extensions/`)
-  go to the config folder; `worklog/` to the data folder; `history.jsonl`, `selinux` and the
-  broker's state (`log.jsonl`, `grants.json`, the saved sessions, the gh-api CA, its home) to the
-  state folder.
-- Nothing is deleted. What isn't moved (the old identity files, `.old/`, stale sockets, files apod
-  doesn't know) stays in the old folder, which becomes `~/.agent-pod.migrated`: delete it once your
-  identities work.
-- It stops before moving anything when a file it would write is there already with something
-  else in it, and says which. Run again, it finishes what a first run left; once done, there's
-  nothing to migrate.
-- It says which mounts of an identity the new folders' [mount guard](reference.md#where-apod-keeps-its-files)
-  would refuse (a mount of `~/.config` or `~/.local` contains them now), and which lines of a
-  identity have paths in `~/.agent-pod` (a key kept in an identity's folder, say): what they point to
-  stays in `~/.agent-pod.migrated`, so move it and fix the paths.
-- With `APOD_ROOT=DIR`, it moves `DIR` to the folders the `APOD_*_DIR` and `XDG_*` variables say;
-  then unset `APOD_ROOT`.
-
-### One identity at a time
-
-To keep working while you move, run this version beside the one you have, under another name, and
-move one identity at a time, starting with one you aren't using:
-
-```sh
-ln -s ~/src/apod-new/apod ~/.local/bin/apod-new   # a checkout of this version
-apod-new migrate --layout weekly                  # one identity; it asks first
-apod-new weekly                                   # launch it with the new apod
-```
-
-`apod migrate --layout IDENTITY` moves that identity's file, home and Google client as above, copies
-its launches from the history, and copies what the identities share (`config.toml`, `roles.toml`,
-`extensions/`, the SELinux marker, the broker's approvals) when the new layout doesn't have them
-yet. The rest of its folder goes to `~/.agent-pod.migrated/IDENTITY`, where the old apod doesn't
-see it. Only a pod of that identity stops it: the old broker and pods of the other identities can go
-on running.
-
-While both run:
-
-- The old apod launches the identities still in `~/.agent-pod`; the new one, the migrated ones (and
-  says, at each launch, which are left). Each has its broker, with its own sockets, approvals and
-  keys (`apod broker keys`, and `apod-new broker keys`).
-- What the identities share is in both places: a change to your roles or `config.toml` goes in
-  both, `~/.agent-pod` for the old apod and `~/.config/apod` for the new one.
-- The new apod's [mount guard](reference.md#where-apod-keeps-its-files) refuses `~/.agent-pod`
-  too, but for read-only mounts of its `worklog/`, `history.jsonl`, `broker/log.jsonl` and its
-  identities' transcripts (`<identity>/home/.claude/projects`): an identity that reviews them can
-  mount both those and the new ones (`~/.local/share/apod/worklog`,
-  `~/.local/state/apod/history.jsonl`, `~/.local/state/apod/broker/log.jsonl`,
-  `~/.local/share/apod/identities/<identity>/home/.claude/projects`). The old one doesn't know the new folders: don't give its pods `~/.config`, `~/.local`
-  or `$XDG_RUNTIME_DIR`.
-
-Once the last pods of the old apod are done, stop its broker (`apod broker stop`) and run
-`apod-new migrate --layout` for the rest. It takes the new layout as it finds it: what's the same
-there stays behind, the history is merged, and the old broker's log, approvals and CA stay where
-the new broker has its own. `~/.agent-pod` then becomes `~/.agent-pod.migrated.1` (beside the
-identities' leftovers in `~/.agent-pod.migrated`). Point `apod` at the new version.
 
 ## Mounts, network and images
 
@@ -1391,7 +1276,7 @@ rw = ["~/src/work/tmp"]
 For one run, `--ro PATH` (`-m`) and `--rw PATH`. A command-line entry overrides the identity's mode
 for the same path; a missing command-line path is an error, a missing identity path a warning.
 apod refuses mounts that would expose its own files: its config, data, state and runtime folders
-([where they are](reference.md#where-apod-keeps-its-files); `~/.agent-pod` in the legacy layout),
+([where they are](reference.md#where-apod-keeps-its-files)),
 the apod checkout (read-write), anything that contains them, and a read-write mount of your home folder. A
 read-only `~/.local/share/apod/worklog` (or a folder in it), `~/.local/state/apod/history.jsonl`,
 `~/.local/state/apod/broker/log.jsonl` and an identity's transcripts,

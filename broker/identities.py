@@ -1,27 +1,19 @@
 """An identity's configuration, read from one place.
 
 An identity is one file, identities/NAME.toml in apod's config folder, with its home in the data
-folder (paths.py says where). In the legacy layout (~/.agent-pod), an identity is a folder,
-<root>/NAME/, with its settings in profile.toml and its home in it; identities made before
-profile.toml existed are spread over several files there (broker.toml, env, mounts, image,
-network, volumes, connectors, github, ssh-key, ssh-confirm), which are still read, the same way as
-ever, when there is no profile.toml: `apod migrate` converts them. The old files, and .old/ where
-migrate moves them, are the legacy layout's only.
+folder (paths.py says where).
 
 Both `apod` (through `apod-broker identity`) and the broker (register) call load(), so they read
 the same thing. This module imports nothing from the broker but paths.py: it works without it
 running, and `apod-broker identity` doesn't load extensions.
 
-load(NAME, or an identity's file or legacy folder) returns a dict (`apod-broker identity --identity
+load(NAME, or an identity's file) returns a dict (`apod-broker identity --identity
 NAME` prints it as JSON):
 
     name, home       the identity's name and its home folder (the pod's $HOME)
-    dir, file        its folder (the legacy layout; None otherwise); the file the settings come
-                     from ("" if there is none)
-    format           "profile.toml", "old files" or "none"
-    broker           whether the broker acts for the pod (identity.toml: broker = ..., default
-                     true; old files: broker.toml exists)
-    role, scope, allow, deny   the broker's, as in identity.toml ("role" is None when not set)
+    file             the file the settings come from
+    broker           whether the broker acts for the pod (broker = ..., default true)
+    role, scope, allow, deny   the broker's, as in the file ("role" is None when not set)
     pod              image, network (None when not set), mounts [[mode, path], ...], volumes
                      {name: path}, connectors [...], env {NAME: value}, env_from [NAME, ...]
                      (host variables passed by name: their values are never in the file)
@@ -30,12 +22,12 @@ NAME` prints it as JSON):
                      the broker uses, None for the identity's own
     ssh_agent        key (None when not set), confirm, ttl (how long the key stays unlocked; None:
                      config.toml's)
-    tables           the other tables of identity.toml (or of broker.toml): the extensions'
+    tables           the other tables of the file: the extensions'
     presets          the presets applied (--preset NAME), [{name, file, description, scope}]:
                      their pod settings are in pod, their scope in scope
     warnings         things to tell the user, as text
 
-A preset (presets/NAME.toml in the config folder, the new layout's only) is a [pod] table and a
+A preset (presets/NAME.toml in the config folder) is a [pod] table and a
 scope that any identity can launch with: see load_preset. `apod-broker presets` lists them.
 """
 import json
@@ -47,8 +39,6 @@ from pathlib import Path
 
 import paths
 
-OLD_FILES = ("broker.toml", "env", "mounts", "image", "network", "volumes", "connectors", "github",
-             "ssh-key", "ssh-confirm")
 TOP_KEYS = {"broker": bool, "role": str, "scope": list, "allow": list, "deny": list}
 # Tables the identity owns; any other table belongs to a broker extension.
 OWN_TABLES = {"pod": {"image", "network", "ro", "rw", "volumes", "connectors", "env", "env_from"},
@@ -202,91 +192,6 @@ def from_toml(data, where):
 
 
 # ---------------------------------------------------------------------------------------------
-# The old files
-
-def first_word(f):
-    """The first line, whitespace removed, as apod's `head -n1 | tr -d '[:space:]'`."""
-    lines = f.read_text().splitlines()
-    return re.sub(r"\s+", "", lines[0]) if lines else ""
-
-
-def read_env_file(path):
-    """KEY=VALUE lines, # comments skipped, outer quotes stripped from the value."""
-    env = {}
-    try:
-        for line in Path(path).read_text().splitlines():
-            k, eq, v = line.strip().partition("=")
-            if eq and not k.startswith("#"):
-                env[k.strip()] = v.strip().strip("'\"")
-    except OSError:
-        pass
-    return env
-
-
-def from_old_files(pdir, warnings):
-    p = empty()
-    p["broker"] = False
-    f = pdir / "broker.toml"
-    if f.exists():
-        p["broker"] = True
-        try:
-            data = tomllib.loads(f.read_text())
-        except tomllib.TOMLDecodeError as e:
-            raise IdentityError(f"{f}: {e}")
-        if "persona" in data and "role" not in data:
-            data["role"] = data.pop("persona")
-            warnings.append(f"{f}: persona = is now role = (it still works for now)")
-        if "role" in data:
-            p["role"] = data["role"] if isinstance(data["role"], str) else None
-        for k in ("scope", "allow", "deny"):
-            if k in data:
-                p[k] = check_list(f, k, data[k], actions=k != "scope")
-        p["tables"] = {k: v for k, v in data.items() if isinstance(v, dict)}
-    env = read_env_file(pdir / "env")
-    for k, key in GIT_KEYS.items():
-        if env.get(k):
-            p["git"][key] = env.pop(k)
-        else:
-            env.pop(k, None)
-    for k in sorted(k for k in env if not ENV_NAME.fullmatch(k)):
-        warnings.append(f"{pdir / 'env'}: {k!r} isn't an environment variable name; left out")
-        del env[k]
-    p["pod"]["env"] = env
-    f = pdir / "mounts"
-    if f.exists():
-        for line in f.read_text().splitlines():
-            w = line.split(None, 1)
-            if not w or w[0].startswith("#"):
-                continue
-            if w[0] in ("rw", "ro"):
-                if len(w) > 1:
-                    p["pod"]["mounts"].append([w[0], expand(w[1].strip())])
-            else:
-                p["pod"]["mounts"].append(["ro", expand(w[0])])
-    for k in ("image", "network"):
-        if (pdir / k).exists():
-            p["pod"][k] = first_word(pdir / k) or None
-    f = pdir / "volumes"
-    if f.exists():
-        for line in f.read_text().splitlines():
-            w = line.split(None, 1)
-            if len(w) == 2 and not w[0].startswith("#"):
-                p["pod"]["volumes"][w[0]] = w[1].strip()
-    f = pdir / "connectors"
-    if f.exists():
-        for line in f.read_text().splitlines():
-            if not line.strip().startswith("#"):
-                p["pod"]["connectors"] += [c for c in re.split(r"[,\s]+", line) if c]
-    if (pdir / "github").exists():
-        p["token"]["identity"] = first_word(pdir / "github") or None
-    if (pdir / "ssh-key").exists():
-        k = first_word(pdir / "ssh-key")
-        p["ssh_agent"]["key"] = expand(k) if k else None
-    p["ssh_agent"]["confirm"] = (pdir / "ssh-confirm").exists()
-    return p
-
-
-# ---------------------------------------------------------------------------------------------
 # The mount guard
 
 def real(path):
@@ -301,16 +206,11 @@ def inside(a, b):
 
 # What each of apod's folders holds, for the mount guard's message.
 GUARDED_WHY = {
-    "apod's folder": "holds every identity's login, the broker's keys and state, and the identities' settings: a pod "
-                     "could read them, or rewrite its own configuration",
     "apod's config folder": "holds the identities' settings (their [pod.env] may hold secrets), your roles and broker "
                             "extensions: a pod could read those secrets, or rewrite its own configuration",
     "apod's data folder": "holds every identity's home, with its logins: a pod could read another identity's",
     "apod's state folder": "holds the broker's state (its approvals, sessions and keys): a pod could read or change it",
     "apod's runtime folder": "holds the broker's sockets: a pod could approve its own requests",
-    "apod's legacy folder": "holds what an apod from before the new layout reads (its roles, broker extensions and "
-                            "the identities still in it, with their logins): a pod could read them, or rewrite that "
-                            "apod's configuration",
     "the apod checkout": "is the code the broker runs on the host: a pod could change it",
 }
 
@@ -460,8 +360,7 @@ def not_in_preset(f, k, v, pfile):
 
 
 def load_preset(name, lay=None, identity_file=None):
-    """The preset NAME, checked: {name, file, description, scope, pod} (pod as an identity's). Raises IdentityError (in the legacy layout too, which has no
-    presets). `identity_file`, the file of the identity it's launched with, is where an error sends
+    """The preset NAME, checked: {name, file, description, scope, pod} (pod as an identity's). Raises IdentityError. `identity_file`, the file of the identity it's launched with, is where an error sends
     what a preset can't hold."""
     lay = lay or paths.layout()
     try:
@@ -558,59 +457,41 @@ def apply_preset(pod, pre):
 
 # ---------------------------------------------------------------------------------------------
 
-def old_files_in(pdir):
-    return [f for f in OLD_FILES if (Path(pdir) / f).exists()]
-
-
 def locate(spec):
-    """(name, folder, file, home) of an identity given by its name (paths.py says where it is), its
-    file (a path ending in .toml that isn't a folder; folder None) or its folder (any other path,
-    with its home in it: the legacy layout)."""
+    """(name, file, home) of an identity given by its name (paths.py says where it is) or its file
+    (a path ending in .toml)."""
     s = str(spec)
     if "/" not in s:
         try:
             p = paths.layout().identity(s)
         except paths.PathError as e:
             raise IdentityError(str(e))
-        return s, p["dir"] and Path(p["dir"]), Path(p["file"]), Path(p["home"])
+        return s, Path(p["file"]), Path(p["home"])
     path = Path(s)
-    if s.endswith(".toml") and not path.is_dir():
-        name = path.name[:-5]
-        return name, None, path, None if paths.name_error(name) else Path(paths.layout().identity(name)["home"])
-    return path.name, path, path / "profile.toml", path / "home"
+    if not s.endswith(".toml"):
+        raise IdentityError(f"{s}: an identity's file ends in .toml")
+    name = path.name[:-5]
+    return name, path, None if paths.name_error(name) else Path(paths.layout().identity(name)["home"])
 
 
 def load(spec, project=None, guard=True, presets=()):
-    """The identity `spec` (a name, or a path: see locate), checked, with the `presets` (names)
+    """The identity `spec` (a name, or its file: see locate), checked, with the `presets` (names)
     merged (check_collisions: two that set the same thing differently are an error) and applied over
     it, in order: their pod settings over its pod (apply_preset), their scope after its scope. Raises IdentityError. A mount of the launch's
     `project` isn't checked: the project is mounted anyway. The broker (guard=False, no presets)
     doesn't mount anything: apod checks the mounts when it launches, and passes the presets'
     scope to the broker as --scope."""
-    name, pdir, f, home = locate(spec)
-    old = old_files_in(pdir) if pdir else []  # the old files: a legacy identity folder's only
-    warnings = []
-    if pdir is None and not f.is_file():
+    name, f, home = locate(spec)
+    if not f.is_file():
         raise IdentityError(f"no identity {name}: {f} doesn't exist")
-    if f.exists():
-        try:
-            data = tomllib.loads(f.read_text())
-        except tomllib.TOMLDecodeError as e:
-            raise IdentityError(f"{f}: {e}")
-        p = from_toml(data, f)
-        p["format"], p["file"] = "profile.toml", str(f)
-        if old:
-            warnings.append(f"{name}: profile.toml is used; the old files ({', '.join(old)}) are ignored "
-                            f"(apod migrate {name} moves them away)")
-    else:
-        p = from_old_files(pdir, warnings)
-        p["format"] = "old files" if old else "none"
-        p["file"] = str(pdir / "broker.toml") if (pdir / "broker.toml").exists() else ""
-        if old:
-            warnings.append(f"{name}: old identity files ({', '.join(old)}): apod migrate {name}")
-    p["name"], p["dir"], p["home"] = name, pdir and str(pdir), home and str(home)
-    p["warnings"] = warnings + p["warnings"]
-    where = f if f.exists() else pdir / "mounts"
+    try:
+        data = tomllib.loads(f.read_text())
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        raise IdentityError(f"{f}: {e}")
+    p = from_toml(data, f)
+    p["file"] = str(f)
+    p["name"], p["home"] = name, home and str(home)
+    where = f
     for mode, path in p["pod"]["mounts"] if guard else []:
         if not (project and real(path) == real(project)):
             check_mount(mode, path, where)
@@ -636,7 +517,7 @@ def names():
 # ---------------------------------------------------------------------------------------------
 # apod-broker identity --identity NAME ...
 
-USAGE = ("usage: apod-broker identity [--identity NAME | --identity-file FILE | --identity-dir DIR] [--preset NAME]... "
+USAGE = ("usage: apod-broker identity [--identity NAME | --identity-file FILE] [--preset NAME]... "
          "[--project DIR] [--ro PATH]... [--rw PATH]... [--json] [--quiet]\n"
          "(with no identity, it only checks the --ro and --rw mounts)")
 
@@ -651,12 +532,9 @@ def main(argv):
                 return 2
             presets.append(n)
             continue
-        if a in ("--identity", "--identity-file", "--identity-dir"):
+        if a in ("--identity", "--identity-file"):
             spec = next(it, None)
-            # A folder given as a name (no "/") is a folder still.
-            if a == "--identity-dir" and spec and "/" not in spec:
-                spec = f"./{spec}"
-            elif a == "--identity-file" and spec and not spec.endswith(".toml"):
+            if a == "--identity-file" and spec and not spec.endswith(".toml"):
                 print(f"apod: --identity-file {spec}: an identity's file ends in .toml", file=sys.stderr)
                 return 2
             elif a == "--identity-file" and spec and "/" not in spec:
@@ -700,9 +578,6 @@ def presets_main(argv):
         print("usage: apod presets", file=sys.stderr)
         return 2
     lay = paths.layout()
-    if lay.presets is None:
-        print("apod: presets are in the new layout only (apod migrate --layout)", file=sys.stderr)
-        return 2
     names = lay.preset_names()
     if not names:
         print(f"apod: no presets: {tilde(str(lay.presets))}/NAME.toml makes one (docs/reference.md#presets)",
@@ -728,192 +603,7 @@ def presets_main(argv):
 
 
 # ---------------------------------------------------------------------------------------------
-# apod migrate [IDENTITY... | --all] [--yes]
-
-def tq(s):
-    """A TOML basic string."""
-    return json.dumps(s, ensure_ascii=False)
-
-
-def tlist(items):
-    return "[" + ", ".join(tq(i) for i in items) + "]"
-
 
 def tilde(path):
     home = os.environ.get("HOME") or str(Path.home())
     return "~" + path[len(home):] if path.startswith(home + "/") else path
-
-
-def toml_of_old(pdir, p):
-    """profile.toml's text for an identity read from the old files `p`: broker = false when there's
-    no broker.toml, else broker.toml's own text (its comments too) with the new tables after it."""
-    out = []
-    bt = pdir / "broker.toml"
-    if bt.exists():
-        text = bt.read_text()
-        # persona was role's old name: a top-level key, so only before the first [table]
-        if "role" not in tomllib.loads(text):
-            m = re.search(r"(?m)^\[", text)
-            cut = m.start() if m else len(text)
-            text = re.sub(r"(?m)^persona(\s*=)", r"role\1", text[:cut]) + text[cut:]
-        out.append(text.rstrip() + "\n")
-    else:
-        out.append("broker = false\n")
-    pod = p["pod"]
-    lines = []
-    for k in ("image", "network"):
-        if pod[k]:
-            lines.append(f"{k} = {tq(pod[k])}")
-    for mode in ("ro", "rw"):
-        paths = [tilde(path) for m, path in pod["mounts"] if m == mode]
-        if paths:
-            lines.append(f"{mode} = {tlist(paths)}")
-    if pod["volumes"]:
-        lines.append("volumes = { " + ", ".join(f"{tq(k)} = {tq(v)}" for k, v in pod["volumes"].items()) + " }")
-    if pod["connectors"]:
-        lines.append(f"connectors = {tlist(pod['connectors'])}")
-    env = [f"{k} = {tq(v)}" for k, v in pod["env"].items()]
-    if lines or env:
-        out.append("\n[pod]\n" + "\n".join(lines) + ("\n" if lines else ""))
-    if env:
-        out.append("\n[pod.env]\n" + "\n".join(env) + "\n")
-    if p["git"]:
-        out.append("\n[git]   # the git identity (GIT_AUTHOR_* and GIT_COMMITTER_* in the old env file)\n"
-                   + "".join(f"{k} = {tq(p['git'][k])}\n" for k in ("name", "email", "committer_name", "committer_email")
-                             if k in p["git"]))
-    if p["token"]["identity"]:
-        out.append(f"\n[token]   # without the broker: another identity's GitHub token\nidentity = {tq(p['token']['identity'])}\n")
-    ssh = p["ssh_agent"]
-    if ssh["key"] or ssh["confirm"]:
-        out.append("\n[ssh-agent]\n" + (f"key = {tq(tilde(ssh['key']))}\n" if ssh["key"] else "")
-                   + ("confirm = true\n" if ssh["confirm"] else ""))
-    return "".join(out)
-
-
-SAME = ("broker", "role", "scope", "allow", "deny", "pod", "git", "token", "ssh_agent", "tables")
-
-
-def move_old(pdir, names):
-    """Move the old files into <identity>/.old/ (nothing is deleted)."""
-    old = pdir / ".old"
-    old.mkdir(mode=0o700, exist_ok=True)
-    for n in names:
-        dest, i = old / n, 1
-        while dest.exists():
-            dest, i = old / f"{n}.{i}", i + 1
-        os.replace(pdir / n, dest)
-
-
-def convert_old(pdir, again):
-    """(profile.toml's text, the identity it reads as) for a folder's old files, checked: it must
-    mean what the old files did. Raises IdentityError, saying to run `again` once they're fixed."""
-    name = pdir.name
-    p = from_old_files(pdir, [])
-    text = toml_of_old(pdir, p)
-    try:
-        new = from_toml(tomllib.loads(text), pdir / "profile.toml")
-    except (tomllib.TOMLDecodeError, IdentityError) as e:
-        raise IdentityError(f"{name}: the old files don't convert to a profile.toml ({e}); fix them (nothing was "
-                           f"changed) and run {again} again")
-    # [pod] ro and rw keep each list's order, not the order of mixed lines: read-only mounts first.
-    p["pod"]["mounts"] = [m for m in p["pod"]["mounts"] if m[0] == "ro"] + [m for m in p["pod"]["mounts"] if m[0] == "rw"]
-    for k in SAME:
-        if new[k] != p[k]:
-            raise IdentityError(f"{name}: converting the old files changed {k} ({p[k]!r} became {new[k]!r}); "
-                               f"nothing was changed. Please report this")
-    return text, new
-
-
-def prompts(yes):
-    """(say, ask) for the migrations: messages on stderr, and a [Y/n] question (yes: always yes;
-    no answer: no)."""
-    def say(text):
-        print(text, file=sys.stderr)
-
-    def ask(question):
-        if yes:
-            return True
-        sys.stderr.write(f"{question} [Y/n] ")
-        sys.stderr.flush()
-        try:
-            return input().strip().lower() in ("", "y", "yes")
-        except EOFError:
-            print(file=sys.stderr)
-            return False
-    return say, ask
-
-
-def migrate_one(pdir, ask, say):
-    """Migrate one identity folder; returns whether it changed anything. `ask(question)` says
-    whether to go on."""
-    name, f = pdir.name, pdir / "profile.toml"
-    old = old_files_in(pdir)
-    if f.exists():
-        load(pdir)  # fails if the profile.toml is no good
-        if not old:
-            say(f"{name}: already migrated: nothing to do")
-            return False
-        say(f"{name}: profile.toml exists, so the old files ({', '.join(old)}) are ignored.")
-        if ask(f"Move them to {tilde(str(pdir))}/.old/?"):
-            move_old(pdir, old)
-            say(f"{name}: moved the old files to .old/")
-            return True
-        return False
-    if not old:
-        say(f"{name}: no settings files: nothing to migrate")
-        return False
-    text, new = convert_old(pdir, f"apod migrate {name}")
-    for mode, path in new["pod"]["mounts"]:
-        check_mount(mode, path, f"{name}: mounts")
-    say(f"{name}: {tilde(str(f))} would be:\n")
-    say("".join("    " + l + "\n" for l in text.splitlines()))
-    say(f"and the old files ({', '.join(old)}) would move to .old/ in {tilde(str(pdir))}.")
-    if not ask("Write it?"):
-        say(f"{name}: left as it was")
-        return False
-    # Not world-readable: [pod.env] may hold what an old env file kept (tokens, API keys).
-    fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as out:
-        out.write(text)
-    move_old(pdir, old)
-    say(f"{name}: wrote profile.toml; the old files are in {tilde(str(pdir))}/.old/")
-    return True
-
-
-def migrate_main(argv):
-    names, everyone, yes = [], False, False
-    for a in argv:
-        if a == "--all":
-            everyone = True
-        elif a in ("--yes", "-y"):
-            yes = True
-        elif a.startswith("-"):
-            print("usage: apod migrate [IDENTITY | --all] [--yes]", file=sys.stderr)
-            return 2
-        else:
-            names.append(a)
-    if bool(names) == everyone or len(names) > 1:
-        print("usage: apod migrate [IDENTITY | --all] [--yes]", file=sys.stderr)
-        return 2
-    say, ask = prompts(yes)
-    lay = paths.layout()
-    if not lay.legacy:
-        say(f"apod: in this layout an identity is one file already ({lay.identities}/NAME.toml): nothing to migrate")
-        return 0
-    try:
-        dirs = [Path(lay.identity(n)["dir"]) for n in (lay.identity_names() if everyone else names)]
-    except paths.PathError as e:
-        say(f"apod: {e}")
-        return 2
-    status = 0
-    for d in dirs:
-        if not d.is_dir():
-            say(f"apod: no identity named {d.name}")
-            status = 2
-            continue
-        try:
-            migrate_one(d, ask, say)
-        except IdentityError as e:
-            say(f"apod: {e}")
-            status = 2
-    return status

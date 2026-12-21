@@ -3,7 +3,7 @@
 # e.g. ln -s ~/src/rad/apod/_apod ~/.oh-my-zsh/custom/completions/_apod
 
 _apod_identities() {
-  # identities/*.toml in apod's config folder (the folders of ~/.agent-pod in the legacy layout)
+  # identities/*.toml in apod's config folder
   local -an identities
   identities=(${(f)"$(apod --list-identities 2>/dev/null)"})
   _describe -t identities 'identity' identities
@@ -11,8 +11,7 @@ _apod_identities() {
 
 _apod_first() {
   local -a cmds
-  cmds=('new:create an identity, step by step' 'migrate:move an identity'"'"'s old files into one identity.toml (--layout: ~/.agent-pod to the new layout)'
-        'token:set, replace or remove an identity GitHub token' 'identities:list identities and token status'
+  cmds=('new:create an identity, step by step' 'token:set, replace or remove an identity GitHub token' 'identities:list identities and token status'
         'presets:list presets: pod settings and scope any identity can launch with (-p)'
         'google-auth:sign an identity in to Google for google-docs-mcp'
         'images:list the images (apod, and images/Containerfile.NAME), or rebuild them'
@@ -129,9 +128,6 @@ case ${words[2]} in
   token)    _arguments '1: :(token)' '2:identity:_apod_identities' '3:option:(--rm)'; return ;;
   google-auth) _arguments '1: :(google-auth)' '2:identity:_apod_identities'; return ;;
   new)      return ;;
-  migrate)  _arguments '1: :(migrate)' '2:identity:{_apod_identities; compadd -- --all --layout}' \
-              '3:identity or option:{[[ $words[3] == --layout ]] && _path_files -W "${APOD_ROOT:-$HOME/.agent-pod}" -/; compadd -- --yes}' \
-              '4:option:(--yes)'; return ;;
   resume)   _arguments '1: :(resume)' '(--latest --claude --done)--list[always list and ask]' \
               '(--list --claude --done)--latest[resume the first listed without asking]' \
               '(--list --latest --done)--claude[use Claude'"'"'s own session picker]' \

@@ -1291,7 +1291,7 @@ class GhProvider(Provider):
         # would have a pod act as you.
         user = reg.get("gh_user") or cfg.get("user", "")  # --gh-user: this launch's account, over [gh] user
         if not user:
-            where = reg.get("identity_file") or Path(reg.get("identity_dir") or "the identity") / "profile.toml"
+            where = reg.get("identity_file") or "the identity's file"
             out["context"].append("gh and git pushes to GitHub are unavailable: this identity names no GitHub account.")
             if any(github_repo(u) for u in reg.get("remotes", [])):
                 out["warnings"].append(f"gh and GitHub remotes are off for this pod: add [gh] user = \"ACCOUNT\" "

@@ -47,10 +47,8 @@ do and leaves a record of what it did.
     (read-write), which the main checkout and the other worktrees share, but for the other
     worktrees' records in `.git/worktrees` (read-only; so is a main checkout's `.git/worktrees`
     when some of its worktrees are outside the pod);
-  - the identity's own home (`~/.local/share/apod/identities/<identity>/home`, read-write;
-    `~/.agent-pod/<identity>/home` in the legacy layout);
-  - its session's work log folder (`~/.local/share/apod/worklog/<id>`, read-write;
-    `~/.agent-pod/worklog/<id>` in the legacy layout);
+  - the identity's own home (`~/.local/share/apod/identities/<identity>/home`, read-write);
+  - its session's work log folder (`~/.local/share/apod/worklog/<id>`, read-write);
   - with the broker, its own folder of the broker's runtime folder (`sessions/<id>/`, read-write, at
     `/run/apod-broker`), the pod-side commands (read-only) and what the extensions on for it mount
     (read-only: the gh-api CA's certificate, never its key; with `nix`, the host's whole
@@ -62,8 +60,7 @@ do and leaves a record of what it did.
 - **Apod's own files stay out of reach (the mount guard).** apod refuses to start a pod with a
   mount that is, contains or is inside one of apod's folders (config `~/.config/apod`, data
   `~/.local/share/apod`, state `~/.local/state/apod`, runtime `$XDG_RUNTIME_DIR/apod`, wherever
-  the `APOD_*_DIR` and `XDG_*` variables put them, and `~/.agent-pod`, which an older apod may
-  still read; `~/.agent-pod` or `APOD_ROOT` in the legacy layout) or, read-write, the apod checkout, whether it comes from the identity, a preset or `--ro`/`--rw`, and a
+  the `APOD_*_DIR` and `XDG_*` variables put them) or, read-write, the apod checkout, whether it comes from the identity, a preset or `--ro`/`--rw`, and a
   read-write mount of your home folder. A pod that could write its `identities/<identity>.toml` could
   give itself a scope, levels and extensions on its next launch (and one that could write a
   `presets/NAME.toml`, a scope and mounts); one that could write the checkout
@@ -74,8 +71,7 @@ do and leaves a record of what it did.
   (`worklog/`, or one in it), `history.jsonl`, the broker's `log.jsonl`, the config folder (not its `identities/` and `presets/`:
   their `[pod.env]` may hold secrets, and `identities/` the Google clients) and an identity's Claude
   transcripts (`identities/<identity>/home/.claude/projects` in the data folder, or a folder in it),
-  for a pod that reviews them (those in `~/.agent-pod` too, while an older apod runs beside this
-  one). The check follows symlinks and `..`, and refuses a path that goes through a symlink in
+  for a pod that reviews them. The check follows symlinks and `..`, and refuses a path that goes through a symlink in
   apod's folders, wherever it leads: pods write their homes and work logs there, and one could
   turn its `.claude/projects` into a symlink to `~/.ssh` for a reviewer to be given your keys. A
   folder with such a symlink in it is fine: in the pod that mounts it, the symlink leads to that
@@ -89,9 +85,7 @@ do and leaves a record of what it did.
   someone changes later. So a running pod could, when another is launched with its identity's
   transcripts (or its work log), swap a folder in them for a symlink between the check and the
   mount, and give that pod (read-only) wherever it leads on the host: if that matters, mount the
-  transcripts of an identity that has no pod running. An apod from before the new layout only knows `~/.agent-pod`: while you
-  run one beside this one ([one identity at a time](docs/guides.md#one-identity-at-a-time)), its
-  pods can be given the new folders.
+  transcripts of an identity that has no pod running.
 - **Environment:** the pod gets the variables of its identity's `[pod.env]` and `[pod] env_from`,
   and its presets' (yours, by name: apod passes `-e NAME` and podman reads the value, so it's in
   neither the identity's file nor podman's command line). Whatever is passed is in the pod: an API
@@ -167,8 +161,7 @@ With the broker (`broker = true` in `identity.toml`, the default), a pod holds n
   alone doesn't give a pod Radicle, and keys are unlocked only when the pod's levels (or `allow`)
   use them.
 - **The broker listens only on unix sockets,** in apod's runtime folder (`$XDG_RUNTIME_DIR/apod`,
-  mode 0700, which apod refuses to use if it isn't yours and private; `~/.agent-pod/broker/` in the
-  legacy layout): a directory per pod, `sessions/<id>/`, mounted into that pod alone, and an admin
+  mode 0700, which apod refuses to use if it isn't yours and private): a directory per pod, `sessions/<id>/`, mounted into that pod alone, and an admin
   socket. There is no TCP listener.
 - **The pod's directory is the pod's.** It's mounted read-write, so the broker keeps nothing it
   trusts there: a session's scope, levels and approvals are saved in the state folder
@@ -380,7 +373,7 @@ The broker turns each request into actions and targets, and checks them before a
 - Use a separate key for pods' commit signatures, and a separate Radicle identity if pods
   shouldn't publish as you.
 - Keep apod's folders (`~/.config/apod`, with your extensions, `~/.local/share/apod`,
-  `~/.local/state/apod`; `~/.agent-pod` in the legacy layout) and the apod checkout (read-write) out of every pod's
+  `~/.local/state/apod`) and the apod checkout (read-write) out of every pod's
   mounts.
 - Review `~/.local/state/apod/broker/grants.json` from time to time, and look at the log
   (`apod broker log`) after long unattended runs.

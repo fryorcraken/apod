@@ -40,13 +40,13 @@ import herdr
 import paths
 import identities
 
-# Where everything is: paths.py (the new layout, or the legacy ~/.agent-pod).
+# Where everything is: paths.py.
 try:
     PATHS = paths.layout()
 except paths.PathError as e:
     sys.exit(f"apod-broker: {e}")
 CONFIG_DIR = PATHS.config      # config.toml, roles.toml, extensions/, identities/
-ROOT = PATHS.state              # the folder that holds broker/ (the legacy layout's one folder), for older extensions
+ROOT = PATHS.state              # the folder that holds broker/, for older extensions
 BDIR = PATHS.broker             # the broker's state: log, approvals, sessions' state, its home, tmp/
 SDIR = PATHS.sessions_state     # <id>.json: each session's saved state, never in a pod's folder
 RDIR = PATHS.sessions_run       # <id>/: each session's folder, mounted in its pod
@@ -1320,7 +1320,7 @@ def unix_listen(path, handler, session_id=None):
     """Serve a unix socket (mode 0600) in a thread; handlers see self.server.session_id."""
     if len(os.fsencode(path)) > 107:
         raise BrokerError(f"socket path too long for a unix socket: {path} (apod's runtime folder is too deep: set "
-                          f"APOD_RUNTIME_DIR to a shorter one; in the legacy layout, apod migrate --layout)")
+                          f"APOD_RUNTIME_DIR to a shorter one)")
     if os.path.lexists(path):
         os.unlink(path)
     srv = UnixServer(str(path), handler)
@@ -1460,7 +1460,7 @@ def read_toml(f):
 
 
 def merge_config(base, over):
-    """An identity's broker.toml over the global one: tables merge key by key, and any other value
+    """An identity's tables over the global config.toml's: tables merge key by key, and any other value
     (a table's key or hosts) in the identity replaces the global one."""
     out = dict(base)
     for k, v in over.items():
@@ -1470,7 +1470,7 @@ def merge_config(base, over):
 
 def renamed():
     """{old name: name} of the extensions' earlier names (a provider's renamed_from): their
-    broker.toml tables and actions still work, with a warning."""
+    tables and actions still work, with a warning."""
     return {o: p.name for p in PROVIDERS.values() for o in getattr(p, "renamed_from", []) or []}
 
 
@@ -1491,7 +1491,7 @@ def renamed_action(a):
 
 
 def read_identity(spec):
-    """The identity `spec` (a name, its file, or its folder in the legacy layout), as identities.load
+    """The identity `spec` (a name, or its file), as identities.load
     reads it."""
     try:
         return identities.load(spec, guard=False)  # the broker mounts nothing; apod checks mounts at launch
@@ -1501,11 +1501,11 @@ def read_identity(spec):
 
 def identity_file(prof):
     """The file an identity's settings are in, or would be."""
-    return prof["file"] or str(Path(prof["dir"]) / "identity.toml")
+    return prof["file"]
 
 
 def load_config(spec, warnings=None, prof=None):
-    """The global config.toml's tables (broker.toml in the legacy layout: settings shared by every identity: keys, the Radicle
+    """The global config.toml's tables (settings shared by every identity: keys, the Radicle
     home, ...) under the identity's: its extension tables, and its role, scope, allow and deny
     from the top of the file. What a pod may do (role, scope) comes only from the identity and
     the launch."""
@@ -1554,10 +1554,10 @@ def register(r):
     sid = r.get("id") or secrets.token_hex(6)
     if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", sid):
         raise BrokerError("bad session id")
-    # The identity: the file (or legacy folder) apod found, else the identity's name.
-    spec = r.get("identity_file") or r.get("identity_dir")
+    # The identity: the file apod found, else the identity's name.
+    spec = r.get("identity_file")
     if spec and "/" not in spec:
-        raise BrokerError("--identity-file and --identity-dir take a path")
+        raise BrokerError("--identity-file takes a path")
     prof = read_identity(spec or r.get("identity", ""))
     warnings = list(prof["warnings"])
     cfg = load_config(None, warnings, prof)
@@ -1780,7 +1780,7 @@ def key_report(skip=None):
                 cfg = read_toml(GLOBAL_CONFIG)
             else:
                 prof = read_identity(f)
-                if prof["format"] == "none" or not prof["broker"]:
+                if not prof["broker"]:
                     continue  # no settings, or no broker: nothing here the broker would use
                 cfg = load_config(f, prof=prof)
         except (OSError, BrokerError):
@@ -2451,7 +2451,7 @@ def main(argv, script):
         return 0
     try:
         if cmd == "register":
-            # register --id ID --identity P [--identity-file F | --identity-dir DIR] --project DIR [--role R] [--gh-user U] [--scope S]... [--scope-in FILE S]... [--remote URL]... [--origin URL] [--repo DIR ORIGIN]...
+            # register --id ID --identity P [--identity-file F] --project DIR [--role R] [--gh-user U] [--scope S]... [--scope-in FILE S]... [--remote URL]... [--origin URL] [--repo DIR ORIGIN]...
             # --scope-in: a preset's entry, and its file, which an error names. Both go in scope,
             # so that a broker started before scope_files still gets the presets' entries.
             # --repo: a repository mounted read-write, and its origin's URL (empty: none).
@@ -2533,7 +2533,7 @@ def main(argv, script):
             # for apod, once it loaded keys at launch: the "Needs you" entries they fix
             cleared()
         elif cmd in ("allow", "deny"):
-            if not args or {"--role", "--persona"} & set(args):
+            if not args or "--role" in args:
                 sys.exit(f"usage: apod broker {cmd} ID" + (" [--session|--identity] (approvals are saved "
                                                             "for the identity now, not the role)" if cmd == "allow" else ""))
             how = ("deny" if cmd == "deny" else "identity" if "--identity" in args else
@@ -2582,7 +2582,7 @@ def main(argv, script):
                     print(f"{p:<14} allow  {a}")
                 for e in saved["scope"]:
                     print(f"{p:<14} scope  {e}")
-        elif cmd in ("roles", "personas"):
+        elif cmd == "roles":
             if args[:1] == ["--plain"]:
                 print(roles_plain(), end="")
             else:

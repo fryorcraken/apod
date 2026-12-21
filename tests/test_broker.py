@@ -4,7 +4,7 @@
 plain repository standing in for Radicle storage, real ssh-agents and ssh-keygen.
 Run: python3 tests/test_broker.py (KEEP=1 keeps the temporary directory; APOD_TEST_TMP=DIR puts it
 there instead of tmp/). apod's folders are throwaway ones, set with APOD_CONFIG_DIR, APOD_DATA_DIR,
-APOD_STATE_DIR and XDG_RUNTIME_DIR (or APOD_ROOT, for the legacy layout), never your own; the
+APOD_STATE_DIR and XDG_RUNTIME_DIR, never your own; the
 sockets are in a short runtime folder, so a long checkout path is fine.
 """
 import base64
@@ -47,7 +47,7 @@ import gitwire  # noqa: E402
 
 BROKER = HERE / "apod-broker"
 # The variables that say where apod's folders are: the tests set their own.
-LAYOUT_VARS = ("APOD_ROOT", "APOD_CONFIG_DIR", "APOD_DATA_DIR", "APOD_STATE_DIR", "APOD_RUNTIME_DIR",
+LAYOUT_VARS = ("APOD_CONFIG_DIR", "APOD_DATA_DIR", "APOD_STATE_DIR", "APOD_RUNTIME_DIR",
                "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR")
 
 
@@ -572,22 +572,16 @@ class BrokerTest(unittest.TestCase):
     @classmethod
     def register(cls, role, scope, user="agentbot", toml="", remotes=(), warnings=None, project=None, extra=(), new=False,
                  fails=False):
-        """Register a pod. The identity is in the old files (broker.toml, env), or with new=True in
-        one profile.toml; `toml` is its top-level keys and tables. fails=True: the registration
-        is refused, and this returns what the broker said."""
-        pdir = cls.tmp / "identities" / f"p{next(cls.n)}"
-        pdir.mkdir(parents=True)
-        if new:
-            (pdir / "profile.toml").write_text(
-                toml + '\n[git]\nname = "Agent"\nemail = "agent@example.com"\n' + (f'\n[gh]\nuser = "{user}"\n' if user else ""))
-        else:
-            (pdir / "env").write_text("GIT_AUTHOR_NAME=Agent\nGIT_AUTHOR_EMAIL=agent@example.com\n"
-                                      "GIT_COMMITTER_NAME=Agent\nGIT_COMMITTER_EMAIL=agent@example.com\n")
-            (pdir / "broker.toml").write_text(toml + (f'\n[gh]\nuser = "{user}"\n' if user else ""))
+        """Register a pod. The identity is one file, idfiles/pN.toml; `toml` is its top-level keys
+        and tables. fails=True: the registration is refused, and this returns what the broker said."""
+        n = next(cls.n)
+        pfile = cls.tmp / "idfiles" / f"p{n}.toml"  # not in the config folder: `apod broker keys` reads those
+        pfile.parent.mkdir(parents=True, exist_ok=True)
+        pfile.write_text(toml + '\n[git]\nname = "Agent"\nemail = "agent@example.com"\n' + (f'\n[gh]\nuser = "{user}"\n' if user else ""))
         proj = project or cls.tmp / "proj"  # by default a git repository, as a launch folder usually is
         if not project:
             (proj / ".git").mkdir(parents=True, exist_ok=True)
-        args = ["register", "--identity", "test", "--identity-dir", str(pdir), "--project", str(proj)] + (["--role", role] if role else [])
+        args = ["register", "--identity", "test", "--identity-file", str(pfile), "--project", str(proj)] + (["--role", role] if role else [])
         for s in scope:
             args += ["--scope", s]
         for u in remotes:
@@ -601,17 +595,18 @@ class BrokerTest(unittest.TestCase):
         if warnings is not None:
             warnings.append(r.stderr)
         sess = json.loads(r.stdout)
-        sess["_pdir"] = pdir
+        sess["_file"] = pfile
+        sess["_home"] = cls.tmp / "data" / "identities" / f"p{n}" / "home"
         for k in sess["need_keys"]:  # what apod does with ssh-add
             subprocess.run(["ssh-add", "-q", k["path"]], env=dict(cls.env, SSH_AUTH_SOCK=sess["agent"]), check=True)
         return sess
 
     def write_identity(self, name, text):
-        """An identity of apod's own (one `apod identities` lists), written as a profile.toml."""
+        """An identity of apod's own (one `apod identities` lists), written as an identity file."""
         p = self.P.identity(name)
         f = Path(p["file"])
-        if not f.exists():  # a folder in the legacy layout, a file in the new one
-            self.addCleanup(shutil.rmtree, p["dir"]) if p["dir"] else self.addCleanup(f.unlink)
+        if not f.exists():
+            self.addCleanup(f.unlink)
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(text)
 
@@ -749,7 +744,7 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("gh:acme/widget triage", r.stdout)
         self.assertIn("  gh triage: gh:issue create", r.stdout)
         # Claude Code's /rename lands in the transcript, in the identity's home; the TUI shows it.
-        d = sess["_pdir"] / "home/.claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", str(self.tmp / "proj"))
+        d = sess["_home"] / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", str(self.tmp / "proj"))
         d.mkdir(parents=True)
         (d / "s1.jsonl").write_text('{"type":"user"}\n{"type":"custom-title","customTitle":"[eco] boards","sessionId":"s1"}\n')
         names = {s["id"]: s.get("name") for s in self.state()["sessions"]}
@@ -897,7 +892,7 @@ class BrokerTest(unittest.TestCase):
         self.assertTrue(k["ttl_from"].endswith("config.toml: [ssh] ttl"), k["ttl_from"])
         k = need("ttl = 1800\n")
         self.assertEqual(k["ttl"], "1800s")
-        self.assertTrue(k["ttl_from"].endswith("profile.toml: [ssh] ttl"), k["ttl_from"])
+        self.assertTrue(k["ttl_from"].endswith(".toml: [ssh] ttl"), k["ttl_from"])
         self.P.config_file.write_text('[keys]\nttl = "8h"\n')
         self.assertEqual(need("")["ttl"], "8h")
         r = self.register("", ["ssh:devbox"], new=True, toml=f'[ssh]\nkey = "{key}"\nttl = "soon"\n', fails=True)
@@ -959,7 +954,6 @@ class BrokerTest(unittest.TestCase):
     def tui(self):
         """The TUI's module, imported here (its core reads the test's folders)."""
         sys.path.insert(0, str(HERE / "broker"))
-        os.environ.pop("APOD_ROOT", None)
         for k, v in self.layout_env.items():
             os.environ.setdefault(k, v)
         import tui
@@ -1066,7 +1060,6 @@ class BrokerTest(unittest.TestCase):
         # and --admin the flag of `pr merge --admin`. The rest of the tests read the runner's gh.
         sys.path.insert(0, str(HERE / "broker"))
         sys.path.append(str(HERE / "extensions"))
-        os.environ.pop("APOD_ROOT", None)
         for k, v in self.layout_env.items():
             os.environ.setdefault(k, v)
         import api
@@ -2091,7 +2084,6 @@ class BrokerTest(unittest.TestCase):
 
     def test_successful_push_answer_is_relayed_byte_for_byte(self):
         sys.path.insert(0, str(HERE / "broker"))
-        os.environ.pop("APOD_ROOT", None)
         for k, v in self.layout_env.items():
             os.environ.setdefault(k, v)
         import io
@@ -2291,7 +2283,7 @@ class BrokerTest(unittest.TestCase):
 
     def test_malformed_scope_entries(self):
         """Each kind checks its values: an entry it can't mean (a stray ',' that zsh left) is
-        refused where the user wrote it (--scope, profile.toml, a preset), and left out, with a
+        refused where the user wrote it (--scope, the identity file, a preset), and left out, with a
         warning, where the broker saved it (grants.json). A valid entry parses as before."""
         code = textwrap.dedent(f"""\
             import sys
@@ -2334,9 +2326,9 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("apod broker: scope entry 'gh:marclawclaw/nanoclaw:maintain,': 'maintain,' isn't a level of gh "
                       "(read, triage, write, maintain): a stray ','?", err)
         self.assertEqual(set(self.P.sessions_state.glob("*.json")), before)
-        # profile.toml, and a preset's entry: refused, naming the file.
+        # the identity file, and a preset's entry: refused, naming the file.
         err = self.register("", [], new=True, toml='scope = ["gh:acme/widget,"]\n', fails=True)
-        self.assertRegex(err, r"/p\d+/profile.toml: scope entry 'gh:acme/widget,': .*',' can't be")
+        self.assertRegex(err, r"/p\d+\.toml: scope entry 'gh:acme/widget,': .*',' can't be")
         err = self.register("", [], extra=["--scope-in", "/x/presets/web.toml", "ssh:host,"], fails=True)
         self.assertIn("apod broker: /x/presets/web.toml: scope entry 'ssh:host,'", err)
         # A kind no extension provides is still left out with a warning (test_extension_scope_kind).
@@ -2500,10 +2492,10 @@ class BrokerTest(unittest.TestCase):
         sess = self.register("dev", [], toml=pdir_toml, warnings=warnings)
         self.assertIn("gh-api", sess["providers"])
         # --network host: off, with a warning.
-        pdir = self.tmp / "identities" / "hostnet"
-        pdir.mkdir(parents=True)
-        (pdir / "broker.toml").write_text(pdir_toml + '[gh]\nuser = "agentbot"\n')
-        r = subprocess.run([sys.executable, BROKER, "register", "--identity", "test", "--identity-dir", str(pdir),
+        pfile = self.tmp / "idfiles" / "hostnet.toml"
+        pfile.parent.mkdir(parents=True, exist_ok=True)
+        pfile.write_text(pdir_toml + '[gh]\nuser = "agentbot"\n')
+        r = subprocess.run([sys.executable, BROKER, "register", "--identity", "test", "--identity-file", str(pfile),
                             "--project", str(self.tmp / "proj"), "--network", "host"], env=self.env,
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -2551,7 +2543,7 @@ class BrokerTest(unittest.TestCase):
         self.assertIn(b"not allowed by any level of what it acts on: clipboard:image", r.stderr)
 
     def test_register_reads_identity_toml(self):
-        # The same settings from profile.toml as from the old files: role, scope, allow, deny, the
+        # The same settings from the identity file: role, scope, allow, deny, the
         # extension tables, the git identity; and no warning about old files.
         w = []
         sess = self.register("", [], new=True, warnings=w, toml=(
@@ -2568,17 +2560,13 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("never allowed", r.stderr)
         # The broker mounts nothing: a mount the guard would refuse (apod checks those) doesn't stop a session.
         self.register("", [], new=True, toml=f'[pod]\nro = ["{HERE}"]\n')
-        # The launch's role still wins over profile.toml's.
+        # The launch's role still wins over the identity file's.
         self.assertEqual(self.register("reader", [], new=True, toml='role = "dev"\n')["role"], "reader")
-        # Old files warn once, with the way out.
-        w = []
-        self.register("", [], warnings=w)
-        self.assertRegex(w[0], r"p\d+: old identity files \(broker.toml, env\): apod migrate p\d+")
         # A key after a [table] line is that table's: refused, not run with another role.
-        pdir = self.tmp / "identities" / "misplaced"
-        pdir.mkdir(parents=True)
-        (pdir / "profile.toml").write_text('[gh]\nuser = "x"\nrole = "dev"\n')
-        r = subprocess.run([sys.executable, BROKER, "register", "--identity", "t", "--identity-dir", str(pdir),
+        pfile = self.tmp / "idfiles" / "misplaced.toml"
+        pfile.parent.mkdir(parents=True, exist_ok=True)
+        pfile.write_text('[gh]\nuser = "x"\nrole = "dev"\n')
+        r = subprocess.run([sys.executable, BROKER, "register", "--identity", "t", "--identity-file", str(pfile),
                             "--project", str(self.tmp / "proj")], env=self.env, capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("[gh] has role = ...: move it above the first [table]", r.stderr)
@@ -2596,10 +2584,10 @@ class BrokerTest(unittest.TestCase):
         state = json.loads((self.P.sessions_state / f"{sess['id']}.json").read_text())
         self.assertEqual(state["extra"], {"allow": ["ssh:connect", "ssh:login"], "deny": ["gh:pr create"]})
         # Not a list of PROVIDER:ACTION: the launch fails, rather than run with a role it didn't mean.
-        pdir = self.tmp / "identities" / "badallow"
-        pdir.mkdir(parents=True)
-        (pdir / "broker.toml").write_text('allow = "ssh:login"\n')
-        r = subprocess.run([sys.executable, BROKER, "register", "--identity", "t", "--identity-dir", str(pdir),
+        pfile = self.tmp / "idfiles" / "badallow.toml"
+        pfile.parent.mkdir(parents=True, exist_ok=True)
+        pfile.write_text('allow = "ssh:login"\n')
+        r = subprocess.run([sys.executable, BROKER, "register", "--identity", "t", "--identity-file", str(pfile),
                             "--project", str(self.tmp / "proj")], env=self.env, capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('allow is a list of "PROVIDER:ACTION" patterns', r.stderr)
@@ -2798,10 +2786,10 @@ class BrokerTest(unittest.TestCase):
         self.assertIn('add [gh] user = "ACCOUNT"', w[0])
         self.assertIn("names no GitHub account", sess["context"])
         # --gh-user names it for one launch, over the identity's [gh] user.
-        pdir = self.tmp / "identities" / "ghuser"
-        pdir.mkdir(parents=True)
-        (pdir / "broker.toml").write_text('[gh]\nuser = "someoneelse"\n')
-        r = subprocess.run([sys.executable, BROKER, "register", "--identity", "test", "--identity-dir", str(pdir),
+        pfile = self.tmp / "idfiles" / "ghuser.toml"
+        pfile.parent.mkdir(parents=True, exist_ok=True)
+        pfile.write_text('[gh]\nuser = "someoneelse"\n')
+        r = subprocess.run([sys.executable, BROKER, "register", "--identity", "test", "--identity-file", str(pfile),
                             "--project", "/p", "--gh-user", "octo"], env=self.env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["accounts"]["gh"], "octo")
@@ -2809,12 +2797,6 @@ class BrokerTest(unittest.TestCase):
         w = []
         self.register("ops", [], user="", warnings=w)
         self.assertNotIn("[gh] user", w[0])
-
-    def test_old_persona_names_still_work(self):
-        w = []
-        sess = self.register("", [], toml='persona = "maintainer"\n', warnings=w)
-        self.assertEqual(sess["role"], "maintainer")
-        self.assertIn("persona = is now role =", w[0])
 
     def test_your_roles_add_to_built_in_ones(self):
         self.P.roles.write_text('[roles.dev]\nallow = ["git-sign:other"]\ndefault_level = { rad = "read" }\n')
@@ -2834,8 +2816,8 @@ class BrokerTest(unittest.TestCase):
         # The old form (a list per extension) is refused, with what a role has now.
         self.P.roles.write_text('[roles.dev]\ngh = ["pr merge"]\n')
         self.assertIn("role dev: gh: a role has description, default_level, allow, deny only", self.admin("roles").stdout)
-        r = subprocess.run([sys.executable, BROKER, "register", "--identity", "t", "--identity-dir",
-                            str(self.register("", [])["_pdir"]), "--project", str(self.tmp / "proj"), "--role", "dev"],
+        r = subprocess.run([sys.executable, BROKER, "register", "--identity", "t", "--identity-file",
+                            str(self.register("", [])["_file"]), "--project", str(self.tmp / "proj"), "--role", "dev"],
                            env=self.env, capture_output=True, text=True)
         self.assertIn("role dev: gh: a role has", r.stderr)
 
@@ -3227,8 +3209,6 @@ class PathsTest(unittest.TestCase):
         for env, config, data, state in cases:
             with self.subTest(env=env):
                 p = self.lay(**env)
-                self.assertFalse(p.legacy)
-                self.assertIsNone(p.notice)
                 self.assertEqual((str(p.config), str(p.data), str(p.state)), (config, data, state))
                 self.assertEqual(p.config_file, Path(config) / "config.toml")
                 self.assertEqual(p.roles, Path(config) / "roles.toml")
@@ -3239,8 +3219,8 @@ class PathsTest(unittest.TestCase):
                                  (Path(state) / "broker", Path(state) / "broker/log.jsonl", Path(state) / "broker/grants.json",
                                   Path(state) / "broker/sessions", Path(state) / "selinux"))
                 prof = p.identity("work", pid=42)
-                self.assertEqual((prof["dir"], prof["file"], prof["home"], prof["google_credentials"]),
-                                 (None, Path(config) / "identities/work.toml", Path(data) / "identities/work/home",
+                self.assertEqual((prof["file"], prof["home"], prof["google_credentials"]),
+                                 (Path(config) / "identities/work.toml", Path(data) / "identities/work/home",
                                   Path(config) / "identities/work.google-credentials.json"))
         with self.assertRaises(paths.PathError):
             self.lay(APOD_STATE_DIR="relative/state")
@@ -3264,57 +3244,10 @@ class PathsTest(unittest.TestCase):
                 prof = p.identity("work", pid=42)
                 self.assertEqual((prof["ssh_agent_sock"], prof["ssh_agent_mount"]),
                                  (Path(rt) / "ssh-work-42.sock", Path(rt) / "ssh-work-42.sock"))
-        self.assertEqual(self.lay(APOD_ROOT="/r", XDG_RUNTIME_DIR="/run/user/7").runtime, Path("/r/broker"))
-
-    def test_legacy(self):
-        p = self.lay(APOD_ROOT="/r", APOD_CONFIG_DIR="/a/c")  # APOD_ROOT: the legacy layout, whatever else is set
-        self.assertTrue(p.legacy)
-        self.assertEqual(p.notice, "legacy layout: apod migrate --layout, then unset APOD_ROOT")
-        self.assertEqual({k: str(getattr(p, k)) for k in ("config", "data", "state", "runtime", "config_file", "roles", "extensions",
-                                                          "worklog", "history", "broker", "selinux", "admin_sock",
-                                                          "agent_sock", "sessions_state", "sessions_run")},
-                         {"config": "/r", "data": "/r", "state": "/r", "config_file": "/r/broker.toml",
-                          "roles": "/r/roles.toml", "extensions": "/r/broker-extensions", "worklog": "/r/worklog",
-                          "history": "/r/history.jsonl", "broker": "/r/broker", "selinux": "/r/selinux",
-                          "admin_sock": "/r/broker/admin.sock", "agent_sock": "/r/broker/agent.sock", "runtime": "/r/broker",
-                          "sessions_state": "/r/broker/sessions", "sessions_run": "/r/broker/sessions"})
-        prof = p.identity("work", pid=42)
-        self.assertEqual((prof["dir"], prof["file"], prof["home"], prof["google_credentials"], prof["ssh_agent_sock"],
-                          prof["ssh_agent_mount"]),
-                         (Path("/r/work"), Path("/r/work/profile.toml"), Path("/r/work/home"),
-                          Path("/r/work/google-credentials.json"), Path("/r/work/agent/ssh-42.sock"), Path("/r/work/agent")))
-
-    def test_legacy_detection(self):
-        old = self.home / ".agent-pod"
-        self.assertFalse(self.lay().legacy)                   # a new install: the new layout
-        (old / "work").mkdir(parents=True)
-        (old / "broker").mkdir()
-        p = self.lay()
-        self.assertTrue(p.legacy)                             # only ~/.agent-pod: the legacy layout
-        self.assertEqual((p.config, p.notice), (old, "legacy layout: apod migrate --layout"))
-        self.assertEqual(p.identity_names(), ["work"])
-        for new in (".config/apod", ".local/share/apod", ".local/state/apod"):  # any of the new folders: the new layout
-            with self.subTest(new=new):
-                (self.home / new).mkdir(parents=True)
-                p = self.lay()
-                self.assertFalse(p.legacy)
-                # ... and ~/.agent-pod, with the identities still in it (for the old apod), is pointed out.
-                self.assertEqual(p.notice, f"{old} still has identities of the legacy layout (work), which only the old "
-                                           f"apod launches: apod migrate --layout IDENTITY moves one")
-                (old / "work").rename(old / ".work")
-                self.assertEqual(self.lay().notice,
-                                 f"{old} is there too, and isn't used: apod migrate --layout moves what's in it")
-                (old / ".work").rename(old / "work")
-                (self.home / new).rmdir()
-        self.assertTrue(self.lay().legacy)
-        (self.home / "st/apod").mkdir(parents=True)  # the new folders where the environment says they are
-        self.assertFalse(self.lay(XDG_STATE_HOME=str(self.home / "st")).legacy)
-        self.assertTrue(self.lay(XDG_STATE_HOME=str(self.home / "nonesuch")).legacy)
 
     def test_identity_names(self):
         p = self.lay()
-        for bad in ("", "-x", ".x", "a/b", "../x", "a b", "new", "broker", "worklog", "broker-extensions",
-                    "x.google-credentials"):
+        for bad in ("", "-x", ".x", "a/b", "../x", "a b", "new", "broker", "history", "x.google-credentials"):
             with self.subTest(name=bad):
                 self.assertIsNotNone(paths.name_error(bad))
                 with self.assertRaises(paths.PathError):
@@ -3331,25 +3264,24 @@ class PathsTest(unittest.TestCase):
     def test_extension_api_folders(self):
         # ROOT, for extensions written before the new layout, still holds BDIR (state, never config).
         code = "import api; print(api.ROOT, api.BDIR, api.CONFIG_DIR)"
-        for env, want in (({"APOD_CONFIG_DIR": "/n/c", "APOD_STATE_DIR": "/n/s"}, ["/n/s", "/n/s/broker", "/n/c"]),
-                          ({"APOD_ROOT": "/r"}, ["/r", "/r/broker", "/r"])):
+        for env, want in (({"APOD_CONFIG_DIR": "/n/c", "APOD_STATE_DIR": "/n/s"}, ["/n/s", "/n/s/broker", "/n/c"]),):
             r = subprocess.run([sys.executable, "-c", code], cwd=HERE / "broker", capture_output=True, text=True,
                                env=host_env(HOME="/nonexistent", **env))
             self.assertEqual(r.stdout.split(), want, r.stderr)
 
     def test_paths_command(self):
         env = dict(os.environ, HOME=str(self.home), APOD_CONFIG_DIR=str(self.home / "c"))
-        for k in ("APOD_ROOT", "APOD_DATA_DIR", "APOD_STATE_DIR"):
+        for k in ("APOD_DATA_DIR", "APOD_STATE_DIR"):
             env.pop(k, None)
         r = subprocess.run([sys.executable, BROKER, "paths", "--json", "--identity", "work"], env=env,
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         out = json.loads(r.stdout)
-        self.assertEqual((out["layout"], out["config"], out["identity"]["file"], out["identity"]["exists"]),
-                         ("xdg", str(self.home / "c"), str(self.home / "c/identities/work.toml"), False))
-        r = subprocess.run([sys.executable, BROKER, "paths", "--check-name", "migrate"], env=env, capture_output=True, text=True)
+        self.assertEqual((out["config"], out["identity"]["file"], out["identity"]["exists"]),
+                         (str(self.home / "c"), str(self.home / "c/identities/work.toml"), False))
+        r = subprocess.run([sys.executable, BROKER, "paths", "--check-name", "history"], env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
-        self.assertIn("is an apod command or folder", r.stderr)
+        self.assertIn("is an apod command, not an identity name", r.stderr)
         r = subprocess.run([sys.executable, BROKER, "paths", "--json", "--identity", "../x"], env=env, capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stdout), (2, ""))
         r = subprocess.run([sys.executable, BROKER, "paths"], env=env, capture_output=True, text=True)
@@ -3367,8 +3299,7 @@ def unix_get(sock, path):
 
 class RuntimeTest(unittest.TestCase):
     """The broker's sockets are in the runtime folder (sockets only, mode 0700, gone at logout);
-    what it keeps is in the state folder, so a session outlives a broker restart. In the legacy
-    layout, both are ~/.agent-pod/broker/."""
+    what it keeps is in the state folder, so a session outlives a broker restart."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="apod-rt-"))
@@ -3399,7 +3330,7 @@ class RuntimeTest(unittest.TestCase):
         f = Path(prof["file"])
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text('[git]\nname = "A"\nemail = "a@example.com"\n')
-        where = ["--identity-dir", str(prof["dir"])] if prof["dir"] else ["--identity-file", str(f)]
+        where = ["--identity-file", str(f)]
         r = self.broker(env, "register", "--identity", name, *where, "--project", str(self.tmp / "proj"))
         return json.loads(r.stdout)
 
@@ -3500,35 +3431,28 @@ class RuntimeTest(unittest.TestCase):
         self.broker(env, "paths", "--ensure-runtime")
         self.assertEqual(stat.S_IMODE((self.tmp / "a/b").stat().st_mode), 0o700)
 
-    def test_legacy_layout_keeps_its_sockets_in_broker(self):
-        root = self.tmp / "ap"
-        env = self.env(APOD_ROOT=str(root), XDG_RUNTIME_DIR=str(self.tmp / "unused"))
-        sess = self.register(env)
-        self.assertTrue((root / "broker/admin.sock").is_socket())
-        self.assertEqual((sess["agent"], sess["dir"]), (str(root / "broker/agent.sock"),
-                                                         str(root / "broker/sessions" / sess["id"])))
-        self.assertTrue((root / "broker/sessions" / f"{sess['id']}.json").is_file())
-        self.assertFalse((self.tmp / "unused").exists())
-
 
 class IdentityLoaderTest(unittest.TestCase):
-    """`apod-broker identity`: one identity's settings as JSON, from profile.toml or the old files."""
+    """`apod-broker identity`: one identity's settings as JSON."""
 
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="apod-identity-"))
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
-        self.env = host_env(APOD_ROOT=str(self.dir), HOME="/home/agent-test")
-        self.pdir = self.dir / "work"
-        (self.pdir / "home").mkdir(parents=True)
+        self.env = host_env(APOD_CONFIG_DIR=str(self.dir / "c"), APOD_DATA_DIR=str(self.dir / "d"),
+                            APOD_STATE_DIR=str(self.dir / "s"), APOD_RUNTIME_DIR=str(self.dir / "r"),
+                            HOME="/home/agent-test")
+        self.pfile = self.dir / "c/identities/work.toml"
+        self.pfile.parent.mkdir(parents=True)
 
     def load(self, expect=0, *extra):
-        r = subprocess.run([sys.executable, BROKER, "identity", "--identity-dir", str(self.pdir), *extra],
+        r = subprocess.run([sys.executable, BROKER, "identity", "--identity-file", str(self.pfile), *extra],
                            env=self.env, capture_output=True, text=True)
         self.assertEqual(r.returncode, expect, r.stderr)
         return (json.loads(r.stdout) if expect == 0 else None), r.stderr
 
     def write(self, name, text):
-        (self.pdir / name).write_text(textwrap.dedent(text))
+        assert name == "profile.toml", name  # the identity's one file
+        self.pfile.write_text(textwrap.dedent(text))
 
     NEW = """\
         broker = true
@@ -3556,33 +3480,10 @@ class IdentityLoaderTest(unittest.TestCase):
         user = "fryorcraken"
         """
 
-    # The same identity in the old files.
-    OLD = {
-        "broker.toml": """\
-            role = "reader"
-            scope = ["gh:fryorcraken/*", "gh-search:all"]
-            allow = ["clipboard:image"]
-            deny = ["gh:pr merge"]
-            [gh]
-            user = "fryorcraken"
-            """,
-        "env": """\
-            GIT_AUTHOR_NAME="Bot Agent"
-            GIT_AUTHOR_EMAIL=bot@example.com
-            # a comment
-            SOME_VAR='a b'
-            QUOTED="x"
-            """,
-        "mounts": "# mounts\n~/ro1\n/ro2\nrw /rw1\n",
-        "image": "myimage\n", "network": "host\n",
-        "volumes": "# a volume\napod-work-nix /nix\n", "connectors": "gdoc, todoist\n",
-    }
-
     def test_identity_toml(self):
         self.write("profile.toml", self.NEW)
         p, err = self.load()
         self.assertEqual(err, "")
-        self.assertEqual(p["format"], "profile.toml")
         self.assertEqual((p["broker"], p["role"], p["scope"], p["allow"], p["deny"]),
                          (True, "reader", ["gh:fryorcraken/*", "gh-search:all"], ["clipboard:image"], ["gh:pr merge"]))
         self.assertEqual(p["pod"], {"image": "myimage", "network": "host", "volumes": {"apod-work-nix": "/nix"},
@@ -3604,55 +3505,6 @@ class IdentityLoaderTest(unittest.TestCase):
         self.assertEqual(self.load()[0]["ssh_agent"]["ttl"], "900s")
         self.write("profile.toml", "[ssh-agent]\nkey = \"~/k\"\nttl = \"0\"\n")
         self.assertIn("[ssh-agent] ttl is '0'", self.load(2)[1])
-
-    def test_old_files(self):
-        for f, text in self.OLD.items():
-            self.write(f, text)
-        self.write("github", "other\n")
-        self.write("ssh-key", "~/key\n")
-        self.write("ssh-confirm", "")
-        p, err = self.load()
-        self.assertEqual(p["format"], "old files")
-        new = self.load_new(self.NEW)
-        for k in ("broker", "role", "scope", "allow", "deny", "pod", "git", "tables"):
-            self.assertEqual(p[k], new[k], k)
-        self.assertEqual((p["token"], p["ssh_agent"]), ({"identity": "other"}, {"key": "/home/agent-test/key", "confirm": True, "ttl": None}))
-        self.assertIn("old identity files (broker.toml, env, mounts, image, network, volumes, connectors, github, "
-                      "ssh-key, ssh-confirm): apod migrate work", err)
-        self.assertEqual(p["warnings"], [err.strip().removeprefix("apod: ")])
-        # Without broker.toml there is no broker; nothing at all: no warning either.
-        (self.pdir / "broker.toml").unlink()
-        self.assertFalse(self.load()[0]["broker"])
-        for f in self.OLD:
-            (self.pdir / f).unlink(missing_ok=True)
-        for f in ("github", "ssh-key", "ssh-confirm"):
-            (self.pdir / f).unlink()
-        p, err = self.load()
-        self.assertEqual((p["format"], p["broker"], err), ("none", False, ""))
-
-    def load_new(self, text):
-        d = self.dir / "new"
-        d.mkdir()
-        (d / "profile.toml").write_text(textwrap.dedent(text))
-        r = subprocess.run([sys.executable, BROKER, "identity", "--identity-dir", str(d)], env=self.env, capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        shutil.rmtree(d)
-        return json.loads(r.stdout)
-
-    def test_both_present_uses_identity_toml(self):
-        self.write("profile.toml", 'role = "dev"\n')
-        self.write("broker.toml", 'role = "maintainer"\n')
-        self.write("env", "GIT_AUTHOR_NAME=Old\n")
-        p, err = self.load()
-        self.assertEqual((p["role"], p["git"]), ("dev", {}))
-        self.assertIn("profile.toml is used; the old files (broker.toml, env) are ignored", err)
-        self.assertEqual(self.load(0, "--quiet")[1], "")
-
-    def test_old_persona(self):
-        self.write("broker.toml", 'persona = "maintainer"\n')
-        p, err = self.load()
-        self.assertEqual(p["role"], "maintainer")
-        self.assertIn("persona = is now role =", err)
 
     def test_a_key_after_a_table_is_refused(self):
         for k, v in (("role", '"dev"'), ("scope", '["gh:a/b"]'), ("allow", '["gh:pr list"]'), ("deny", "[]"), ("broker", "false")):
@@ -3687,113 +3539,29 @@ class IdentityLoaderTest(unittest.TestCase):
             ("[git]\nemail = \"nope\"\n", "email isn't an email address"),
             ("[ssh-agent]\nconfirm = \"yes\"\n", "confirm is true or false"),
             ("[token]\nidentity = \"a b\"\n", "identity is the name of an identity"),
-            ("[pod\n", "profile.toml"),
+            ("[pod\n", "work.toml"),
         ]
         for text, msg in bad:
             self.write("profile.toml", text)
             _, err = self.load(2)
             self.assertIn(msg, err, text)
-            self.assertIn(str(self.pdir / "profile.toml"), err)
+            self.assertIn(str(self.pfile), err)
 
-    def mount_error(self, mode, path, *, cli=False, old=False):
+    def mount_error(self, mode, path, *, cli=False):
         """The loader's answer to a mount: None when allowed, else its error."""
         args = []
-        if old:
-            (self.pdir / "profile.toml").unlink(missing_ok=True)
-            self.write("mounts", f"{mode} {path}\n")
-        elif cli:
+        if cli:
             self.write("profile.toml", "")
             args = [f"--{mode}", str(path)]
         else:
             self.write("profile.toml", f'[pod]\n{mode} = ["{path}"]\n')
-        r = subprocess.run([sys.executable, BROKER, "identity", "--identity-dir", str(self.pdir), *args],
+        r = subprocess.run([sys.executable, BROKER, "identity", "--identity-file", str(self.pfile), *args],
                            env=self.env, capture_output=True, text=True)
         return r.stderr if r.returncode else None
 
-    def test_mount_guard(self):
-        root = self.dir
-        for d in ("worklog/s1", "broker", "work/home/.claude/projects/-p", "evil/home/.claude"):
-            (root / d).mkdir(parents=True, exist_ok=True)
-        (root / "history.jsonl").write_text("")
-        (root / "broker/log.jsonl").write_text("")
-        (root / "work/home/.claude/projects/-p/s1.jsonl").write_text("")
-        # Symlinks a pod could make where it writes: its transcripts folder to its .claude (its login),
-        # one in its transcripts out of apod's folders, a file of its work log; and a loop.
-        (root / "evil/home/.claude/projects").symlink_to("..")
-        tr = root / "work/home/.claude/projects"
-        (tr / "out").symlink_to("/etc")
-        (root / "worklog/s1/note.md").symlink_to("/etc/passwd")
-        (root / "work/home/loop").symlink_to("loop")
-        # ... and yours, outside apod's folder, to a pod's.
-        review = self.dir.parent / f"{self.dir.name}-review"
-        review.symlink_to(root / "evil/home/.claude/projects")
-        self.addCleanup(review.unlink)
-        for how in ({}, {"cli": True}, {"old": True}):
-            # Refused: the apod folder, what's in it, what holds it, and the checkout.
-            for path in (root, root / "work", root / "work/home", root / "broker", root / "broker/sessions",
-                         root / "roles.toml", root / "worklog/../broker", root.parent, "/", HERE, HERE / "broker",
-                         HERE / "apod", HERE.parent):
-                for mode in ("ro", "rw"):
-                    err = self.mount_error(mode, path, **how)
-                    if mode == "ro" and path in (HERE, HERE / "broker", HERE / "apod", HERE.parent):
-                        self.assertIsNone(err, f"ro {path} {how}")  # the checkout is only read
-                        continue
-                    self.assertIn(f"{mode} mount {path}", err or f"allowed {mode} {path} {how}")
-                    self.assertIn("is refused", err)
-            # Allowed: read-only, the worklog and what's in it, the history, the broker's log, a
-            # identity's transcripts and what's in them.
-            for path in (root / "worklog", root / "worklog/s1", root / "worklog/s1/worklog.md", root / "history.jsonl",
-                         root / "broker/log.jsonl", tr, tr / "-p", tr / "-p/s1.jsonl", "/etc", "~/projects"):
-                self.assertIsNone(self.mount_error("ro", path, **how), f"{path} {how}")
-            # ... but not read-write, nor by a path that leads elsewhere.
-            for path in (root / "worklog", root / "worklog/s1", root / "history.jsonl", root / "broker/log.jsonl", tr,
-                         tr / "-p"):
-                self.assertIn("is refused", self.mount_error("rw", path, **how) or "")
-            for path in (root / "worklog/s1/../../broker", tr / "..", tr / "-p/../../.credentials.json",
-                         root / "broker/home/.claude/projects"):
-                self.assertIn("is inside apod's folder", self.mount_error("ro", path, **how) or f"allowed ro {path}")
-            # A path through a symlink in apod's folder, wherever it leads; the folders with one in them
-            # (tr, the worklog) are fine.
-            for path, link in ((root / "evil/home/.claude/projects", root / "evil/home/.claude/projects"),
-                               (review, root / "evil/home/.claude/projects"), (tr / "out", tr / "out"),
-                               (tr / "out/hostname", tr / "out"), (root / "worklog/s1/note.md", root / "worklog/s1/note.md")):
-                for mode in ("ro", "rw"):
-                    self.assertIn(f"{mode} mount {path} is refused: it goes through {str(link).replace(str(root), str(root.resolve()))}, "
-                                  f"a symlink in apod's folder", self.mount_error(mode, path, **how) or f"allowed {mode} {path}")
-            self.assertIn("too many levels of symlinks", self.mount_error("ro", root / "work/home/loop", **how) or "")
-            # Your home folder: not read-write; folders in it are fine.
-            self.assertIn("is your home folder", self.mount_error("rw", "~", **how) or "")
-            self.assertIn("is your home folder", self.mount_error("rw", "/home/agent-test", **how) or "")
-            self.assertIsNone(self.mount_error("rw", "~/projects", **how))
-            self.assertIsNone(self.mount_error("ro", "~", **how))
-        # A symlink to the apod folder is the apod folder.
-        link = self.dir.parent / f"{self.dir.name}-link"
-        link.symlink_to(root)
-        self.addCleanup(link.unlink)
-        err = self.mount_error("rw", link)
-        self.assertIn(f"is apod's folder {root.resolve()}", err or "")
-        self.assertIn("(" + str(root.resolve()) + ")", err)
-        # What it says, and the same for the old mounts file.
-        err = self.mount_error("rw", root / "work")
-        self.assertIn(str(self.pdir / "profile.toml"), err)
-        self.assertIn("is inside apod's folder", err)
-        self.assertIn("rewrite its own configuration", err)
-        self.assertIn(f"{root.resolve()}/history.jsonl, {root.resolve()}/broker/log.jsonl, {root.resolve()}/images and "
-                      f"{root.resolve()}/<identity>/home/.claude/projects are allowed.)", err)
-        self.assertIn(str(self.pdir / "mounts"), self.mount_error("rw", root, old=True))
-        self.assertTrue(self.mount_error("rw", root, cli=True).startswith("apod: --rw: rw mount"))
-        # The launch folder is mounted anyway: no check (a pod working on apod itself).
-        self.write("profile.toml", "")
-        r = subprocess.run([sys.executable, BROKER, "identity", "--identity-dir", str(self.pdir), "--project", str(HERE),
-                            "--rw", str(HERE)], env=self.env, capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-
     def test_a_identity_file_in_the_new_layout(self):
-        """identities/NAME.toml: one file, with its home in the data folder; no old files there."""
-        env = dict(self.env, APOD_CONFIG_DIR=str(self.dir / "c"), APOD_DATA_DIR=str(self.dir / "d"),
-                   APOD_STATE_DIR=str(self.dir / "s"))
-        del env["APOD_ROOT"]
-        (self.dir / "c/identities").mkdir(parents=True)
+        """identities/NAME.toml: one file, with its home in the data folder."""
+        env = self.env
         (self.dir / "c/identities/work.toml").write_text(textwrap.dedent(self.NEW))
         (self.dir / "c/identities/env").write_text("GIT_AUTHOR_NAME=Old\n")  # not an identity's file: ignored
         runs = [["--identity", "work"], ["--identity-file", str(self.dir / "c/identities/work.toml")]]
@@ -3801,37 +3569,29 @@ class IdentityLoaderTest(unittest.TestCase):
             r = subprocess.run([sys.executable, BROKER, "identity", *args], env=env, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             p = json.loads(r.stdout)
-            self.assertEqual((p["name"], p["dir"], p["file"], p["home"], p["format"]),
-                             ("work", None, str(self.dir / "c/identities/work.toml"), str(self.dir / "d/identities/work/home"),
-                              "profile.toml"))
+            self.assertEqual((p["name"], p["file"], p["home"]),
+                             ("work", str(self.dir / "c/identities/work.toml"), str(self.dir / "d/identities/work/home")))
             self.assertEqual(p["git"], {"name": "Bot Agent", "email": "bot@example.com"})
             self.assertEqual(r.stderr, "")
         for args, msg in ((["--identity", "nope"], f"no identity nope: {self.dir}/c/identities/nope.toml doesn't exist"),
-                          (["--identity", "new"], "is an apod command or folder"),
+                          (["--identity", "new"], "is an apod command, not an identity name"),
                           (["--identity", "x.google-credentials"], "ends in .google-credentials"),
                           (["--identity-file", "work.txt"], "an identity's file ends in .toml")):
             r = subprocess.run([sys.executable, BROKER, "identity", *args], env=env, capture_output=True, text=True)
             self.assertEqual(r.returncode, 2, args)
             self.assertIn(msg, r.stderr)
-        # apod migrate: nothing to do in this layout.
-        r = subprocess.run([sys.executable, BROKER, "migrate", "--all"], env=env, capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("an identity is one file already", r.stderr)
 
     def test_mount_guard_new_layout(self):
         """The four folders of the new layout, and the read-only exceptions in them."""
         d = self.dir
         env = dict(self.env, APOD_CONFIG_DIR=str(d / "c"), APOD_DATA_DIR=str(d / "d"), APOD_STATE_DIR=str(d / "s"),
                    APOD_RUNTIME_DIR=str(d / "r"), HOME=str(d / "h"))
-        del env["APOD_ROOT"]
-        for x in ("c/identities", "c/extensions", "d/identities/work/home/.claude/projects/-p", "d/identities/evil/home/.claude",
-                  "d/worklog/s1", "s/broker/sessions", "r/sessions/x", "h/.agent-pod/old/home/.claude/projects",
-                  "h/.agent-pod/worklog/s0", "h/.agent-pod/broker"):
+        for x in ("h", "c/extensions", "d/identities/work/home/.claude/projects/-p", "d/identities/evil/home/.claude",
+                  "d/worklog/s1", "s/broker/sessions", "r/sessions/x"):
             (d / x).mkdir(parents=True)
         for f in ("c/config.toml", "c/roles.toml", "s/history.jsonl", "s/broker/log.jsonl", "s/broker/grants.json",
                   "d/worklog/s1/worklog.md", "d/identities/work/home/.claude/projects/-p/s1.jsonl",
-                  "d/identities/work/home/.claude/.credentials.json", "h/.agent-pod/roles.toml",
-                  "h/.agent-pod/history.jsonl", "h/.agent-pod/broker/log.jsonl", "h/.agent-pod/broker/grants.json"):
+                  "d/identities/work/home/.claude/.credentials.json"):
             (d / f).write_text("")
         (d / "d/identities/evil/home/.claude/projects").symlink_to("..")  # leads to its login
         tr = d / "d/identities/work/home/.claude/projects"
@@ -3863,11 +3623,6 @@ class IdentityLoaderTest(unittest.TestCase):
                                (d / "s", "is apod's state folder"), (d / "s/broker/grants.json", "is inside apod's state folder"),
                                (d / "s/broker/sessions", "is inside apod's state folder"),
                                (d / "r", "is apod's runtime folder"), (d / "r/sessions/x", "is inside apod's runtime folder"),
-                               # The old apod's, beside this one: its identities' settings and logins, its roles.
-                               (d / "h/.agent-pod", "is apod's legacy folder"),
-                               (d / "h/.agent-pod/old/home", "is inside apod's legacy folder"),
-                               (d / "h/.agent-pod/roles.toml", "is inside apod's legacy folder"),
-                               (d / "h/.agent-pod/broker/grants.json", "is inside apod's legacy folder"),
                                (d, "contains apod's config folder"), ("/", "contains apod's config folder"),
                                (HERE, "is the apod checkout")):
                 for mode in (("rw",) if path == HERE else ("ro", "rw")):
@@ -3878,9 +3633,7 @@ class IdentityLoaderTest(unittest.TestCase):
             # Read-only, the work logs, the history, the broker's log and an identity's transcripts are
             # fine; not read-write. The old apod's too, for a pod that reviews both while the two run.
             for path in (d / "d/worklog", d / "d/worklog/s1", d / "d/worklog/s1/worklog.md", d / "s/history.jsonl",
-                         d / "s/broker/log.jsonl", tr, tr / "-p", tr / "-p/s1.jsonl", d / "h/.agent-pod/worklog",
-                         d / "h/.agent-pod/worklog/s0", d / "h/.agent-pod/history.jsonl",
-                         d / "h/.agent-pod/broker/log.jsonl", d / "h/.agent-pod/old/home/.claude/projects"):
+                         d / "s/broker/log.jsonl", tr, tr / "-p", tr / "-p/s1.jsonl"):
                 self.assertIsNone(err("ro", path, cli), path)
                 self.assertIn("is refused", err("rw", path, cli) or f"allowed rw {path}")
             # Not the home around the transcripts, by a path or by a symlink a pod made there; not a
@@ -3894,18 +3647,10 @@ class IdentityLoaderTest(unittest.TestCase):
                                (d / "d/worklog/s1/note.md", d / "d/worklog/s1/note.md")):
                 self.assertIn(f"ro mount {path} is refused: it goes through {link}, a symlink in apod's data folder",
                               err("ro", path, cli) or f"allowed ro {path}")
-            self.assertIn("is inside apod's legacy folder", err("ro", d / "h/.agent-pod/broker/home/.claude/projects", cli)
-                          or "allowed the broker's home")
         e = err("rw", d / "r")
         self.assertIn("holds the broker's sockets", e)
-        self.assertIn(f"(Only read-only mounts of {d}/d/worklog, {d}/s/history.jsonl, {d}/s/broker/log.jsonl, {d}/c (but its identities/ and presets/), "
-                      f"{d}/h/.agent-pod/worklog, {d}/h/.agent-pod/history.jsonl, {d}/h/.agent-pod/broker/log.jsonl, "
-                      f"{d}/d/identities/<identity>/home/.claude/projects and "
-                      f"{d}/h/.agent-pod/<identity>/home/.claude/projects are allowed.)", e)
-        # Without the old folder, only the new layout's.
-        shutil.rmtree(d / "h/.agent-pod")
         self.assertIn(f"(Only read-only mounts of {d}/d/worklog, {d}/s/history.jsonl, {d}/s/broker/log.jsonl, {d}/c (but its identities/ and presets/) and "
-                      f"{d}/d/identities/<identity>/home/.claude/projects are allowed.)", err("rw", d / "r"))
+                      f"{d}/d/identities/<identity>/home/.claude/projects are allowed.)", e)
         self.assertIn(str(pf), e)
         # A data folder that's a symlink (moved to another disk, say): what's in it is as before.
         (d / "dlink").symlink_to(d / "d")
@@ -3922,7 +3667,7 @@ class IdentityLoaderTest(unittest.TestCase):
             self.assertIsNone(err("ro", path), path)
 
     def test_needs_no_broker_and_no_extensions(self):
-        # The old-files reading too: nothing is started, and the user's extensions aren't run.
+        # Nothing is started, and the user's extensions aren't run.
         ext = self.dir / "broker-extensions"
         ext.mkdir()
         (ext / "boom.py").write_text(f'open({str(self.dir / "ran")!r}, "w").write("x")\n')

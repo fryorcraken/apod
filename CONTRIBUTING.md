@@ -12,9 +12,9 @@ agents alike.
 | `apod`                   | The launcher (bash): identities, mounts, the pod's command line, `apod history`, `apod resume`.                                                                                            |
 | `_apod`                  | zsh completion for `apod`.                                                                                                                                                               |
 | `apod-broker`, `broker/` | The broker: `core.py` (sessions, scope and levels, roles, approvals, admin commands), `api.py` (what extensions may import), `gitwire.py`, `tui.py`, `pod-shim` (the pod-side commands). |
-| `broker/paths.py`        | Where apod's files are (the XDG layout, or the legacy `~/.agent-pod`): everything asks it, `apod` through `apod-broker paths --json`.                                                    |
+| `broker/paths.py`        | Where apod's files are (the XDG layout): everything asks it, `apod` through `apod-broker paths --json`.                                                    |
 | `broker/images.py`       | The order `apod images rebuild` builds the images in, from their Containerfiles (`apod-broker images-order`).                                                                            |
-| `broker/identities.py`     | Reads an identity and its presets (`apod-broker identity`, `apod-broker presets`), the mount guard, `apod migrate`.                                                                         |
+| `broker/identities.py`     | Reads an identity and its presets (`apod-broker identity`, `apod-broker presets`), the mount guard.                                                                         |
 | `extensions/`            | The shipped broker extensions, one file each.                                                                                                                                            |
 | `roles.toml`             | The built-in roles: named sets of default levels.                                                                                                                                        |
 | `tests/test_broker.py`   | The broker's tests: a real broker, throwaway apod folders, stub programs; `paths.py`, the identity loader and `gitwire.py`'s pack reader.                                                 |
@@ -57,7 +57,7 @@ Then:
 
 ```sh
 python3 tests/test_broker.py            # the broker and its extensions, about three minutes
-python3 tests/test_apod.py              # the launcher: podman command lines, migrations, the wizard, and
+python3 tests/test_apod.py              # the launcher: podman command lines, the wizard, and
                                         # _apod's --scope completion, in a zsh driven through zsh/zpty (with zsh)
 KEEP=1 python3 tests/test_broker.py     # keep the temporary folders to look at the broker's logs
 bash -n apod && zsh -n _apod && shellcheck apod
@@ -67,19 +67,19 @@ GitHub Actions runs all of these on every push and pull request to the GitHub mi
 3.11 and the newest (`.github/workflows/tests.yml`).
 
 The tests run git with your identity and git config switched off, so in an apod pod they never
-ask your broker to sign their commits. The legacy layout's tests put their sockets under `tmp/`:
+ask your broker to sign their commits. The tests put their sockets under `tmp/`:
 if the checkout's path is too long for that, `APOD_TEST_TMP=/tmp/x` puts the temporary folders
 there (the new layout's sockets are in a short runtime folder anyway). The completion test needs
 zsh; in a pod without it, `dnf download zsh` and `rpm2archive` unpack one without root: put its
 `usr/bin` first on `PATH` and its folder in `APOD_TEST_ZSH_ROOT`.
 
 Don't test with your real apod folders (`~/.config/apod`, `~/.local/share/apod`,
-`~/.local/state/apod`, `$XDG_RUNTIME_DIR/apod`, or `~/.agent-pod`): they hold real tokens and
+`~/.local/state/apod`, `$XDG_RUNTIME_DIR/apod`): they hold real tokens and
 keys, and the runtime folder is your running broker's. Use throwaway ones under `tmp/`, set with
 `APOD_CONFIG_DIR`, `APOD_DATA_DIR`, `APOD_STATE_DIR` and `APOD_RUNTIME_DIR` (a short one: unix
-socket paths are limited to 108 bytes), or `APOD_ROOT` for the legacy layout, and, for `apod`
+socket paths are limited to 108 bytes), and, for `apod`
 itself, a stub `podman` first on `PATH` that records its arguments. The tests do this: they set
-their own, and drop yours (`APOD_ROOT`, `APOD_*_DIR`, `XDG_*_HOME`, `XDG_RUNTIME_DIR`). Changes to mounts, labels, ssh-agent, networking or images also need a check in a
+their own, and drop yours (`APOD_*_DIR`, `XDG_*_HOME`, `XDG_RUNTIME_DIR`). Changes to mounts, labels, ssh-agent, networking or images also need a check in a
 real pod; say which commands you ran.
 
 ## Publishing

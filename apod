@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # apod <identity> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]
 # Run a coding agent in a podman container as a given GitHub identity.
-# Per identity: a persistent $HOME and an identity.toml (where: broker/paths.py, through apod-broker
-# paths): git identity, extra mounts, image, environment... and either the broker (no credentials
+# Per identity: a persistent $HOME and an identity file (where: broker/paths.py, through apod-broker
+# paths): git identity, keys, extra mounts, image, environment... and either the broker (no credentials
 # in the pod, the host's apod broker acts for it: gh, GitHub and Radicle remotes, commit signing,
-# ssh) or the podman secret gh-<identity> (GitHub token). In the legacy layout (~/.agent-pod),
-# identities in the old files are read as before (apod migrate converts them). apod-broker identity
-# reads them all: see broker/identities.py. A preset (-p, presets/NAME.toml in the config folder) is
+# ssh) or the podman secret gh-<identity> (GitHub token). apod-broker identity reads it: see
+# broker/identities.py. A preset (-p, presets/NAME.toml in the config folder) is
 # a kind of job any identity can launch with: pod settings (image, mounts, network, volumes,
 # environment), and a scope for the broker, as --scope gives.
 set -euo pipefail
@@ -32,7 +31,7 @@ read_session() {
 
 usage() {
   echo "usage: apod <identity> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]" >&2
-  echo "       apod new [identity] | migrate [identity|--all] | migrate --layout [identity] | resume [--list|--latest|--claude] [launch options] [dir] | resume --done [dir] | history | ps | vnc [--port [N]] [pod] | identities | presets | images [list|rebuild [--dry-run]] [--system|--user] [IMAGE...] [-- podman build args...] | token <identity> [--rm] | google-auth <identity>" >&2
+  echo "       apod new [identity] | resume [--list|--latest|--claude] [launch options] [dir] | resume --done [dir] | history | ps | vnc [--port [N]] [pod] | identities | presets | images [list|rebuild [--dry-run]] [--system|--user] [IMAGE...] [-- podman build args...] | token <identity> [--rm] | google-auth <identity>" >&2
   echo "       apod broker [ui]|log [-f] [-n N]|pending|allow ID [--session|--identity]|deny ID|sessions|roles|grants|scopes [KIND]|keys|restart|stop" >&2
   echo "       apod selinux [install|remove|status]" >&2
   exit 2
@@ -73,16 +72,12 @@ need_python() {
     exit 2
   }
 }
-# Where apod's files are (broker/paths.py: the new layout, or the legacy ~/.agent-pod), as JSON:
-# load_paths [--identity NAME [--pid PID]] sets $paths, P runs a jq filter on it. The first call
-# in a run says when the legacy layout is in use.
+# Where apod's files are (broker/paths.py), as JSON: load_paths [--identity NAME [--pid PID]] sets
+# $paths, P runs a jq filter on it.
 paths=
 load_paths() {
-  local n
   need_python
   paths=$(python3 "$apoddir/apod-broker" paths --json "$@") || exit 2
-  n=$(jq -r '.notice // empty' <<< "$paths")
-  if [ -n "$n" ] && [ -z "${APOD_NOTICE_SHOWN:-}" ]; then echo "apod: $n" >&2; export APOD_NOTICE_SHOWN=1; fi
 }
 P() { jq -r "$@" <<< "$paths"; }
 # For shell completion.
@@ -133,11 +128,6 @@ case ${1:-} in
       *) echo "usage: apod selinux [install|remove|status]" >&2; exit 2 ;;
     esac
     exit ;;
-  migrate)
-    # Old identity files (env, mounts, broker.toml...) to one identity.toml; the old files move to .old/.
-    # --layout: the legacy layout (~/.agent-pod) to the new one (broker/migrate_layout.py).
-    need_python
-    shift; exec python3 "$apoddir/apod-broker" migrate "$@" ;;
   google-auth)
     [ $# -ge 2 ] || { echo "usage: apod google-auth <identity>" >&2; exit 2; }
     load_paths --identity "$2"
@@ -321,7 +311,7 @@ case ${1:-} in
     while [ $# -gt 0 ]; do
       case $1 in
         --list) mode=list ;; --latest) mode=latest ;; --claude) mode=claude ;; --done) mode=mark ;;
-        -p|--preset|-i|--image|-c|--connectors|-m|--ro|--rw|--role|--persona|--gh-user|--scope)
+        -p|--preset|-i|--image|-c|--connectors|-m|--ro|--rw|--role|--gh-user|--scope)
           [ $# -ge 2 ] || rusage; more+=("$1" "$2"); shift ;;
         --no-broker) more+=("$1") ;;
         -a) echo "apod: resume relaunches the session's own agent: -a doesn't apply" >&2; exit 2 ;;
@@ -362,7 +352,7 @@ case ${1:-} in
         if [ "$o" = --no-broker ]; then nobroker=1; continue; fi
         v=${more[++i]}
         case $o in
-          --role|--persona) rgiven[--role]=1; broker=1 ;;
+          --role) rgiven[--role]=1; broker=1 ;;
           --gh-user) rgiven[--gh-user]=1; broker=1 ;;
           --scope) rscope[$v]=1; broker=1 ;;
           -i|--image) rgiven[-i]=1 ;;
@@ -377,7 +367,7 @@ case ${1:-} in
         if [ "$o" = --no-broker ]; then [ -n "$broker" ] || ropts+=("$o"); continue; fi
         v=${opts[++i]}
         case $o in
-          --role|--persona) [ -z "$nobroker${rgiven[--role]:-}" ] || continue ;;
+          --role) [ -z "$nobroker${rgiven[--role]:-}" ] || continue ;;
           --gh-user) [ -z "$nobroker${rgiven[--gh-user]:-}" ] || continue ;;
           --scope) [ -z "$nobroker${rscope[$v]:-}${rbad[$v]:-}" ] || continue ;;
           -i|--image) [ -z "${rgiven[-i]:-}" ] || continue ;;
@@ -653,7 +643,7 @@ EOF
       else
         load_paths --identity "$name"
         if [ "$(P .identity.exists)" = true ]; then
-          warn "$(P '.identity.dir // .identity.file') already exists: edit it instead (docs/reference.md#identitytoml)."; [ -z "${2:-}" ] || exit 2
+          warn "$(P .identity.file) already exists: edit it instead (docs/reference.md#identitytoml)."; [ -z "${2:-}" ] || exit 2
         else break; fi
       fi
       name=
@@ -835,7 +825,7 @@ EOF
     fi
     mkdir -p "$phome" "$(dirname "$pfile")"
     printf '%s' "$toml" > "$pfile"
-    section "Created $(P '.identity.dir // .identity.file'). Next:"
+    section "Created $(P .identity.file). Next:"
     [ -z "$ghnew" ] || echo "  gh auth login --hostname github.com   # as $ghuser; then gh auth switch back to yours" >&2
     if [ -n "$signkey" ] && [ -n "$ghuser" ]; then
       echo "  # Verified signatures on GitHub: add $(tilde "$signkey").pub as a signing key of the committing account" >&2
@@ -881,7 +871,7 @@ proj=
 climounts=()  # "mode path" entries from --ro/--rw, for this run only
 connectors=() # claude.ai connector groups enabled for this run (-c)
 role=      # broker role for this run (--role: its default levels), else the identity's
-nobroker=  # --no-broker: no broker for this run, even with a broker.toml
+nobroker=  # --no-broker: no broker for this run, even for an identity with broker = true
 ghuser=    # --gh-user: the host gh account the broker acts as for this run, over [gh] user
 scopes=()     # extra broker scope for this run (--scope)
 sname=        # -n/--name: session name (claude --name; opencode: a session with this title)
@@ -897,8 +887,6 @@ while [ $# -gt 0 ]; do
     -m|--ro)    [ $# -ge 2 ] || usage; climounts+=("ro $2"); recopts+=(--ro "$(realpath -m "$2")"); shift 2 ;;
     --rw)       [ $# -ge 2 ] || usage; climounts+=("rw $2"); recopts+=(--rw "$(realpath -m "$2")"); shift 2 ;;
     --role)     [ $# -ge 2 ] || usage; role=$2; recopts+=("$1" "$2"); shift 2 ;;
-    --persona)  [ $# -ge 2 ] || usage; role=$2; recopts+=(--role "$2"); shift 2
-                echo "apod: --persona is now --role" >&2 ;;
     --no-broker) nobroker=1; recopts+=("$1"); shift ;;
     --gh-user)  [ $# -ge 2 ] || usage; ghuser=$2; recopts+=("$1" "$2"); shift 2 ;;
     --scope)    [ $# -ge 2 ] || usage; scopes+=("$2"); recopts+=("$1" "$2"); shift 2 ;;
@@ -913,15 +901,11 @@ proj=$(realpath "${proj:-$PWD}")
 load_paths --identity "$identity" --pid $$
 phome=$(P .identity.home)
 if [ "$(P .identity.exists)" != true ]; then
-  known=$(P '.all_identities | keys | join(" ")') lr=$(P .legacy_root)
-  if [ "$(P .legacy)" = false ] && [ -d "$lr/$identity" ]; then  # (legacy) left beside the new layout
-    echo "apod: no identity named $identity${known:+ (identities: $known)}; $lr/$identity is an identity of the legacy layout, which isn't used once one of the new layout's folders is there (apod broker paths): apod migrate --layout $identity moves it" >&2
-    exit 2
-  fi
+  known=$(P '.all_identities | keys | join(" ")')
   echo "apod: no identity named $identity${known:+ (identities: $known)}; to create it, see README, Quick start" >&2
   exit 2
 fi
-# The identity's settings, from its identity.toml (or its old files), checked, with the presets'
+# The identity's settings, from its file, checked, with the presets'
 # over its own (-p): JSON from apod-broker identity. pget runs a jq filter on it; plist one
 # that prints NUL-terminated records.
 ldargs=(--identity "$identity" --project "$proj" --quiet)  # --ro/--rw: refused if they'd expose apod's own files
@@ -945,7 +929,7 @@ while IFS=$'\t' read -r vname vpath; do
 done < <(pget '.pod.volumes | to_entries[] | [.key, .value] | @tsv')
 
 # Broker: when the identity uses it (broker = true, the default of an identity.toml; an old identity
-# with a broker.toml), or --role, --scope or --gh-user is given, or a preset sets a scope;
+# with broker = false), or --role, --scope or --gh-user is given, or a preset sets a scope;
 # --no-broker turns it off. The presets' scope adds to the identity's, as --scope does: the broker
 # reads the identity's file, not the presets, so theirs go to it with the launch's (--scope-in,
 # which names the preset's file).
@@ -1322,7 +1306,7 @@ if [ -n "$usebroker" ]; then
   # The broker reads the identity from where this run found it (the broker may run with another
   # environment).
   regargs=(--id "$(uuidgen | tr -d - | cut -c1-12)" --identity "$identity" --project "$proj")
-  if [ "$(P .identity.dir)" != null ]; then regargs+=(--identity-dir "$(P .identity.dir)"); else regargs+=(--identity-file "$(P .identity.file)"); fi
+  regargs+=(--identity-file "$(P .identity.file)")
   [ -z "$role" ] || regargs+=(--role "$role")
   [ -z "$ghuser" ] || regargs+=(--gh-user "$ghuser")
   [ -z "$network" ] || regargs+=(--network "$network")
@@ -1716,7 +1700,7 @@ fi
 # Dedicated ssh-agent for this run: asks for the key's passphrase here, drops the key after
 # the key TTL (default 4h), confirms each use if [ssh-agent] confirm is true, and is
 # killed when the pod exits. Its socket is in apod's runtime folder (made private here), and the
-# pod gets that socket alone (the legacy layout: <identity>/agent/). SELinux: see sockopts above;
+# pod gets that socket alone. SELinux: see sockopts above;
 # with the module, the agent runs at level s0 so that the pod may connect to it. runcon starts sh,
 # which execs ssh-agent: the policy refuses runcon's own exec of ssh-agent (Permission denied),
 # and this way the agent is what the broker's is, unconfined_t at s0, which the module lets pods reach.

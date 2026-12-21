@@ -367,9 +367,7 @@ The pattern:
 2. Start `apod-broker serve` with those variables set, and `APOD_BROKER_ASK_TIMEOUT=4` so that
    requests that wait fail quickly.
 3. `apod-broker register --identity test --identity-file FILE --project /p --role ROLE`, with the
-   identity in `FILE` (`NAME.toml`; or `--identity-dir DIR`, a legacy identity folder, with its
-   `identity.toml` or the old files: `broker.toml`, `env`...; `apod-broker identity --identity-file
-   FILE` shows how it's read). It prints the registration as JSON: `dir` holds the pod's
+   identity in `FILE` (`NAME.toml`; `apod-broker identity --identity-file FILE` shows how it's read). It prints the registration as JSON: `dir` holds the pod's
    `broker.sock`, plus `env`, `mounts`, `context`, `providers`.
 4. Call the socket, or run your client with `APOD_BROKER_SOCK` pointing at it. Cover what's
    allowed, what's out of scope, what the target's level doesn't allow, and input that's malformed.
@@ -406,14 +404,12 @@ object the same attributes:
 **`configure(sess, cfg, reg, out)`:**
 
 - `cfg` is your table: `~/.config/apod/config.toml`'s, overridden key by key by the identity's
-  `identity.toml` table (`{}` if neither has one). What `configure` gets is the same however the
-  identity is written (`identity.toml` or the old files); `[pod]`, `[git]`, `[token]` and `[ssh-agent]`
+  `identity.toml` table (`{}` if neither has one). `[pod]`, `[git]`, `[token]` and `[ssh-agent]`
   are the identity's own tables, so don't name an extension that. A table with `enabled = false` never reaches you: the broker
   leaves your extension off for that identity and tells the agent so. Its `default_level` key is
   the core's (your kinds' defaults).
 - `reg` is the registration: `id`, `identity`, `identity_file` (the file the settings came from, or
-  would be, for messages: `identities/NAME.toml`), `identity_dir` (the identity's folder, in the legacy
-  layout only), `project` (the host path), `role` and
+  would be, for messages: `identities/NAME.toml`), `project` (the host path), `role` and
   `gh_user` (when given at launch), `scope` (the launch's `--scope` entries), `remotes` (the
   project's git remote URLs), `origin` (its `origin` remote's URL, when it has one).
 - `configure` runs once per pod: after a broker restart, sessions come back from disk and only
@@ -544,7 +540,7 @@ other requests of the same pod run at the same time, in other threads.
 | `AGENT`                                       | The broker's ssh-agent socket (for `SSH_AUTH_SOCK` when you sign with a key it holds).                                                                                                                                                                                                     |
 | `BDIR`                                        | The broker's state folder (`~/.local/state/apod/broker`). Use `BDIR / "tmp"` for scratch files; it's emptied when the broker starts.                                                                                                                                                       |
 | `CONFIG_DIR`                                  | apod's config folder (`~/.config/apod`: `config.toml`, `roles.toml`, `extensions/`). Read it; don't keep state there.                                                                                                                                                                      |
-| `ROOT`                                        | The folder that holds `BDIR` (`~/.local/state/apod`), for extensions written before the new layout: `ROOT / "broker"` is still `BDIR`. In the [legacy layout](docs/reference.md#where-apod-keeps-its-files), `ROOT` and `CONFIG_DIR` are both `~/.agent-pod`. Use `BDIR` and `CONFIG_DIR`. |
+| `ROOT`                                        | The folder that holds `BDIR` (`~/.local/state/apod`), for extensions written before the new layout: `ROOT / "broker"` is still `BDIR`. |
 | `POD_DIR`, `SHIM`                             | Where `sess.dir` is in the pod; the shipped pod-side script (`broker/pod-shim`).                                                                                                                                                                                                           |
 | `RUNTIME`                                     | apod's runtime folder (`$XDG_RUNTIME_DIR/apod`), private: for sockets on the host that only you should reach (`display` serves `display/<id>.sock` there). Pods mount only their own folders from it (`sess.dir`, and a per-run ssh-agent's socket).                                       |
 | `ASK_TIMEOUT`                                 | How long a request waits for approval, in seconds (`0`: refused at once).                                                                                                                                                                                                                  |
