@@ -40,6 +40,18 @@ TTL_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 MAX_TTL = 2**31 - 1
 
 
+def check_ttl(ttl, where):
+    """A TTL setting as ssh-add -t takes it (a bare number of seconds gets "s"); PathError,
+    naming `where`, for one it wouldn't take."""
+    if isinstance(ttl, int) and not isinstance(ttl, bool):
+        ttl = str(ttl)  # seconds
+    secs = ttl_seconds(ttl) if isinstance(ttl, str) else 0
+    if not 0 < secs <= MAX_TTL:
+        raise PathError(f"{where} is {ttl!r}: use seconds or a time like 30m, 4h, 1d or 1h30m, "
+                        f"from 1 second to {MAX_TTL} seconds (ssh-add -t; 0 would never expire)")
+    return ttl + "s" if ttl.isdigit() else ttl
+
+
 def ttl_seconds(ttl):
     """A time as ssh-add -t reads it, in seconds; 0 for one it wouldn't take."""
     if not ttl or not TTL.fullmatch(ttl):
@@ -250,25 +262,32 @@ class Layout:
             raise PathError(f"preset {name}: presets are in the new layout only (apod migrate --layout)")
         return self.presets / f"{name}.toml"
 
-    def key_ttl(self):
-        """How long a key stays in an ssh-agent (ssh-add -t): $APOD_SSH_TTL, else `ttl` in the
-        [keys] table of config.toml, else 4h. A bare number is seconds ("600s" is returned).
-        Raises PathError for a value ssh-add wouldn't take."""
-        ttl, where = self.env.get("APOD_SSH_TTL"), "$APOD_SSH_TTL"
-        if not ttl:
-            try:
-                data = tomllib.loads(self.config_file.read_text()) if self.config_file.is_file() else {}
-            except (OSError, ValueError) as e:  # ValueError: TOMLDecodeError, UnicodeDecodeError
-                raise PathError(f"{self.config_file}: {e}")
-            keys = data.get("keys", {})
-            ttl, where = keys.get("ttl", "4h") if isinstance(keys, dict) else "4h", f"{self.config_file}: [keys] ttl"
-        if isinstance(ttl, int) and not isinstance(ttl, bool):
-            ttl = str(ttl)  # seconds
-        secs = ttl_seconds(ttl) if isinstance(ttl, str) else 0
-        if not 0 < secs <= MAX_TTL:
-            raise PathError(f"{where} is {ttl!r}: use seconds or a time like 30m, 4h, 1d or 1h30m, "
-                            f"from 1 second to {MAX_TTL} seconds (ssh-add -t; 0 would never expire)")
-        return ttl + "s" if ttl.isdigit() else ttl
+    def key_ttl(self, kind=None, ttl=None, where=None):
+        """How long a key stays in an ssh-agent (ssh-add -t); see key_ttl_from."""
+        return self.key_ttl_from(kind, ttl, where)[0]
+
+    def key_ttl_from(self, kind=None, ttl=None, where=None, use_env=True):
+        """(ttl, where it was set) for a key of type `kind` (an extension's table name, such as
+        git-sign, or ssh-agent): $APOD_SSH_TTL (unless not use_env: the broker, whose environment
+        is that of whichever run started it, leaves it to the run), else `ttl` (the profile's own
+        [KIND] ttl, set at `where`), else ttl in config.toml's [KIND] table, else in its [keys]
+        table, else 4h. A bare number is seconds ("600s" is returned). Raises PathError for a
+        value ssh-add wouldn't take."""
+        env = self.env.get("APOD_SSH_TTL") if use_env else None
+        if env:
+            return check_ttl(env, "$APOD_SSH_TTL"), "$APOD_SSH_TTL"
+        if ttl is not None and ttl != "":
+            return check_ttl(ttl, where or f"[{kind}] ttl"), where or f"[{kind}] ttl"
+        try:
+            data = tomllib.loads(self.config_file.read_text()) if self.config_file.is_file() else {}
+        except (OSError, ValueError) as e:  # ValueError: TOMLDecodeError, UnicodeDecodeError
+            raise PathError(f"{self.config_file}: {e}")
+        for table in ([kind] if kind else []) + ["keys"]:
+            t = data.get(table)
+            if isinstance(t, dict) and "ttl" in t:
+                w = f"{self.config_file}: [{table}] ttl"
+                return check_ttl(t["ttl"], w), w
+        return "4h", "default"
 
     def as_json(self, profile=None, pid=None):
         def s(v):
@@ -290,14 +309,17 @@ def layout(env=None):
 
 
 USAGE = ("usage: apod-broker paths [--json] [--profile NAME [--pid PID]]\n"
-         "       apod-broker paths --check-name NAME | --ensure-runtime | --key-ttl")
+         "       apod-broker paths --check-name NAME | --ensure-runtime | --key-ttl [--type KIND] [--ttl TTL --from WHERE]")
 
 
 def main(argv):
     """apod-broker paths: where apod's files are. --json for apod; --check-name NAME says why NAME
     can't be a profile's (exit 2); --ensure-runtime makes the runtime folder (exit 2 if it isn't
-    private); --key-ttl prints how long keys stay in an agent (exit 2 if the setting is invalid)."""
+    private); --key-ttl prints how long keys stay in an agent (exit 2 if the setting is invalid):
+    those of type KIND (--type), with the profile's own setting TTL, set at WHERE (an empty TTL:
+    none). --key-ttl-from prints, after a tab, where the value was set."""
     js, profile, pid, it = False, None, None, iter(argv)
+    ttlq = None
     try:
         for a in it:
             if a == "--json":
@@ -312,14 +334,23 @@ def main(argv):
                     print(f"apod: {why}", file=sys.stderr)
                     return 2
                 return 0
-            elif a == "--key-ttl":
-                print(layout().key_ttl())
-                return 0
+            elif a in ("--key-ttl", "--key-ttl-from"):
+                ttlq = {"from": a == "--key-ttl-from"}
+            elif a == "--type" and ttlq is not None:
+                ttlq["kind"] = next(it)
+            elif a == "--ttl" and ttlq is not None:
+                ttlq["ttl"] = next(it)
+            elif a == "--from" and ttlq is not None:
+                ttlq["where"] = next(it)
             elif a == "--ensure-runtime":
                 layout().ensure_runtime()
                 return 0
             else:
                 raise StopIteration
+        if ttlq is not None:
+            ttl, where = layout().key_ttl_from(ttlq.get("kind"), ttlq.get("ttl"), ttlq.get("where"))
+            print(f"{ttl}\t{where}" if ttlq["from"] else ttl)
+            return 0
     except StopIteration:
         print(USAGE, file=sys.stderr)
         return 2

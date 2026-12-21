@@ -1375,27 +1375,64 @@ def pubkey_of(path):
     return line, line.split()[1]
 
 
-def need_key(sess, out, path, confirm=False, purpose="", actions=None, target=None):
+def need_key(sess, out, path, confirm=False, purpose="", actions=None, target=None, kind=None):
     """Note a key the session uses, held in the broker's agent; apod loads it if it's missing
     (ssh-add asks for the passphrase on the user's terminal, after showing `purpose`). With
     `actions` (the actions that use the key), only when the session allows one of them outright
     (on `target`, else on anything in scope): otherwise the launch doesn't ask, and apod broker
-    keys loads it if you approve such a request."""
+    keys loads it if you approve such a request. `kind`, the key's type (its extension's table,
+    whose ttl says how long it stays unlocked), is by default the extension being set up."""
     line, blob = pubkey_of(path)
+    kind = kind or getattr(sess, "configuring", None)
     k = {"path": str(expand(path)), "confirm": bool(confirm)}
     keys = sess.cfg.setdefault("_keys", [])
-    if k not in keys:
-        keys.append(k)
+    have = next((x for x in keys if x["path"] == k["path"] and x["confirm"] == k["confirm"]), None)
+    if have is None:
+        have = dict(k, types=[])
+        keys.append(have)
+    if kind and kind not in have.setdefault("types", []):
+        have["types"].append(kind)
     if actions and not any(allowed(sess, a, target) for a in actions):
         return line, blob
     if blob not in agent_keys():
         e = next((e for e in out["need_keys"] if e["path"] == k["path"] and e["confirm"] == k["confirm"]), None)
         if e is None:
-            e = dict(k, purpose=[])
+            e = dict(k, purpose=[], types=[])
             out["need_keys"].append(e)
         if purpose and purpose not in e["purpose"]:
             e["purpose"].append(purpose)
+        if kind and kind not in e["types"]:
+            e["types"].append(kind)
     return line, blob
+
+
+def key_ttl(types, own=None, own_file=None):
+    """(ttl, where it was set) for a key of these types (extension tables): the shortest of their
+    TTLs (PATHS.key_ttl_from), with `own`, the profile's own tables (from `own_file`), over
+    config.toml's. Raises BrokerError for a setting ssh-add wouldn't take."""
+    best = None
+    for kind in types or [None]:
+        t = (own or {}).get(kind) if kind else None
+        mine = t.get("ttl") if isinstance(t, dict) else None
+        try:
+            ttl, where = PATHS.key_ttl_from(kind, mine, f"{own_file}: [{kind}] ttl" if mine is not None else None,
+                                            use_env=False)  # $APOD_SSH_TTL: the run's, not the broker's
+        except paths.PathError as e:
+            raise BrokerError(str(e)) from None
+        if best is None or paths.ttl_seconds(ttl) < paths.ttl_seconds(best[0]):
+            best = (ttl, where)
+    return best
+
+
+def short_where(where):
+    """A TTL's source (key_ttl), with the home folder as ~."""
+    home = os.path.expanduser("~")
+    return where.replace(home + "/", "~/")
+
+
+def short_home(p):
+    home = os.path.expanduser("~")
+    return "~" + p[len(home):] if p.startswith(home + "/") else p
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1482,7 +1519,8 @@ def load_config(spec, warnings=None, prof=None):
     renamed_tables(glob, GLOBAL_CONFIG, warnings)
     cfg = renamed_tables(dict(prof["tables"]), profile_file(prof), warnings)
     if "keys" in cfg and warnings is not None:
-        warnings.append(f"{profile_file(prof)}: [keys] is ignored there: the key lifetime is set in {GLOBAL_CONFIG}")
+        warnings.append(f"{profile_file(prof)}: [keys] is ignored there: set a key's lifetime in its own table "
+                        f"([ssh], [git-sign], [rad]: ttl = \"30m\"), or for every key in {GLOBAL_CONFIG}'s [keys]")
     for k in ("role", "scope", "allow", "deny"):
         if prof[k]:
             cfg[k] = prof[k]
@@ -1604,6 +1642,7 @@ def register(r):
                                        f"is off for this pod: see apod broker extensions {p.name}")
             continue
         try:
+            sess.configuring = p.name  # the type of the keys it needs (need_key)
             if p.configure(sess, pcfg, r, out):
                 out["providers"].append(p.name)
             else:
@@ -1614,6 +1653,24 @@ def register(r):
             print(f"apod-broker: {p.name}.configure: {e!r}", file=sys.stderr, flush=True)
             out["warnings"].append(f"broker extension {p.name} failed ({e}); it's off for this pod")
             off[p.name] = "failed to set up"
+        finally:
+            sess.configuring = None
+    # How long each key stays unlocked: the profile's own [TYPE] ttl, over config.toml's.
+    own = renamed_tables(dict(prof["tables"]), toml, None)
+    for k in sess.cfg.get("_keys", []) + out["need_keys"]:
+        k["ttl"], k["ttl_from"] = key_ttl(k.get("types"), own, toml)
+    # The agent holds a key once, for every pod: the shortest of the TTLs it's named with
+    # elsewhere (other profiles, running pods), as apod broker keys loads it.
+    if out["need_keys"]:
+        try:
+            others = {k["path"]: k for k in key_report(skip=sid) if k.get("ttl")}
+        except Exception as e:  # the launch's own TTL then
+            print(f"apod-broker: key_report: {e!r}", file=sys.stderr, flush=True)
+            others = {}
+        for k in out["need_keys"]:
+            o = others.get(k["path"])
+            if o and paths.ttl_seconds(o["ttl"]) < paths.ttl_seconds(k["ttl"]):
+                k["ttl"], k["ttl_from"] = o["ttl"], o.get("ttl_from", "")
     check_pod_setup(out)
     sess.cfg["_providers"] = out["providers"]
     sess.cfg["_off"] = off
@@ -1676,6 +1733,7 @@ def unregister(sid):
 
 
 def state():
+    recheck_key_needs()
     with LOCK:
         return {"sessions": [dict(s.data(), scope_list=s.scope_list(levels=True), name=s.title(), accounts=s.accounts())
                              for s in SESSIONS.values()],
@@ -1699,17 +1757,23 @@ def needed_keys():
     return need
 
 
-def key_report():
+def key_report(skip=None):
     """Every key the broker's agent should hold: those named in a profile's profile.toml (by each
-    provider's keys(cfg)) and those running pods use. [{path, confirm, users, loaded, error}]."""
+    provider's keys(cfg)) and those running pods use. [{path, confirm, users, loaded, error, ttl,
+    ttl_from}]: ttl, how long it stays unlocked, is the shortest of those it's named with (a
+    profile's own [TYPE] ttl, else config.toml's: key_ttl)."""
     have, keys = agent_keys(), {}
 
-    def note(path, confirm, user):
+    def note(path, confirm, user, ttl=None):
         p = str(expand(path))
         k = keys.setdefault(p, {"path": p, "confirm": False, "users": []})
         k["confirm"] = k["confirm"] or bool(confirm)
-        if user not in k["users"]:
+        if user and user not in k["users"]:
             k["users"].append(user)
+        if isinstance(ttl, BrokerError):
+            k.setdefault("ttl_error", str(ttl))
+        elif ttl and ("ttl" not in k or paths.ttl_seconds(ttl[0]) < paths.ttl_seconds(k["ttl"])):
+            k["ttl"], k["ttl_from"] = ttl
     for f in [None] + profiles.names():  # None: the global config.toml
         try:
             if f is None:
@@ -1722,25 +1786,78 @@ def key_report():
         except (OSError, BrokerError):
             continue
         who = "all profiles" if f is None else f
+        own = None if f is None else renamed_tables(dict(prof["tables"]), profile_file(prof), None)
         for p in PROVIDERS.values():
             if hasattr(p, "keys") and isinstance(cfg.get(p.name), dict) and cfg[p.name].get("enabled") is not False:
                 for path, confirm in p.keys(cfg[p.name]):
                     path = str(expand(path))
+                    try:
+                        ttl = key_ttl([p.name], own, None if f is None else profile_file(prof))
+                    except BrokerError as e:
+                        ttl = e
                     if f is not None and any(u.startswith("all profiles [")
                                                   for u in keys.get(path, {}).get("users", [])):
-                        continue  # inherited from the global file
-                    note(path, confirm, f"{who} [{p.name}]")
-    for s in SESSIONS.values():
+                        note(path, confirm, None, ttl)  # inherited from the global file, perhaps with its own ttl
+                        continue
+                    note(path, confirm, f"{who} [{p.name}]", ttl)
+    for s in list(SESSIONS.values()):
+        if s.id == skip:  # registering again: its old keys' TTLs are out of date
+            continue
         for k in s.cfg.get("_keys", []):
             listed = keys.get(k["path"], {}).get("users", [])
+            ttl = (k["ttl"], k.get("ttl_from", "")) if k.get("ttl") else None
             if not any(u.startswith((f"{s.profile} [", "all profiles [")) for u in listed):
-                note(k["path"], k["confirm"], f"{s.profile} (running pod)")
+                kinds = ", ".join(k.get("types") or [])
+                note(k["path"], k["confirm"], f"{s.profile} (running pod{': ' + kinds if kinds else ''})", ttl)
+            else:
+                note(k["path"], k["confirm"], None, ttl)
     for k in keys.values():
         try:
             k["loaded"] = pubkey_of(k["path"])[1] in have
         except BrokerError as e:
             k["loaded"], k["error"] = False, str(e)
+        if "ttl" not in k and "ttl_error" in k:
+            k.setdefault("error", k["ttl_error"])  # only named with a setting ssh-add wouldn't take
+        if "ttl" not in k and "error" not in k:
+            try:
+                k["ttl"], k["ttl_from"] = key_ttl([])
+            except BrokerError as e:
+                k["error"] = str(e)
     return list(keys.values())
+
+
+KEY_RECHECK = {"at": 0.0}
+
+
+def recheck_key_needs(force=False):
+    """Take out of "Needs you" the entries of keys that weren't loaded (agent_refusal) once the
+    broker's agent holds the session's keys of that type again (apod broker keys, a launch, or
+    ssh-add): every few seconds at most, unless forced."""
+    with LOCK:
+        waiting = [(key, e) for key, e in NEEDS.items()
+                   if (e.get("upstream") or {}).get("refused") == "key-not-loaded"]
+    if not waiting or (not force and time.monotonic() - KEY_RECHECK["at"] < 5):
+        return []
+    KEY_RECHECK["at"] = time.monotonic()
+    have, gone = agent_keys(), []
+    for key, e in waiting:
+        sess = SESSIONS.get(key[0])
+        if sess is None:
+            continue
+        mine = sess.cfg.get("_keys", [])
+        # The keys of the request's type; a session saved before keys had types: all of them.
+        typed = any(k.get("types") for k in mine)
+        used = [k for k in mine if e.get("kind") in (k.get("types") or [])] if typed else mine
+        try:
+            if not used or any(pubkey_of(k["path"])[1] not in have for k in used):
+                continue
+        except (BrokerError, OSError, IndexError):  # IndexError: an empty .pub
+            continue
+        with LOCK:
+            if NEEDS.get(key) is e:
+                gone.append(NEEDS.pop(key))
+        herdr.unblocked(sess, e)
+    return gone
 
 
 def admin_call(path, body):
@@ -1793,6 +1910,8 @@ def admin_call(path, body):
         return state()
     if path == "/keys":
         return {"keys": key_report(), "need_keys": needed_keys(), "agent": str(AGENT)}
+    if path == "/keys/loaded":  # apod broker keys and apod loaded keys: what they fixed
+        return {"cleared": [e["id"] for e in recheck_key_needs(force=True)]}
     if path == "/stop":
         def stop():
             time.sleep(0.2)
@@ -2053,9 +2172,9 @@ def keys_lock(keys, agent):
 
 
 def add_keys(keys, agent, ttl):
-    """Load keys into the broker's agent for ttl (ssh-add -t); ssh-add asks for passphrases on
-    this terminal, unless another apod loads a key meanwhile (keys_lock). Returns how many
-    loaded."""
+    """Load keys into the broker's agent, each for its own ttl (key_report), else `ttl` (ssh-add
+    -t); ssh-add asks for passphrases on this terminal, unless another apod loads a key meanwhile
+    (keys_lock). Returns how many loaded."""
     n = 0
     lock = keys_lock(keys, agent)
     try:
@@ -2064,7 +2183,10 @@ def add_keys(keys, agent, ttl):
                 print(f"apod broker: {k['path']}: already unlocked (by another apod)", file=sys.stderr)
                 n += 1
                 continue
-            n += add_key(k, agent, ttl)
+            print(f"\napod broker: {short_home(k['path'])}: for {', '.join(k.get('users') or ['-'])}; "
+                  f"stays unlocked for {k.get('ttl') or ttl}" + (f" ({short_where(k['ttl_from'])})" if k.get("ttl_from") else ""),
+                  file=sys.stderr)
+            n += add_key(k, agent, k.get("ttl") or ttl)
     finally:
         if lock:
             lock.close()
@@ -2078,6 +2200,18 @@ def add_key(k, agent, ttl):
         print(f"apod broker: couldn't load {k['path']}", file=sys.stderr)
         return 0
     return 1
+
+
+def cleared():
+    """Take out of "Needs you" what loading keys fixed (/keys/loaded), and say so. (A broker
+    started before /keys/loaded clears them on its own, or never: nothing to say then.)"""
+    try:
+        ids = client("/keys/loaded", {}).get("cleared") or []
+    except (OSError, BrokerError, ValueError):
+        return
+    if ids:
+        print(f"apod broker: no longer blocked on a key: request{'s' if len(ids) > 1 else ''} "
+              f"{', '.join(map(str, ids))} (tell the agent to retry)", file=sys.stderr)
 
 
 def fmt_time(ts):
@@ -2360,30 +2494,44 @@ def main(argv, script):
         elif cmd == "keys":
             ensure(script)
             r = client("/keys", {})
+            if PATHS.env.get("APOD_SSH_TTL"):  # for this run: over every key's own TTL
+                try:
+                    envttl = PATHS.key_ttl()
+                except paths.PathError as e:
+                    sys.exit(f"apod broker: {e}")
+                for k in r["keys"]:
+                    k["ttl"], k["ttl_from"] = envttl, "$APOD_SSH_TTL"
             if not r["keys"]:
                 tables = ", ".join(f"[{n}]" for n, p in PROVIDERS.items() if hasattr(p, "keys"))
                 print(f"apod broker: no keys to load: neither {GLOBAL_CONFIG} nor a profile's profile.toml names one "
                       f"(in {tables}), and no running pod uses one", file=sys.stderr)
                 return 0
-            home = os.path.expanduser("~")
-            short = lambda p: "~" + p[len(home):] if p.startswith(home + "/") else p
-            width = max(len(short(k["path"])) for k in r["keys"])
-            print(f"apod broker: keys for the broker's agent ({short(r['agent'])})")
+            width = max(len(short_home(k["path"])) for k in r["keys"])
+            twidth = max(len(k.get("ttl") or "") for k in r["keys"])
+            print(f"apod broker: keys for the broker's agent ({short_home(r['agent'])}); TTL: how long one "
+                  f"stays unlocked once loaded")
             for k in r["keys"]:
                 status = "loaded" if k["loaded"] else "error" if k.get("error") else "to load"
-                print(f"  {status:<8} {short(k['path']):<{width}}  {', '.join(k['users'])}"
-                      + (f"\n           {k['error']}" if k.get("error") else ""))
+                print(f"  {status:<8} {short_home(k['path']):<{width}}  {k.get('ttl') or '-':<{twidth}}  "
+                      f"{', '.join(k['users'])}" + (f"\n           {k['error']}" if k.get("error") else "")
+                      + (f"\n           (ignored: {k['ttl_error']})" if k.get("ttl_error") and not k.get("error") else ""))
             sys.stdout.flush()
             todo = [k for k in r["keys"] if not k["loaded"] and not k.get("error")]
             if not todo:
                 print("apod broker: every key is already loaded, nothing to do", file=sys.stderr)
+                cleared()
                 return 0
             try:
                 ttl = PATHS.key_ttl()
             except paths.PathError as e:
                 sys.exit(f"apod broker: {e}")
             n = add_keys(todo, r["agent"], ttl)
-            print(f"apod broker: loaded {n} of {len(todo)} key(s), for {ttl}", file=sys.stderr)
+            print(f"apod broker: loaded {n} of {len(todo)} key(s)", file=sys.stderr)
+            if n:
+                cleared()
+        elif cmd == "keys-loaded":
+            # for apod, once it loaded keys at launch: the "Needs you" entries they fix
+            cleared()
         elif cmd in ("allow", "deny"):
             if not args or {"--role", "--persona"} & set(args):
                 sys.exit(f"usage: apod broker {cmd} ID" + (" [--session|--profile] (approvals are saved "

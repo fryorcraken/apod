@@ -150,16 +150,40 @@ extensions turned off with `enabled = false`) and those running pods use, and lo
 ones. A Radicle key is listed only once a pod uses it, unless a `[rad]` table names its home.
 One key can serve many hosts: the destination is checked per login.
 
-**How long keys stay unlocked.** Set `ttl` in the `[keys]` table of `~/.config/apod/config.toml`: seconds,
-or a time like `30m`, `4h`, `1d` or `1h30m` (what `ssh-add -t` takes). It applies to the broker's agent
-(at launch and with `apod broker keys`) and to the per-run agents of `[ssh-agent]` keys. `APOD_SSH_TTL`,
-when set, overrides it for one run. Without either it's `4h`.
+**How long keys stay unlocked.** Set `ttl`: seconds, or a time like `30m`, `4h`, `1d` or `1h30m`
+(what `ssh-add -t` takes). It applies to the broker's agent (at launch and with `apod broker keys`)
+and to the per-run agents of `[ssh-agent]` keys. A key's TTL is, from the first that's set:
+
+1. `APOD_SSH_TTL`, for one run;
+2. `ttl` in the key's own table in the profile's `profile.toml` (`[ssh]`, `[git-sign]`, `[rad]`,
+   `[ssh-agent]`): that profile's key;
+3. `ttl` in the same table of `~/.config/apod/config.toml`: every key of that type;
+4. `ttl` in the `[keys]` table of `config.toml`: every key;
+5. `4h`.
 
 ```toml
 # ~/.config/apod/config.toml
 [keys]
-ttl = "8h"
+ttl = "8h"          # every key
+[git-sign]
+ttl = "1d"          # signing keys
+[ssh]
+ttl = "1h"          # ssh login keys
+
+# ~/.config/apod/profiles/bot.toml
+[git-sign]
+ttl = "30m"         # this profile's signing key
 ```
+
+The broker's agent holds a key once, for every pod: a key named in several places (two types, two
+profiles) gets the shortest of their TTLs. A key that's already unlocked keeps the TTL it was
+unlocked with until it expires. When apod asks for a passphrase it says what the key is for (its
+type), which profile (and presets) the launch is for, and how long the key will stay unlocked,
+with where that TTL was set. `apod broker keys` lists each key's TTL.
+
+When a request fails because its key wasn't loaded (its TTL ended, or the broker restarted), it is
+under "Needs you" in `apod broker` until the key is back in the agent (`apod broker keys`, a launch
+that asks for it, or `ssh-add`); then it's taken out, and the agent can retry.
 
 ## GitHub
 

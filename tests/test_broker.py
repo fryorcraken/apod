@@ -859,17 +859,74 @@ class BrokerTest(unittest.TestCase):
     def test_keys_lists_and_loads_profile_keys(self):
         key = self.tmp / "profilekey"
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "pk", "-f", key], check=True)
-        self.write_profile("keyprof", f'scope = ["ssh:devbox"]\n[ssh]\nkey = "{key}"\n')
+        self.write_profile("keyprof", f'scope = ["ssh:devbox"]\n[ssh]\nkey = "{key}"\nttl = "45m"\n')
         r = self.admin("keys")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertRegex(r.stdout, rf"to load +{key} +keyprof \[ssh\]")
+        # Its TTL, the profile's own [ssh] ttl, is listed and said when it's loaded.
+        self.assertRegex(r.stdout, rf"to load +{key} +45m +keyprof \[ssh\]")
+        self.assertIn("stays unlocked for 45m (", r.stderr)
+        self.assertIn("[ssh] ttl)", r.stderr)
         self.assertRegex(r.stderr, r"loaded (\d) of \1 key\(s\)")  # with running pods' keys not asked for
         r = self.admin("keys")
-        self.assertRegex(r.stdout, rf"loaded +{key} +keyprof \[ssh\]")
+        self.assertRegex(r.stdout, rf"loaded +{key} +45m +keyprof \[ssh\]")
         self.assertIn("every key is already loaded", r.stderr)
         # An extension turned off for the profile: its key isn't listed.
         self.write_profile("keyprof", f'[ssh]\nkey = "{key}"\nenabled = false\n')
         self.assertNotIn("keyprof [ssh]", self.admin("keys").stdout)
+
+    def test_key_ttl_by_type_and_by_profile(self):
+        """A key's TTL: the profile's own [TYPE] ttl, else config.toml's [TYPE] ttl, else its
+        [keys] ttl. Each key the launch asks for says its type, TTL and where that was set."""
+        key = self.tmp / "ttlkey"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "tk", "-f", key], check=True)
+        self.P.config_file.write_text('[keys]\nttl = "8h"\n[ssh]\nttl = "2h"\n')
+        self.addCleanup(self.P.config_file.unlink)
+
+        def need(toml):
+            sess = self.register("", ["ssh:devbox"], new=True, toml=f'[ssh]\nkey = "{key}"\n' + toml)
+            # gone before the next: a running pod's TTL for the key would count (the shortest)
+            self.admin("unregister", sess["id"])
+            found = [k for k in sess["need_keys"] if k["path"] == str(key)]
+            self.assertTrue(found, sess["need_keys"])
+            # register() loaded it, as apod does: out again, for the next launch to ask for it
+            subprocess.run(["ssh-add", "-q", "-d", key], env=dict(self.env, SSH_AUTH_SOCK=sess["agent"]),
+                           check=True, capture_output=True)
+            return found[0]
+        k = need("")
+        self.assertEqual((k["types"], k["ttl"]), (["ssh"], "2h"))
+        self.assertTrue(k["ttl_from"].endswith("config.toml: [ssh] ttl"), k["ttl_from"])
+        k = need("ttl = 1800\n")
+        self.assertEqual(k["ttl"], "1800s")
+        self.assertTrue(k["ttl_from"].endswith("profile.toml: [ssh] ttl"), k["ttl_from"])
+        self.P.config_file.write_text('[keys]\nttl = "8h"\n')
+        self.assertEqual(need("")["ttl"], "8h")
+        r = self.register("", ["ssh:devbox"], new=True, toml=f'[ssh]\nkey = "{key}"\nttl = "soon"\n', fails=True)
+        self.assertIn("[ssh] ttl is 'soon'", str(r))
+
+    def test_a_key_loaded_again_clears_needs_you(self):
+        """A request that failed because its key wasn't loaded leaves "Needs you" once the
+        broker's agent holds the session's keys of that type again."""
+        from unittest import mock
+        for k, v in self.layout_env.items():
+            os.environ.setdefault(k, v)
+        import core
+        key = self.tmp / "needkey"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "nk", "-f", key], check=True)
+        sess = core.Session({"id": "keyneed", "profile": "t",
+                             "cfg": {"_keys": [{"path": str(key), "confirm": False, "types": ["git-sign"]}]}})
+        up = core.agent_refusal("Couldn't find key in agent", "ssh-keygen")
+        ev = {"id": 7, "session": "keyneed", "kind": "git-sign", "targets": [], "actions": [], "upstream": up}
+        other = dict(ev, id=8, kind="gh", upstream={"refused": "token-scope", "pod_can_fix": False})
+        needs = {("keyneed", up["cause"]): ev, ("keyneed", "scope"): other}
+        have = set()
+        with mock.patch.dict(core.SESSIONS, {"keyneed": sess}), mock.patch.object(core, "NEEDS", needs), \
+                mock.patch.object(core, "agent_keys", lambda: have), mock.patch.object(core.herdr, "unblocked"):
+            self.assertEqual(core.recheck_key_needs(force=True), [])
+            self.assertEqual(len(needs), 2)
+            have.add(Path(f"{key}.pub").read_text().split()[1])
+            self.assertEqual(core.recheck_key_needs(), [])  # checked a moment ago: not again yet
+            self.assertEqual(core.recheck_key_needs(force=True), [ev])
+            self.assertEqual(list(needs.values()), [other])
 
     def test_keys_waits_for_another_apod_asking(self):
         """While another apod asks for keys (it holds keys.lock, next to the broker's agent),
@@ -2723,7 +2780,7 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("ssh:devbox", sess["scope"])
         self.assertEqual(Agent(Path(sess["dir"]) / "agent.sock").identities(), [blob_of(self.tmp / "userkey.pub")])
         r = self.admin("keys")
-        self.assertRegex(r.stdout, rf"{self.tmp}/userkey +all profiles \[ssh\]\n")
+        self.assertRegex(r.stdout, rf"{self.tmp}/userkey +4h +all profiles \[ssh\]\n")
         # A profile with no hosts: no ssh, and its key isn't asked for at launch.
         sess = self.register("ops", [])
         self.assertNotIn("ssh", sess["providers"])
@@ -3542,7 +3599,11 @@ class ProfileLoaderTest(unittest.TestCase):
         self.write("profile.toml", "broker = false\n[token]\nprofile = \"other\"\n[ssh-agent]\nkey = \"~/k\"\nconfirm = true\n")
         p, err = self.load()
         self.assertEqual((p["broker"], p["token"], p["ssh_agent"]),
-                         (False, {"profile": "other"}, {"key": "/home/agent-test/k", "confirm": True}))
+                         (False, {"profile": "other"}, {"key": "/home/agent-test/k", "confirm": True, "ttl": None}))
+        self.write("profile.toml", "[ssh-agent]\nkey = \"~/k\"\nttl = 900\n")
+        self.assertEqual(self.load()[0]["ssh_agent"]["ttl"], "900s")
+        self.write("profile.toml", "[ssh-agent]\nkey = \"~/k\"\nttl = \"0\"\n")
+        self.assertIn("[ssh-agent] ttl is '0'", self.load(2)[1])
 
     def test_old_files(self):
         for f, text in self.OLD.items():
@@ -3555,7 +3616,7 @@ class ProfileLoaderTest(unittest.TestCase):
         new = self.load_new(self.NEW)
         for k in ("broker", "role", "scope", "allow", "deny", "pod", "git", "tables"):
             self.assertEqual(p[k], new[k], k)
-        self.assertEqual((p["token"], p["ssh_agent"]), ({"profile": "other"}, {"key": "/home/agent-test/key", "confirm": True}))
+        self.assertEqual((p["token"], p["ssh_agent"]), ({"profile": "other"}, {"key": "/home/agent-test/key", "confirm": True, "ttl": None}))
         self.assertIn("old profile files (broker.toml, env, mounts, image, network, volumes, connectors, github, "
                       "ssh-key, ssh-confirm): apod migrate work", err)
         self.assertEqual(p["warnings"], [err.strip().removeprefix("apod: ")])

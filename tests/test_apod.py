@@ -2386,6 +2386,22 @@ class KeyTtlTest(unittest.TestCase):
     def test_env_wins(self):
         self.assertEqual(self.layout('[keys]\nttl = "8h"\n', APOD_SSH_TTL="30m").key_ttl(), "30m")
 
+    def test_per_type_and_profile(self):
+        """A key type's [TYPE] ttl beats [keys] ttl; the profile's own beats both; the
+        environment beats them all. Each says where it was set."""
+        lay = self.layout('[keys]\nttl = "8h"\n[git-sign]\nttl = "1d"\n')
+        self.assertEqual(lay.key_ttl_from("git-sign")[0], "1d")
+        self.assertTrue(lay.key_ttl_from("git-sign")[1].endswith("config.toml: [git-sign] ttl"))
+        self.assertEqual(lay.key_ttl("ssh"), "8h")
+        self.assertEqual(lay.key_ttl_from("git-sign", 600, "p.toml: [git-sign] ttl"), ("600s", "p.toml: [git-sign] ttl"))
+        self.assertEqual(self.layout(None).key_ttl_from("rad"), ("4h", "default"))
+        with self.assertRaisesRegex(paths.PathError, r"p.toml: \[ssh\] ttl is 'x'"):
+            lay.key_ttl("ssh", "x", "p.toml: [ssh] ttl")
+        with self.assertRaisesRegex(paths.PathError, r"\[ssh\] ttl is 'never'"):
+            self.layout('[ssh]\nttl = "never"\n').key_ttl("ssh")
+        env = self.layout('[git-sign]\nttl = "1d"\n', APOD_SSH_TTL="5m")
+        self.assertEqual(env.key_ttl_from("git-sign", "2h", "p"), ("5m", "$APOD_SSH_TTL"))
+
     def test_bad_values(self):
         for bad in ('"forever"', '"4 hours"', "true", '""', "-1", "0", '"0h"', '"0s"', "2147483648", '"99999999999999999999"',
                     '"600000w"', '"\uff14h"'):

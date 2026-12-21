@@ -28,7 +28,8 @@ NAME` prints it as JSON):
     git              name, email, committer_name, committer_email: the keys that are set
     token            profile: whose GitHub token (podman secret gh-<profile>) a launch without
                      the broker uses, None for the profile's own
-    ssh_agent        key (None when not set), confirm
+    ssh_agent        key (None when not set), confirm, ttl (how long the key stays unlocked; None:
+                     config.toml's)
     tables           the other tables of profile.toml (or of broker.toml): the extensions'
     presets          the presets applied (--preset NAME), [{name, file, description, scope}]:
                      their pod settings are in pod, their scope in scope
@@ -53,7 +54,7 @@ TOP_KEYS = {"broker": bool, "role": str, "scope": list, "allow": list, "deny": l
 OWN_TABLES = {"pod": {"image", "network", "ro", "rw", "volumes", "connectors", "env", "env_from"},
               "git": {"name", "email", "committer_name", "committer_email"},
               "token": {"profile"},
-              "ssh-agent": {"key", "confirm"}}
+              "ssh-agent": {"key", "confirm", "ttl"}}
 IDENTITY_ENV = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
 GIT_KEYS = {"GIT_AUTHOR_NAME": "name", "GIT_AUTHOR_EMAIL": "email",
             "GIT_COMMITTER_NAME": "committer_name", "GIT_COMMITTER_EMAIL": "committer_email"}
@@ -75,7 +76,7 @@ def empty():
     return {"broker": True, "role": None, "scope": [], "allow": [], "deny": [],
             "pod": {"image": None, "network": None, "mounts": [], "volumes": {}, "connectors": [], "env": {},
                     "env_from": []},
-            "git": {}, "token": {"profile": None}, "ssh_agent": {"key": None, "confirm": False},
+            "git": {}, "token": {"profile": None}, "ssh_agent": {"key": None, "confirm": False, "ttl": None},
             "tables": {}, "warnings": []}
 
 
@@ -191,6 +192,11 @@ def from_toml(data, where):
         if not isinstance(ssh["confirm"], bool):
             raise ProfileError(f"{where}: [ssh-agent] confirm is true or false")
         p["ssh_agent"]["confirm"] = ssh["confirm"]
+    if "ttl" in ssh:
+        try:
+            p["ssh_agent"]["ttl"] = paths.check_ttl(ssh["ttl"], f"{where}: [ssh-agent] ttl")
+        except paths.PathError as e:
+            raise ProfileError(str(e)) from None
     p["tables"] = {k: v for k, v in data.items() if isinstance(v, dict) and k not in OWN_TABLES}
     return p
 
