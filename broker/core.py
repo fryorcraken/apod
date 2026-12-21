@@ -1,8 +1,8 @@
 """apod broker core: sessions, scope and levels, approvals, the audit log and the servers.
 
 The broker runs on the host and does things for apod pods that would otherwise need credentials
-in the pod. Each pod gets a session (a profile, a scope whose entries each have a level, and the
-profile's allow and deny) and a socket directory mounted at /run/apod-broker. Providers (gh,
+in the pod. Each pod gets a session (an identity, a scope whose entries each have a level, and the
+identity's allow and deny) and a socket directory mounted at /run/apod-broker. Providers (gh,
 github, rad, git-sign, ssh, notify: all extensions) turn what a pod asks for into actions
 ("gh:pr create", "github:push branch", "git-sign:commit", "ssh:login") and targets (a repository,
 a project, a host, a git identity). A request goes ahead when every target is in the session's
@@ -38,14 +38,14 @@ from pathlib import Path
 
 import herdr
 import paths
-import profiles
+import identities
 
 # Where everything is: paths.py (the new layout, or the legacy ~/.agent-pod).
 try:
     PATHS = paths.layout()
 except paths.PathError as e:
     sys.exit(f"apod-broker: {e}")
-CONFIG_DIR = PATHS.config      # config.toml, roles.toml, extensions/, profiles/
+CONFIG_DIR = PATHS.config      # config.toml, roles.toml, extensions/, identities/
 ROOT = PATHS.state              # the folder that holds broker/ (the legacy layout's one folder), for older extensions
 BDIR = PATHS.broker             # the broker's state: log, approvals, sessions' state, its home, tmp/
 SDIR = PATHS.sessions_state     # <id>.json: each session's saved state, never in a pod's folder
@@ -67,12 +67,12 @@ if ASK_TIMEOUT.is_integer():
 # polls /state (about once a second); for this long after its last poll it counts as open.
 TUI_FRESH = 5
 
-# Scope kinds, keyed by prefix: an entry is written PREFIX:VALUE in a profile's scope list and
+# Scope kinds, keyed by prefix: an entry is written PREFIX:VALUE in an identity's scope list and
 # --scope, a target is (PREFIX, VALUE). Core knows none; extensions declare theirs with
 # scope_kind() (gh:, gh-project:, rad:, ssh:, git-local: are the shipped extensions'). "unscoped"
 # targets are core's: they're in scope only once the user approves them for the session.
 SCOPES = {}
-GLOBAL_CONFIG = PATHS.config_file  # the extension tables shared by every profile
+GLOBAL_CONFIG = PATHS.config_file  # the extension tables shared by every identity
 EXTENSIONS = PATHS.extensions      # the user's own extensions, *.py; a name here replaces a shipped one
 SHIPPED_EXTENSIONS = CHECKOUT / "extensions"
 
@@ -108,11 +108,11 @@ def now():
 class Provider:
     """What a provider is (subclass it, or give an object the same attributes). See EXTENSIONS.md.
 
-    name       the profile.toml table and the action prefix ("hello" -> hello:...)
+    name       the identity.toml table and the action prefix ("hello" -> hello:...)
     routes     [(method, path, handler(h, sess, method))]: requests from the pod's broker socket
                (GET, POST or CONNECT); path matches the request's path or a "/"-separated prefix
     requires   names of providers this one needs: configured after them, and only if they're on
-    renamed_from  its earlier names: their profile.toml tables and actions still work
+    renamed_from  its earlier names: their identity.toml tables and actions still work
     needs_target  False for a provider that's on without a target of its own kinds in scope (gh:
                it acts on what isn't known up front, and asks for what's out of scope)
     description  one line for apod broker extensions: what it gives pods
@@ -128,7 +128,7 @@ class Provider:
 
     def configure(self, sess, cfg, reg, out):
         """At each pod's registration, once the core's rules let the provider on (see
-        provider_off): set the pod up (out) and say whether it's on, False when its profile.toml
+        provider_off): set the pod up (out) and say whether it's on, False when its identity.toml
         table lacks what it needs."""
         return False
 
@@ -144,12 +144,12 @@ class Provider:
         """The session ended."""
 
     def keys(self, cfg):
-        """[(key path, confirm)] for apod broker keys, from the provider's profile.toml table."""
+        """[(key path, confirm)] for apod broker keys, from the provider's identity.toml table."""
         return []
 
 
-# roles.toml keys, core's targets, and the tables of a profile.toml that aren't an extension's
-RESERVED_NAMES = {"allow", "deny", "default_level", "description", "unscoped", "keys", *profiles.OWN_TABLES}
+# roles.toml keys, core's targets, and the tables of an identity.toml that aren't an extension's
+RESERVED_NAMES = {"allow", "deny", "default_level", "description", "unscoped", "keys", *identities.OWN_TABLES}
 
 
 def provider(p):
@@ -192,7 +192,7 @@ def provider_off(p, sess, pcfg, on):
     it declares scope kinds (and needs_target isn't False), the pod's scope has an entry of one
     of them (nothing to act on otherwise). Whether it's configured (its key, its account) is configure's to say."""
     if isinstance(pcfg, dict) and pcfg.get("enabled") is False:
-        return f"turned off ({p.name}.enabled = false in profile.toml)"
+        return f"turned off ({p.name}.enabled = false in identity.toml)"
     missing = [n for n in getattr(p, "requires", []) or [] if n not in on]
     if missing:
         return f"it needs {', '.join(missing)}, which is off"
@@ -275,13 +275,13 @@ LEVEL_ADDS = collections.defaultdict(list)  # prefix -> [(level, actions)], adde
 def scope_kind(prefix, *, parse=None, covers=None, grant=None, label=None, entry=True, help="", provider="",
                remote=None, levels=None, actions=None, default=None, setting=True, project=None, implied=None,
                levels_of=None, level=None, former_levels=()):
-    """Declare a scope kind, written PREFIX:VALUE[:LEVEL] in a profile's scope list and --scope. A
+    """Declare a scope kind, written PREFIX:VALUE[:LEVEL] in an identity's scope list and --scope. A
     request's target (PREFIX, value) is in scope when an entry covers it: covers(entry, value),
     by default a shell-style pattern match, case-insensitive.
 
     levels: [(name, help, [actions])], in order, each including the ones before it; default: the
     level of an entry written without one (required with levels); setting=False: users can't
-    change it ([PROVIDER] default_level = {PREFIX = LEVEL} in profile.toml otherwise). A kind
+    change it ([PROVIDER] default_level = {PREFIX = LEVEL} in identity.toml otherwise). A kind
     without levels lists its actions=[...] instead: being in scope allows them. An action of a
     kind's lowest level with no target at all (gh api /rate_limit) needs no entry.
     project(cfg, reg) -> [values]: what
@@ -290,7 +290,7 @@ def scope_kind(prefix, *, parse=None, covers=None, grant=None, label=None, entry
     level(sess, value) -> a level or None: a target's level besides what the entries give (the
     only one for entry=False kinds, which aren't written in the scope). former_levels: levels the
     kind no longer has, still accepted in an entry and ignored (it then gets the kind's default),
-    so that profiles and saved approvals written with them keep working.
+    so that identities and saved approvals written with them keep working.
 
     parse(value) normalizes an entry as written; grant(value) -> (prefix, value) is the entry
     that approving a target for the session adds (default: the target itself); label(value) is
@@ -467,14 +467,14 @@ def role_of(name, raw=None):
 
 
 def load_grants():
-    """grants.json: what the user approved for a profile, {"profiles": {NAME: {"allow": [actions],
+    """grants.json: what the user approved for an identity, {"identities": {NAME: {"allow": [actions],
     "scope": [entries]}}}."""
     try:
         g = json.loads(GRANTS.read_text())
     except (OSError, ValueError):
         g = {}
-    g = {"profiles": g.get("profiles") if isinstance(g.get("profiles"), dict) else {}}
-    for p in g["profiles"].values():
+    g = {"identities": g.get("identities") if isinstance(g.get("identities"), dict) else {}}
+    for p in g["identities"].values():
         p.setdefault("allow", [])
         p.setdefault("scope", [])
     return g
@@ -545,8 +545,8 @@ def fmt_scope(kind, v):
 
 
 class Session:
-    FIELDS = ("id", "profile", "role", "project", "scope", "levels", "implied", "defaults", "grants", "cfg",
-              "identity", "created", "extra")
+    FIELDS = ("id", "identity", "role", "project", "scope", "levels", "implied", "defaults", "grants", "cfg",
+              "git_identity", "created", "extra")
 
     def __init__(self, d):
         for k in self.FIELDS:
@@ -566,8 +566,8 @@ class Session:
                 pass
         self.grants = {k: list((self.grants or {}).get(k, [])) for k in ("actions", "unscoped")}
         self.cfg = self.cfg or {}
-        self.identity = self.identity or {}
-        # The profile's additions to its role (profile.toml allow, deny).
+        self.git_identity = self.git_identity or {}
+        # The identity's additions to its role (identity.toml allow, deny).
         self.extra = {k: list((self.extra or {}).get(k, [])) for k in ("allow", "deny")}
         self.temp = {}  # (kind, value) -> (expiry, level), from a one-off approval that spans two requests
 
@@ -699,10 +699,10 @@ class Session:
         return out
 
     def rules(self):
-        """(allow, deny): the role's, the profile's own (profile.toml allow and deny), and what the
-        user approved for the profile."""
+        """(allow, deny): the role's, the identity's own (identity.toml allow and deny), and what the
+        user approved for the identity."""
         role = role_of(self.role) if self.role else {}
-        saved = load_grants()["profiles"].get(self.profile, {}).get("allow", [])
+        saved = load_grants()["identities"].get(self.identity, {}).get("allow", [])
         return ([renamed_action(a) for a in role.get("allow", [])] + self.extra["allow"] + list(saved),
                 [renamed_action(a) for a in role.get("deny", [])] + self.extra["deny"])
 
@@ -722,7 +722,7 @@ class Session:
     def summary(self):
         allow, _ = self.rules()
         return {"role": self.role, "accounts": self.accounts(), "scope": self.scope_list(),
-                "allowed": sorted(set(allow)), "identity": self.identity, "grants": self.grants,
+                "allowed": sorted(set(allow)), "git_identity": self.git_identity, "grants": self.grants,
                 "name": self.title(), "text": self.describe()}
 
     def describe(self):
@@ -773,7 +773,7 @@ class Session:
 
     def title(self):
         """The agent session's name (Claude Code's /rename), from the newest transcript for the
-        project in the profile's home that's been written since this pod started."""
+        project in the identity's home that's been written since this pod started."""
         home, proj = self.cfg.get("_home"), self.project
         if not home or not proj:
             return ""
@@ -827,7 +827,7 @@ class Request:
 
 
 def new_event(sess, req):
-    ev = {"id": next(COUNTER), "ts": now(), "session": sess.id, "name": sess.title(), "profile": sess.profile,
+    ev = {"id": next(COUNTER), "ts": now(), "session": sess.id, "name": sess.title(), "identity": sess.identity,
           "role": sess.role, "accounts": sess.accounts(), "project": sess.project, "kind": req.kind,
           "request": req.display, "actions": req.actions, "targets": [list(t) for t in req.targets],
           "missing": [], "out": [], "raise": [], "decision": "pending", "reason": "", "exit": None}
@@ -889,7 +889,7 @@ def judge(sess, req):
     reasons = [f"{a} needs {lv} on {fmt_target(t)}, which is {have}" for a, t, lv, have in short]
     if missing:
         reasons.append(f"not allowed by any level of what it acts on: {', '.join(missing)} "
-                       f"(allow = [...] in the profile allows it)")
+                       f"(allow = [...] in the identity allows it)")
     if out:
         reasons.append(f"out of this session's scope: {', '.join(fmt_target(t) for t in out)}")
     raised = list(dict.fromkeys(out + [t for _, t, _, _ in short]))
@@ -938,7 +938,7 @@ def desktop_notify(ev, title=None, body=None):
     if time.monotonic() - TUI["seen"] < TUI_FRESH or not shutil.which("notify-send"):
         return
     try:
-        subprocess.Popen(["notify-send", "-a", "apod", title or f"apod broker: {ev.get('name') or ev['profile']} asks",
+        subprocess.Popen(["notify-send", "-a", "apod", title or f"apod broker: {ev.get('name') or ev['identity']} asks",
                           body or f"{ev['request']}\napod broker allow {ev['id']}"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     except OSError:
@@ -1006,7 +1006,7 @@ def rejected_msg(req, ev):
 
 def waiting_msg(req, ev):
     return (f"`{req.display}` needs your approval ({ev['reason']}). Waiting up to {ASK_TIMEOUT}s. "
-            f"On the host: apod broker allow {ev['id']} [--session|--profile], apod broker deny {ev['id']}, "
+            f"On the host: apod broker allow {ev['id']} [--session|--identity], apod broker deny {ev['id']}, "
             f"or apod broker ui")
 
 
@@ -1071,7 +1071,7 @@ def outcome(sess, ev, up=None, also=()):
         if old is not None and old is not ev:
             herdr.unblocked(sess, old)
         herdr.blocked(sess, ev, terminal=time.monotonic() - TUI["status"] >= TUI_FRESH, msg=needs_msg(ev))
-        desktop_notify(ev, f"apod broker: {ev.get('name') or ev['profile']} is blocked by {up['by']}",
+        desktop_notify(ev, f"apod broker: {ev.get('name') or ev['identity']} is blocked by {up['by']}",
                        f"{up.get('cause', '')}\nfix: {up.get('fix', '')}")
     return upstream_msg(up)
 
@@ -1167,12 +1167,12 @@ def event_for(sess, req, within=600, again=True):
 
 
 def decide(eid, how):
-    """Approve (once, for the session, or for the profile) or deny a request. Approving for the
+    """Approve (once, for the session, or for the identity) or deny a request. Approving for the
     session raises the levels of the request's targets (adding each target's own entry, never
-    the pattern's) and adds the actions no level holds to the session's allow; for the profile,
-    the same, also saved in grants.json for the profile's later launches. Approving a past
+    the pattern's) and adds the actions no level holds to the session's allow; for the identity,
+    the same, also saved in grants.json for the identity's later launches. Approving a past
     request that way lets a retry through."""
-    if how not in ("once", "session", "profile", "deny"):
+    if how not in ("once", "session", "identity", "deny"):
         raise BrokerError(f"unknown decision {how}")
     with LOCK:
         p = PENDING.get(eid)
@@ -1180,13 +1180,13 @@ def decide(eid, how):
         if ev is None:
             raise BrokerError(f"no request {eid}")
         if not p and how in ("once", "deny"):
-            raise BrokerError(f"request {eid} is no longer waiting; use --session or --profile to allow a retry")
+            raise BrokerError(f"request {eid} is no longer waiting; use --session or --identity to allow a retry")
         sess = SESSIONS.get(ev["session"])
         raised = ev.get("raise", [[t[0], t[1], lowest(t[0])] for t in ev.get("out", [])])
-        if how in ("session", "profile"):
-            if how == "profile":
+        if how in ("session", "identity"):
+            if how == "identity":
                 g = load_grants()
-                saved = g["profiles"].setdefault(ev["profile"], {"allow": [], "scope": []})
+                saved = g["identities"].setdefault(ev["identity"], {"allow": [], "scope": []})
                 saved["allow"] += [a for a in ev["missing"] if a not in saved["allow"]]
                 for kind, v, lv in raised:
                     if kind != "unscoped" and kind in SCOPES:
@@ -1286,7 +1286,7 @@ class SessionHandler(Handler):
         for m, prefix, fn, pname in ROUTES:
             if m == method and route_matches(prefix, self.path):
                 if pname not in (sess.cfg.get("_providers") or []):
-                    # Only the providers set up for this pod answer it: one the profile doesn't
+                    # Only the providers set up for this pod answer it: one the identity doesn't
                     # configure (no [gh] user, no [ssh]...) must not act with the host's defaults.
                     return send_text(self, f"{pname} isn't set up for this pod", 403)
                 try:
@@ -1408,7 +1408,7 @@ def need_key(sess, out, path, confirm=False, purpose="", actions=None, target=No
 
 def key_ttl(types, own=None, own_file=None):
     """(ttl, where it was set) for a key of these types (extension tables): the shortest of their
-    TTLs (PATHS.key_ttl_from), with `own`, the profile's own tables (from `own_file`), over
+    TTLs (PATHS.key_ttl_from), with `own`, the identity's own tables (from `own_file`), over
     config.toml's. Raises BrokerError for a setting ssh-add wouldn't take."""
     best = None
     for kind in types or [None]:
@@ -1439,7 +1439,7 @@ def short_home(p):
 # Sessions
 
 def git_identity(prof):
-    """The profile's git identity, as apod gives it to the pod: its [git] (name, email,
+    """The identity's git identity, as apod gives it to the pod: its [git] (name, email,
     committer_*), else the host's global git config. Never the project's .git/config, which pods
     can edit."""
     git = prof["git"]
@@ -1460,8 +1460,8 @@ def read_toml(f):
 
 
 def merge_config(base, over):
-    """A profile's broker.toml over the global one: tables merge key by key, and any other value
-    (a table's key or hosts) in the profile replaces the global one."""
+    """An identity's broker.toml over the global one: tables merge key by key, and any other value
+    (a table's key or hosts) in the identity replaces the global one."""
     out = dict(base)
     for k, v in over.items():
         out[k] = merge_config(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
@@ -1490,36 +1490,36 @@ def renamed_action(a):
     return f"{renamed()[p]}:{rest}" if sep and p in renamed() else a
 
 
-def read_profile(spec):
-    """The profile `spec` (a name, its file, or its folder in the legacy layout), as profiles.load
+def read_identity(spec):
+    """The identity `spec` (a name, its file, or its folder in the legacy layout), as identities.load
     reads it."""
     try:
-        return profiles.load(spec, guard=False)  # the broker mounts nothing; apod checks mounts at launch
-    except profiles.ProfileError as e:
+        return identities.load(spec, guard=False)  # the broker mounts nothing; apod checks mounts at launch
+    except identities.IdentityError as e:
         raise BrokerError(str(e))
 
 
-def profile_file(prof):
-    """The file a profile's settings are in, or would be."""
-    return prof["file"] or str(Path(prof["dir"]) / "profile.toml")
+def identity_file(prof):
+    """The file an identity's settings are in, or would be."""
+    return prof["file"] or str(Path(prof["dir"]) / "identity.toml")
 
 
 def load_config(spec, warnings=None, prof=None):
-    """The global config.toml's tables (broker.toml in the legacy layout: settings shared by every profile: keys, the Radicle
-    home, ...) under the profile's: its extension tables, and its role, scope, allow and deny
-    from the top of the file. What a pod may do (role, scope) comes only from the profile and
+    """The global config.toml's tables (broker.toml in the legacy layout: settings shared by every identity: keys, the Radicle
+    home, ...) under the identity's: its extension tables, and its role, scope, allow and deny
+    from the top of the file. What a pod may do (role, scope) comes only from the identity and
     the launch."""
-    prof = prof or read_profile(spec)
+    prof = prof or read_identity(spec)
     glob = read_toml(GLOBAL_CONFIG)
     for k in [k for k, v in glob.items() if not isinstance(v, dict)]:
         glob.pop(k)
         if warnings is not None:
-            warnings.append(f"{GLOBAL_CONFIG}: {k} is ignored there (set it in a profile's profile.toml "
-                            f"or at launch); it holds only settings shared by every profile")
+            warnings.append(f"{GLOBAL_CONFIG}: {k} is ignored there (set it in an identity's identity.toml "
+                            f"or at launch); it holds only settings shared by every identity")
     renamed_tables(glob, GLOBAL_CONFIG, warnings)
-    cfg = renamed_tables(dict(prof["tables"]), profile_file(prof), warnings)
+    cfg = renamed_tables(dict(prof["tables"]), identity_file(prof), warnings)
     if "keys" in cfg and warnings is not None:
-        warnings.append(f"{profile_file(prof)}: [keys] is ignored there: set a key's lifetime in its own table "
+        warnings.append(f"{identity_file(prof)}: [keys] is ignored there: set a key's lifetime in its own table "
                         f"([ssh], [git-sign], [rad]: ttl = \"30m\"), or for every key in {GLOBAL_CONFIG}'s [keys]")
     for k in ("role", "scope", "allow", "deny"):
         if prof[k]:
@@ -1530,7 +1530,7 @@ def load_config(spec, warnings=None, prof=None):
 def session_defaults(cfg, role, launched, warnings):
     """{prefix: level}: the level of a pod's entries of each kind written without one, kind by
     kind: --role's (launched), else the extension's setting ([EXT] default_level = {KIND =
-    LEVEL}), else the profile's role's, else the kind's own default."""
+    LEVEL}), else the identity's role's, else the kind's own default."""
     bundle = role_of(role).get("default_level", {}) if role else {}
     out = {}
     for k in SCOPES.values():
@@ -1554,21 +1554,21 @@ def register(r):
     sid = r.get("id") or secrets.token_hex(6)
     if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", sid):
         raise BrokerError("bad session id")
-    # The profile: the file (or legacy folder) apod found, else the profile's name.
-    spec = r.get("profile_file") or r.get("profile_dir")
+    # The identity: the file (or legacy folder) apod found, else the identity's name.
+    spec = r.get("identity_file") or r.get("identity_dir")
     if spec and "/" not in spec:
-        raise BrokerError("--profile-file and --profile-dir take a path")
-    prof = read_profile(spec or r.get("profile", ""))
+        raise BrokerError("--identity-file and --identity-dir take a path")
+    prof = read_identity(spec or r.get("identity", ""))
     warnings = list(prof["warnings"])
     cfg = load_config(None, warnings, prof)
-    toml = profile_file(prof)
-    r["profile_file"] = toml  # for the extensions' messages
+    toml = identity_file(prof)
+    r["identity_file"] = toml  # for the extensions' messages
     role = r.get("role") or cfg.get("role") or ""
     if role:
         role_of(role)  # fails on an unknown role
-    identity = git_identity(prof)
-    sess = Session({"id": sid, "profile": r.get("profile", ""), "role": role,
-                    "project": r.get("project", ""), "created": now(), "identity": identity,
+    git_id = git_identity(prof)
+    sess = Session({"id": sid, "identity": r.get("identity", ""), "role": role,
+                    "project": r.get("project", ""), "created": now(), "git_identity": git_id,
                     "cfg": {"_home": prof["home"]}})
     sess.defaults = session_defaults(cfg, role, bool(r.get("role")), warnings)
     # Launched from a herdr pane: requests waiting for approval show that pane as blocked.
@@ -1579,19 +1579,19 @@ def register(r):
     st = herdr.tty_target(r.get("status_tty"), r.get("status_agent"))
     if st:
         sess.cfg["_status_tty"] = st
-    # The profile's additions to its role: allow = [...], deny = [...], as in roles.toml.
+    # The identity's additions to its role: allow = [...], deny = [...], as in roles.toml.
     for k in ("allow", "deny"):
         sess.extra[k] = [renamed_action(a) for a in cfg.get(k, [])]
         for prov in {a.split(":")[0] for a in sess.extra[k]}:
             if prov not in PROVIDERS and not any(c in prov for c in "*?["):
                 warnings.append(f"{toml}: {k}: no extension {prov} is loaded")
-    # The scope: the profile's entries, the launch's (--scope, and its presets' from the file each
-    # names), those approved for the profile, then the project entries (the kind alone: gh, rad),
+    # The scope: the identity's entries, the launch's (--scope, and its presets' from the file each
+    # names), those approved for the identity, then the project entries (the kind alone: gh, rad),
     # written or implied. A malformed entry the user wrote stops the launch; one the broker saved
-    # is left out, with a warning, so as not to block every launch of the profile. An entry of a
+    # is left out, with a warning, so as not to block every launch of the identity. An entry of a
     # kind no extension provides is left out, with a warning.
     project = {}  # prefix -> the level of a project entry written (None: the default)
-    saved = load_grants()["profiles"].get(sess.profile, {}).get("scope", [])
+    saved = load_grants()["identities"].get(sess.identity, {}).get("scope", [])
     files = r.get("scope_files") or []  # aligned with scope: a preset's file, "" for --scope
     launch = [(e, files[i] if i < len(files) else "") for i, e in enumerate(r.get("scope", []))]
     for e, where in [(e, toml) for e in cfg.get("scope", [])] + launch + [(e, None) for e in saved]:
@@ -1603,8 +1603,8 @@ def register(r):
                 continue
             except BrokerError as ex:
                 if where is None:
-                    warnings.append(f"ignoring saved entry in {GRANTS} (approved for profile {sess.profile}): {ex} "
-                                    f"(apod broker grants rm {shlex.quote(sess.profile)} {shlex.quote(e)} removes it)")
+                    warnings.append(f"ignoring saved entry in {GRANTS} (approved for identity {sess.identity}): {ex} "
+                                    f"(apod broker grants rm {shlex.quote(sess.identity)} {shlex.quote(e)} removes it)")
                     continue
                 raise BrokerError(f"{where}: {ex}" if where else str(ex)) from None
             if v == "":
@@ -1646,7 +1646,7 @@ def register(r):
             if p.configure(sess, pcfg, r, out):
                 out["providers"].append(p.name)
             else:
-                off[p.name] = "not set up for this profile (see apod broker extensions " + p.name + ")"
+                off[p.name] = "not set up for this identity (see apod broker extensions " + p.name + ")"
         except BrokerError:
             raise
         except Exception as e:  # one broken extension doesn't stop every pod
@@ -1655,12 +1655,12 @@ def register(r):
             off[p.name] = "failed to set up"
         finally:
             sess.configuring = None
-    # How long each key stays unlocked: the profile's own [TYPE] ttl, over config.toml's.
+    # How long each key stays unlocked: the identity's own [TYPE] ttl, over config.toml's.
     own = renamed_tables(dict(prof["tables"]), toml, None)
     for k in sess.cfg.get("_keys", []) + out["need_keys"]:
         k["ttl"], k["ttl_from"] = key_ttl(k.get("types"), own, toml)
     # The agent holds a key once, for every pod: the shortest of the TTLs it's named with
-    # elsewhere (other profiles, running pods), as apod broker keys loads it.
+    # elsewhere (other identities, running pods), as apod broker keys loads it.
     if out["need_keys"]:
         try:
             others = {k["path"]: k for k in key_report(skip=sid) if k.get("ttl")}
@@ -1740,7 +1740,7 @@ def state():
                 "pending": [p.ev for p in PENDING.values()],
                 "needs": sorted(NEEDS.values(), key=lambda e: e["ts"]),
                 "events": list(EVENTS)[-200:],
-                "grants": load_grants()["profiles"],
+                "grants": load_grants()["identities"],
                 "ask_timeout": ASK_TIMEOUT}
 
 
@@ -1758,10 +1758,10 @@ def needed_keys():
 
 
 def key_report(skip=None):
-    """Every key the broker's agent should hold: those named in a profile's profile.toml (by each
+    """Every key the broker's agent should hold: those named in an identity's identity.toml (by each
     provider's keys(cfg)) and those running pods use. [{path, confirm, users, loaded, error, ttl,
     ttl_from}]: ttl, how long it stays unlocked, is the shortest of those it's named with (a
-    profile's own [TYPE] ttl, else config.toml's: key_ttl)."""
+    identity's own [TYPE] ttl, else config.toml's: key_ttl)."""
     have, keys = agent_keys(), {}
 
     def note(path, confirm, user, ttl=None):
@@ -1774,28 +1774,28 @@ def key_report(skip=None):
             k.setdefault("ttl_error", str(ttl))
         elif ttl and ("ttl" not in k or paths.ttl_seconds(ttl[0]) < paths.ttl_seconds(k["ttl"])):
             k["ttl"], k["ttl_from"] = ttl
-    for f in [None] + profiles.names():  # None: the global config.toml
+    for f in [None] + identities.names():  # None: the global config.toml
         try:
             if f is None:
                 cfg = read_toml(GLOBAL_CONFIG)
             else:
-                prof = read_profile(f)
+                prof = read_identity(f)
                 if prof["format"] == "none" or not prof["broker"]:
                     continue  # no settings, or no broker: nothing here the broker would use
                 cfg = load_config(f, prof=prof)
         except (OSError, BrokerError):
             continue
-        who = "all profiles" if f is None else f
-        own = None if f is None else renamed_tables(dict(prof["tables"]), profile_file(prof), None)
+        who = "all identities" if f is None else f
+        own = None if f is None else renamed_tables(dict(prof["tables"]), identity_file(prof), None)
         for p in PROVIDERS.values():
             if hasattr(p, "keys") and isinstance(cfg.get(p.name), dict) and cfg[p.name].get("enabled") is not False:
                 for path, confirm in p.keys(cfg[p.name]):
                     path = str(expand(path))
                     try:
-                        ttl = key_ttl([p.name], own, None if f is None else profile_file(prof))
+                        ttl = key_ttl([p.name], own, None if f is None else identity_file(prof))
                     except BrokerError as e:
                         ttl = e
-                    if f is not None and any(u.startswith("all profiles [")
+                    if f is not None and any(u.startswith("all identities [")
                                                   for u in keys.get(path, {}).get("users", [])):
                         note(path, confirm, None, ttl)  # inherited from the global file, perhaps with its own ttl
                         continue
@@ -1806,9 +1806,9 @@ def key_report(skip=None):
         for k in s.cfg.get("_keys", []):
             listed = keys.get(k["path"], {}).get("users", [])
             ttl = (k["ttl"], k.get("ttl_from", "")) if k.get("ttl") else None
-            if not any(u.startswith((f"{s.profile} [", "all profiles [")) for u in listed):
+            if not any(u.startswith((f"{s.identity} [", "all identities [")) for u in listed):
                 kinds = ", ".join(k.get("types") or [])
-                note(k["path"], k["confirm"], f"{s.profile} (running pod{': ' + kinds if kinds else ''})", ttl)
+                note(k["path"], k["confirm"], f"{s.identity} (running pod{': ' + kinds if kinds else ''})", ttl)
             else:
                 note(k["path"], k["confirm"], None, ttl)
     for k in keys.values():
@@ -1873,12 +1873,12 @@ def admin_call(path, body):
     if path == "/grants/remove":
         with LOCK:
             g = load_grants()
-            saved = g["profiles"].get(body["profile"], {})
+            saved = g["identities"].get(body["identity"], {})
             for k in ("allow", "scope"):
                 if body["entry"] in saved.get(k, []):
                     saved[k].remove(body["entry"])
             if saved and not saved["allow"] and not saved["scope"]:
-                g["profiles"].pop(body["profile"])
+                g["identities"].pop(body["identity"])
             save_grants(g)
         return {"ok": True}
     if path == "/scope/remove":
@@ -1954,7 +1954,7 @@ def prune_loop(every=300, grace=600):
         if live is not None:
             for sid, sess in list(SESSIONS.items()):
                 if sid not in live and now() - sess.created > grace:
-                    print(f"apod-broker: session {sid} ({sess.profile}): its pod is gone; ending it",
+                    print(f"apod-broker: session {sid} ({sess.identity}): its pod is gone; ending it",
                           file=sys.stderr, flush=True)
                     unregister(sid)
         time.sleep(every)
@@ -2220,7 +2220,7 @@ def fmt_time(ts):
 
 def print_event(e):
     tg = ", ".join(fmt_target(tuple(t)) for t in e.get("targets", []))
-    line = f"{e['id']:>5}  {fmt_time(e['ts'])}  {e['profile']:<14} {e['decision']:<20} {e['request']}"
+    line = f"{e['id']:>5}  {fmt_time(e['ts'])}  {e['identity']:<14} {e['decision']:<20} {e['request']}"
     if tg:
         line += f"  [{tg}]"
     if e.get("reason") and not e["decision"].startswith("allowed"):
@@ -2307,7 +2307,7 @@ def extension_info(name):
         out.append("Its actions in other kinds' levels:")
         out += [wrap(f"{k.prefix} {lv}: {', '.join(acts)}") for k, lv, acts in other]
     if not mine and not other:
-        out.append(f"No level holds its actions: allow = [\"{name}:ACTION\"] in a profile allows them.")
+        out.append(f"No level holds its actions: allow = [\"{name}:ACTION\"] in an identity allows them.")
     never = [a[len(prefix):] for a in HARD_DENY if a.startswith(prefix)]
     if never:
         out.append(wrap(f"Never allowed: {', '.join(never)}", ""))
@@ -2317,11 +2317,11 @@ def extension_info(name):
         out += [f"  {k.prefix + ':':<12} {k.help}" for k in kinds]
     own = own_kinds(name) if getattr(p, "needs_target", True) else []
     req = getattr(p, "requires", []) or []
-    out.append(f"On for a pod when: it's set up in profile.toml (its guide says how)"
+    out.append(f"On for a pod when: it's set up in identity.toml (its guide says how)"
                + (f", {', '.join(req)} is on" if req else "")
                + (f", and the pod's scope has an entry of kind {' or '.join(k + ':' for k in own)}" if own else "")
                + ". Its keys are asked for only when the pod's levels or allow use them.")
-    out.append(f"Off for a profile: [{name}] enabled = false in its profile.toml.")
+    out.append(f"Off for an identity: [{name}] enabled = false in its identity.toml.")
     return "\n".join(out) + "\n"
 
 
@@ -2440,8 +2440,8 @@ def roles_plain():
 
 USAGE = """usage: apod broker [ui]                      approve requests in a terminal UI
        apod broker log [-f] [-n N] | pending | sessions | roles [NAME] | scopes [KIND] | extensions [NAME]
-       apod broker allow ID [--session|--profile] | deny ID | dismiss ID
-       apod broker grants [rm PROFILE ENTRY] | keys | restart | stop"""
+       apod broker allow ID [--session|--identity] | deny ID | dismiss ID
+       apod broker grants [rm IDENTITY ENTRY] | keys | restart | stop"""
 
 
 def main(argv, script):
@@ -2451,7 +2451,7 @@ def main(argv, script):
         return 0
     try:
         if cmd == "register":
-            # register --id ID --profile P [--profile-file F | --profile-dir DIR] --project DIR [--role R] [--gh-user U] [--scope S]... [--scope-in FILE S]... [--remote URL]... [--origin URL] [--repo DIR ORIGIN]...
+            # register --id ID --identity P [--identity-file F | --identity-dir DIR] --project DIR [--role R] [--gh-user U] [--scope S]... [--scope-in FILE S]... [--remote URL]... [--origin URL] [--repo DIR ORIGIN]...
             # --scope-in: a preset's entry, and its file, which an error names. Both go in scope,
             # so that a broker started before scope_files still gets the presets' entries.
             # --repo: a repository mounted read-write, and its origin's URL (empty: none).
@@ -2503,7 +2503,7 @@ def main(argv, script):
                     k["ttl"], k["ttl_from"] = envttl, "$APOD_SSH_TTL"
             if not r["keys"]:
                 tables = ", ".join(f"[{n}]" for n, p in PROVIDERS.items() if hasattr(p, "keys"))
-                print(f"apod broker: no keys to load: neither {GLOBAL_CONFIG} nor a profile's profile.toml names one "
+                print(f"apod broker: no keys to load: neither {GLOBAL_CONFIG} nor an identity's identity.toml names one "
                       f"(in {tables}), and no running pod uses one", file=sys.stderr)
                 return 0
             width = max(len(short_home(k["path"])) for k in r["keys"])
@@ -2534,9 +2534,9 @@ def main(argv, script):
             cleared()
         elif cmd in ("allow", "deny"):
             if not args or {"--role", "--persona"} & set(args):
-                sys.exit(f"usage: apod broker {cmd} ID" + (" [--session|--profile] (approvals are saved "
-                                                            "for the profile now, not the role)" if cmd == "allow" else ""))
-            how = ("deny" if cmd == "deny" else "profile" if "--profile" in args else
+                sys.exit(f"usage: apod broker {cmd} ID" + (" [--session|--identity] (approvals are saved "
+                                                            "for the identity now, not the role)" if cmd == "allow" else ""))
+            how = ("deny" if cmd == "deny" else "identity" if "--identity" in args else
                    "session" if "--session" in args else "once")
             ev = client("/decide", {"id": int(args[0]), "how": how})
             print(f"apod broker: {'denied' if how == 'deny' else 'allowed (' + how + ')'}: {ev['request']}")
@@ -2571,13 +2571,13 @@ def main(argv, script):
         elif cmd == "sessions":
             for s in client("/state", {})["sessions"]:
                 granted = s["grants"]["actions"] + s["grants"]["unscoped"]
-                print(f"{s['id']}  {s['profile']:<14} {s['role'] or '-':<11} {s['project']}\n"
+                print(f"{s['id']}  {s['identity']:<14} {s['role'] or '-':<11} {s['project']}\n"
                       f"    scope: {', '.join(s['scope_list']) or '-'}"
                       + (f"\n    granted: {', '.join(granted)}" if granted else ""))
         elif cmd == "grants":
             if args[:1] == ["rm"]:
-                client("/grants/remove", {"profile": args[1], "entry": " ".join(args[2:])})
-            for p, saved in load_grants()["profiles"].items():
+                client("/grants/remove", {"identity": args[1], "entry": " ".join(args[2:])})
+            for p, saved in load_grants()["identities"].items():
                 for a in saved["allow"]:
                     print(f"{p:<14} allow  {a}")
                 for e in saved["scope"]:

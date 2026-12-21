@@ -404,7 +404,7 @@ def _ssh_value(v):
 
 scope_kind("ssh", provider="ssh", parse=_ssh_value, covers=_ssh_covers,
            actions=["ssh:connect", "ssh:login"],  # in scope: connect to it and log in; no levels
-           former_levels=["connect", "login"],  # ssh:HOST:login, as profiles and approvals wrote it
+           former_levels=["connect", "login"],  # ssh:HOST:login, as identities and approvals wrote it
            grant=lambda v: ("ssh", v[1:] if v.startswith("@") else v),  # a connection: that host, as its configured user
            label=lambda v: f"ssh:{v[1:] if v.startswith('@') else v}",
            help="ssh:HOST (as the user the host's ssh config gives HOST) or ssh:USER@HOST (as USER), "

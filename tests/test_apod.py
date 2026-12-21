@@ -3,16 +3,16 @@
 throwaway folders under tmp/ (never your real ones): the legacy layout (APOD_ROOT) or the new one
 (APOD_CONFIG_DIR, APOD_DATA_DIR, APOD_STATE_DIR, APOD_RUNTIME_DIR).
 
-The regression test: a set of profiles in the old file formats (env, mounts, image, network,
+The regression test: a set of identities in the old file formats (env, mounts, image, network,
 volumes, connectors, github, ssh-key, broker.toml) must launch with the podman command line
 recorded in tests/golden/ before profile.toml existed, both as they are and after `apod migrate`
-turned them into profile.toml; and so must the same profiles in the new layout. There, the folder
-names are mapped to the legacy ones before the comparison (a profile's home, the work logs, the
+turned them into profile.toml; and so must the same identities in the new layout. There, the folder
+names are mapped to the legacy ones before the comparison (an identity's home, the work logs, the
 broker's session folders), and a per-run ssh-agent's socket is mounted alone, where the legacy
-layout mounts <profile>/agent/.
+layout mounts <identity>/agent/.
 
 The comparison treats `--env-file F` as the `-e K=V` lines of F, and sorts the `-e` options: apod
-passes a profile's environment and git identity as `-e` options now, not as an --env-file.
+passes an identity's environment and git identity as `-e` options now, not as an --env-file.
 
 Run: python3 tests/test_apod.py   (RECORD=1 rewrites tests/golden/, from the apod you started from only; KEEP=1 keeps the
 temp dir; APOD_TEST_TMP=DIR puts it there instead of tmp/, when the checkout's path is too long for the legacy layout's
@@ -113,11 +113,11 @@ def env_file_pairs(path):
 
 class Launcher:
     """What the tests of the launcher share: throwaway apod folders (LAYOUT: "legacy", APOD_ROOT;
-    "xdg", the new layout) with profiles (made by the subclass's make_profiles), the stub
+    "xdg", the new layout) with identities (made by the subclass's make_identities), the stub
     programs, and launch() with the podman arguments."""
     LAYOUT = "legacy"
     # The new layout's folder names, mapped to the legacy ones that tests/golden/ has.
-    TO_LEGACY = [(r"@TMP@/data/profiles/([^/:\n]+)/home", r"@TMP@/apod/\1/home"),
+    TO_LEGACY = [(r"@TMP@/data/identities/([^/:\n]+)/home", r"@TMP@/apod/\1/home"),
                  (r"@TMP@/data/worklog/", "@TMP@/apod/worklog/"),
                  (r"@RUN@/sessions/", "@TMP@/apod/broker/sessions/"),
                  (r"@RUN@/ssh-([^/:\n]+)-@PID@\.sock:@RUN@/ssh-\1-@PID@\.sock", r"@TMP@/apod/\1/agent:@TMP@/apod/\1/agent"),
@@ -169,13 +169,13 @@ class Launcher:
                 cls.env.pop(k)
         cls.addClassCleanup(lambda: subprocess.run([sys.executable, HERE / "apod-broker", "stop"], env=cls.env,
                                                    capture_output=True))
-        cls.make_profiles()
+        cls.make_identities()
 
-    # -- profiles ---------------------------------------------------------------------------
+    # -- identities ---------------------------------------------------------------------------
 
     @classmethod
-    def profile(cls, name, **files):
-        """A profile in the old files, in the legacy folder (the legacy layout's only)."""
+    def identity(cls, name, **files):
+        """An identity in the old files, in the legacy folder (the legacy layout's only)."""
         d = cls.root / name
         (d / "home").mkdir(parents=True)
         for f, text in files.items():
@@ -183,23 +183,23 @@ class Launcher:
         return d
 
     @classmethod
-    def toml_profile(cls, name, text, **files):
-        """A profile in a profile.toml: <root>/NAME/profile.toml, or profiles/NAME.toml."""
-        p = cls.P.profile(name)
+    def toml_identity(cls, name, text, **files):
+        """An identity in a profile.toml: <root>/NAME/profile.toml, or identities/NAME.toml."""
+        p = cls.P.identity(name)
         Path(p["home"]).mkdir(parents=True)
         Path(p["file"]).parent.mkdir(parents=True, exist_ok=True)
         Path(p["file"]).write_text(textwrap.dedent(text))
         return Path(p["dir"] or p["file"])
 
     @classmethod
-    def make_profiles(cls):
+    def make_identities(cls):
         raise NotImplementedError
 
     @classmethod
-    def make_old_profiles(cls):
+    def make_old_identities(cls):
         m, key = cls.m, cls.tmp / "key"
         # No broker: a token secret, quoted env values, every optional file.
-        cls.profile("plain",
+        cls.identity("plain",
                     env=f"""\
                         GIT_AUTHOR_NAME="Bot Agent"
                         GIT_AUTHOR_EMAIL=bot@example.com
@@ -216,11 +216,11 @@ class Launcher:
                     image="myimage\n", network="host\n",
                     volumes="# volumes\napod-plain-nix /nix\n",
                     connectors="# connectors\ngdoc, todoist\n")
-        cls.profile("tokenother", github="other\n")
-        cls.profile("notoken")
-        cls.profile("sshkey", ssh_key=f"{key}\n", ssh_confirm="")
+        cls.identity("tokenother", github="other\n")
+        cls.identity("notoken")
+        cls.identity("sshkey", ssh_key=f"{key}\n", ssh_confirm="")
         # The broker: its role, scope, allow and deny, the GitHub account; the identity in env.
-        cls.profile("brk",
+        cls.identity("brk",
                     broker_toml="""\
                         role = "dev"
                         scope = ["gh:acme/*"]
@@ -236,16 +236,16 @@ class Launcher:
                     image="brkimage\n")
         # The broker, with the identity from the host's git config; a token file the broker ignores;
         # an ssh-key file that the broker's ssh extension doesn't replace.
-        cls.profile("brkhost", broker_toml='[gh]\nuser = "agentbot"\n', github="other\n", ssh_key=f"{key}\n")
+        cls.identity("brkhost", broker_toml='[gh]\nuser = "agentbot"\n', github="other\n", ssh_key=f"{key}\n")
 
     # -- running apod ---------------------------------------------------------------------
 
-    def launch(self, profile, *args, expect=0, extra_env=None, proj=None, stdin=subprocess.DEVNULL):
+    def launch(self, identity, *args, expect=0, extra_env=None, proj=None, stdin=subprocess.DEVNULL):
         """Run apod; returns (podman argv groups, stderr). The podman log is the stub's."""
         self.log.write_text("")
         (self.tmp / "uuid-count").unlink(missing_ok=True)  # the same ids in every launch
         env = dict(self.env, **(extra_env or {}))
-        r = subprocess.run([APOD, profile, *args, str(proj or self.proj)], env=env, stdin=stdin,
+        r = subprocess.run([APOD, identity, *args, str(proj or self.proj)], env=env, stdin=stdin,
                            capture_output=True, text=True, timeout=120, cwd=self.tmp)
         self.assertEqual(r.returncode, expect, r.stderr)
         return self.argv(), r.stderr
@@ -299,20 +299,20 @@ class Launcher:
         return (role.group(1) if role else "",
                 [e.split(" ")[0] for e in scope.split(", ") if e.startswith("gh:") and not e.startswith("gh:@public ")])
 
-    def test_profiles_listing(self):
-        """apod profiles: the same answer whichever way a profile is written."""
-        if "plain" not in self.P.profile_names():
-            self.skipTest("no profiles")
-        r = subprocess.run([APOD, "profiles"], env=self.env, cwd=self.tmp, capture_output=True, text=True)
+    def test_identities_listing(self):
+        """apod identities: the same answer whichever way an identity is written."""
+        if "plain" not in self.P.identity_names():
+            self.skipTest("no identities")
+        r = subprocess.run([APOD, "identities"], env=self.env, cwd=self.tmp, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         rows = {l.split()[0]: " ".join(l.split()[1:]) for l in r.stdout.splitlines() if l.startswith(("plain", "tokenother", "notoken", "sshkey", "brk"))}
         self.assertEqual(rows, {
             "plain": "token: set google: no broker: -", "tokenother": "token: gh-other google: no broker: -",
             "notoken": "token: - google: no broker: -", "sshkey": "token: - google: no broker: -",
             "brk": "token: - google: no broker: dev", "brkhost": "token: unused google: no broker: -"})
-        self.assertNotIn("no profile launches with", r.stdout)
+        self.assertNotIn("no identity launches with", r.stdout)
 
-    # (golden name, profile, apod options, extra env). Options with paths use @M@ for the mounts dir.
+    # (golden name, identity, apod options, extra env). Options with paths use @M@ for the mounts dir.
     CASES = [
         ("plain", "plain", [], {}),
         ("plain-cli-mounts", "plain", ["--ro", "@M@/cli-ro", "--rw", "@M@/cli-rw", "--rw", "@M@/ro1", "-i", "other-img", "-c", "todoist"], {}),
@@ -326,21 +326,21 @@ class Launcher:
     ]
 
     def run_cases(self, label):
-        for name, profile, opts, extra in self.CASES:
+        for name, identity, opts, extra in self.CASES:
             with self.subTest(case=name, phase=label):
-                argv, _ = self.launch(profile, *[o.replace("@M@", str(self.m)) for o in opts], extra_env=extra)
+                argv, _ = self.launch(identity, *[o.replace("@M@", str(self.m)) for o in opts], extra_env=extra)
                 self.check_golden(name, argv)
 
 
 
 class OldFilesTest(Launcher, unittest.TestCase):
-    """Profiles in the old files: broker.toml, env, mounts, image, ... Same command lines as ever."""
+    """Identities in the old files: broker.toml, env, mounts, image, ... Same command lines as ever."""
 
     @classmethod
-    def make_profiles(cls):
-        cls.make_old_profiles()
+    def make_identities(cls):
+        cls.make_old_identities()
 
-    def test_old_profiles_launch_as_before(self):
+    def test_old_identities_launch_as_before(self):
         self.run_cases("old files")
 
     def test_presets_need_the_new_layout(self):
@@ -357,9 +357,9 @@ class OldFilesTest(Launcher, unittest.TestCase):
     def test_old_files_are_announced(self):
         _, err = self.launch("plain")
         self.assertEqual(err.count("apod: legacy layout: apod migrate --layout, then unset APOD_ROOT"), 1, err)
-        self.assertIn("apod: plain: old profile files (env, mounts, image, network, volumes, connectors): apod migrate plain", err)
+        self.assertIn("apod: plain: old identity files (env, mounts, image, network, volumes, connectors): apod migrate plain", err)
         _, err = self.launch("brk")  # the broker's session says it
-        self.assertIn("apod broker: brk: old profile files (broker.toml, env, mounts, image): apod migrate brk", err)
+        self.assertIn("apod broker: brk: old identity files (broker.toml, env, mounts, image): apod migrate brk", err)
 
     def test_mounts_that_expose_apods_files_are_refused(self):
         for opts in (["--rw", str(self.root)], ["--ro", str(self.root / "plain")], ["--ro", str(self.root.parent)],
@@ -374,7 +374,7 @@ class OldFilesTest(Launcher, unittest.TestCase):
         (self.root / "worklog").mkdir(exist_ok=True)
         argv, _ = self.launch("plain", "--ro", str(self.root / "worklog"))
         self.assertIn("@TMP@/apod/worklog:@TMP@/apod/worklog:ro,z", argv)
-        # So is a profile's own mount list.
+        # So is an identity's own mount list.
         (self.root / "plain/mounts").write_text(f"rw {self.root}\n")
         r = subprocess.run([APOD, "plain", str(self.proj)], env=self.env, cwd=self.tmp, stdin=subprocess.DEVNULL,
                            capture_output=True, text=True)
@@ -397,16 +397,16 @@ class OldFilesTest(Launcher, unittest.TestCase):
         (old / "python3").write_text("#!/bin/sh\ncase $1 in --version) echo Python 3.9.2 ;; *) exit 1 ;; esac\n")
         (old / "python3").chmod(0o755)
         self.log.write_text("")
-        for args in (["plain"], ["profiles"], ["new", "x"], ["migrate", "--all"]):
+        for args in (["plain"], ["identities"], ["new", "x"], ["migrate", "--all"]):
             r = subprocess.run([APOD, *args, str(self.proj)] if args[0] == "plain" else [APOD, *args],
                                env=dict(self.env, PATH=f"{old}:{self.env['PATH']}"), cwd=self.tmp,
                                stdin=subprocess.DEVNULL, capture_output=True, text=True)
             self.assertEqual(r.returncode, 2, r.stderr)
-            self.assertIn("Python 3.11 or newer is required to read profiles (python3 here: Python 3.9.2)", r.stderr)
+            self.assertIn("Python 3.11 or newer is required to read identities (python3 here: Python 3.9.2)", r.stderr)
         self.assertEqual(self.log.read_text(), "")  # no pod
 
-    def test_a_broken_profile_stops_the_launch(self):
-        self.profile("broken")
+    def test_a_broken_identity_stops_the_launch(self):
+        self.identity("broken")
         (self.root / "broken/profile.toml").write_text('[gh]\nuser = "x"\nscope = ["gh:a/b"]\n')
         r = subprocess.run([APOD, "broken", str(self.proj)], env=self.env, cwd=self.tmp, stdin=subprocess.DEVNULL,
                            capture_output=True, text=True)
@@ -415,13 +415,13 @@ class OldFilesTest(Launcher, unittest.TestCase):
         self.assertEqual(self.log.read_text(), "")
 
 
-class ProfileTomlTest(Launcher, unittest.TestCase):
-    """The same profiles written as profile.toml: the same command lines."""
+class IdentityTomlTest(Launcher, unittest.TestCase):
+    """The same identities written as profile.toml: the same command lines."""
 
     @classmethod
-    def make_profiles(cls):
+    def make_identities(cls):
         m, key = cls.m, cls.tmp / "key"
-        cls.toml_profile("plain", f"""\
+        cls.toml_identity("plain", f"""\
             broker = false
             [pod]
             image = "myimage"
@@ -437,10 +437,10 @@ class ProfileTomlTest(Launcher, unittest.TestCase):
             name = "Bot Agent"
             email = "bot@example.com"
             """)
-        cls.toml_profile("tokenother", 'broker = false\n[token]\nprofile = "other"\n')
-        cls.toml_profile("notoken", "broker = false\n")
-        cls.toml_profile("sshkey", f'broker = false\n[ssh-agent]\nkey = "{key}"\nconfirm = true\n')
-        cls.toml_profile("brk", f"""\
+        cls.toml_identity("tokenother", 'broker = false\n[token]\nidentity = "other"\n')
+        cls.toml_identity("notoken", "broker = false\n")
+        cls.toml_identity("sshkey", f'broker = false\n[ssh-agent]\nkey = "{key}"\nconfirm = true\n')
+        cls.toml_identity("brk", f"""\
             role = "dev"
             scope = ["gh:acme/*"]
             allow = ["clipboard:image"]
@@ -458,16 +458,16 @@ class ProfileTomlTest(Launcher, unittest.TestCase):
             user = "agentbot"
             """)
         # An [ssh-agent] key beside the broker: used when the broker's ssh extension isn't on.
-        cls.toml_profile("brkhost", f"""\
+        cls.toml_identity("brkhost", f"""\
             [token]
-            profile = "other"
+            identity = "other"
             [ssh-agent]
             key = "{key}"
             [gh]
             user = "agentbot"
             """)
 
-    def test_profile_toml_launches_as_the_old_files_did(self):
+    def test_identity_toml_launches_as_the_old_files_did(self):
         self.run_cases("profile.toml")
 
     def test_extension_mounts_are_relabelled_but_ro_nolabel(self):
@@ -511,9 +511,9 @@ class ProfileTomlTest(Launcher, unittest.TestCase):
 
     def test_no_warning_without_old_files(self):
         _, err = self.launch("plain")
-        self.assertNotIn("old profile files", err)
+        self.assertNotIn("old identity files", err)
         _, err = self.launch("brk")
-        self.assertNotIn("old profile files", err)
+        self.assertNotIn("old identity files", err)
 
     def test_a_herdr_pane_is_passed_to_the_broker(self):
         """Launched from a herdr pane, the broker gets the pane, to show it as blocked while a
@@ -538,7 +538,7 @@ class ProfileTomlTest(Launcher, unittest.TestCase):
         """git-sign: commit.gpgsign is on through includeIf gitdir: for the project's repository and
         the repositories mounted read-write whose level signs (by their origin), not for the whole
         pod: a scratch repository in it doesn't sign, nor ask the broker."""
-        self.toml_profile("signer", f"""\
+        self.toml_identity("signer", f"""\
             role = "dev"
             scope = ["gh:acme/*"]
             [gh]
@@ -565,7 +565,7 @@ class ProfileTomlTest(Launcher, unittest.TestCase):
         once the lock is free, it loads what is still missing itself."""
         import fcntl
         import time
-        self.toml_profile("keyer", f"""\
+        self.toml_identity("keyer", f"""\
             role = "dev"
             scope = ["gh:acme/*"]
             [gh]
@@ -633,7 +633,7 @@ class ProfileTomlTest(Launcher, unittest.TestCase):
         self.assertIsNone(status(TMUX="/tmp/tmux-1000/default,1,0"))  # tmux inside the app keeps the sequence
 
     def test_env_values_are_passed_as_written(self):
-        self.toml_profile("quotes", """\
+        self.toml_identity("quotes", """\
             broker = false
             [pod.env]
             QUOTED = "\\"x\\" 'y' $HOME"
@@ -653,7 +653,7 @@ class ProfileTomlTest(Launcher, unittest.TestCase):
     def test_env_from_passes_names_not_values(self):
         """[pod] env_from: -e NAME, and podman reads the value from its environment (podman-run(1),
         --env: a variable given without a value is set from the host's, if it's set there)."""
-        self.toml_profile("envfrom", """\
+        self.toml_identity("envfrom", """\
             broker = false
             [pod]
             env_from = ["APOD_TEST_SECRET", "APOD_TEST_EMPTY", "APOD_TEST_UNSET", "proj"]
@@ -791,30 +791,30 @@ class ProfileTomlTest(Launcher, unittest.TestCase):
             self.assertEqual(reflog_keys(argv), set())
             self.assertEqual(notes(argv), [])
 
-    def test_the_old_files_are_ignored_beside_a_profile_toml(self):
-        self.toml_profile("both", 'broker = false\n[git]\nname = "New"\nemail = "new@example.org"\n')
+    def test_the_old_files_are_ignored_beside_a_identity_toml(self):
+        self.toml_identity("both", 'broker = false\n[git]\nname = "New"\nemail = "new@example.org"\n')
         (self.root / "both/env").write_text("GIT_AUTHOR_NAME=Old\nGIT_AUTHOR_EMAIL=old@example.org\n")
         argv, err = self.launch("both")
         self.assertIn("-e GIT_AUTHOR_NAME=New", argv)
         self.assertIn("apod: both: profile.toml is used; the old files (env) are ignored (apod migrate both moves them away)", err)
 
 
-class NewLayoutTest(ProfileTomlTest):
-    """The same profile.toml files in the new layout, profiles/NAME.toml: the same command lines
+class NewLayoutTest(IdentityTomlTest):
+    """The same profile.toml files in the new layout, identities/NAME.toml: the same command lines
     (the folder names mapped)."""
     LAYOUT = "xdg"
 
-    def test_the_old_files_are_ignored_beside_a_profile_toml(self):
+    def test_the_old_files_are_ignored_beside_a_identity_toml(self):
         self.skipTest("the old files are the legacy layout's only")
 
     def test_where_things_are(self):
         argv, err = self.launch("brk")
         self.assertNotIn("legacy layout", err)
-        files = {f.name for f in (self.tmp / "config/profiles").iterdir()}  # files only, one per profile
+        files = {f.name for f in (self.tmp / "config/identities").iterdir()}  # files only, one per identity
         self.assertLessEqual({"brk.toml", "brkhost.toml", "notoken.toml", "plain.toml", "sshkey.toml", "tokenother.toml"}, files)
         self.assertTrue(all(f.endswith((".toml", ".google-credentials.json")) for f in files), files)
         raw = self.log.read_text().split("\n")
-        self.assertIn(f"{self.tmp}/data/profiles/brk/home:/home/agent", raw)
+        self.assertIn(f"{self.tmp}/data/identities/brk/home:/home/agent", raw)
         self.assertTrue(any(a.startswith(f"{self.rundir}/sessions/") and a.endswith(":/run/apod-broker") for a in raw), raw)
         self.assertTrue((self.tmp / "state/history.jsonl").is_file())
         self.assertFalse(self.root.exists())
@@ -829,11 +829,11 @@ class NewLayoutTest(ProfileTomlTest):
         self.addCleanup(shutil.rmtree, gd, ignore_errors=True)
         (gd / "dist").mkdir()
         (gd / "dist/index.js").write_text("")
-        self.toml_profile("gdocs", "broker = false\n[git]\nname = \"N\"\nemail = \"n@example.org\"\n")
-        tok = self.tmp / "data/profiles/gdocs/home/.config/google-docs-mcp"
+        self.toml_identity("gdocs", "broker = false\n[git]\nname = \"N\"\nemail = \"n@example.org\"\n")
+        tok = self.tmp / "data/identities/gdocs/home/.config/google-docs-mcp"
         tok.mkdir(parents=True)
         (tok / "token.json").write_text("{}")
-        cred = self.tmp / "config/profiles/gdocs.google-credentials.json"
+        cred = self.tmp / "config/identities/gdocs.google-credentials.json"
         cred.write_text('{"installed": {"client_id": "x", "client_secret": "y"}}')
         self.launch("gdocs", "-c", "google-docs-mcp", extra_env={"APOD_GDOCS_MCP": str(gd)})
         raw = self.log.read_text().split("--end--")[0].split("\n")
@@ -844,10 +844,10 @@ class NewLayoutTest(ProfileTomlTest):
         (self.tmp / "data/worklog").mkdir(parents=True, exist_ok=True)
         (self.tmp / "state").mkdir(exist_ok=True)
         (self.tmp / "state/history.jsonl").touch()
-        for opts in (["--rw", str(self.tmp / "config")], ["--ro", str(self.tmp / "config/profiles/plain.toml")],
-                     ["--ro", str(self.tmp / "data/profiles/brk/home")], ["--ro", str(self.tmp / "state")],
+        for opts in (["--rw", str(self.tmp / "config")], ["--ro", str(self.tmp / "config/identities/plain.toml")],
+                     ["--ro", str(self.tmp / "data/identities/brk/home")], ["--ro", str(self.tmp / "state")],
                      ["--ro", str(self.rundir)], ["--ro", str(self.tmp)], ["--rw", str(self.tmp / "data/worklog")],
-                     ["--ro", str(self.tmp / "data/worklog/../profiles")]):
+                     ["--ro", str(self.tmp / "data/worklog/../identities")]):
             self.log.write_text("")
             r = subprocess.run([APOD, "plain", *opts, str(self.proj)], env=self.env, cwd=self.tmp,
                                stdin=subprocess.DEVNULL, capture_output=True, text=True)
@@ -857,13 +857,13 @@ class NewLayoutTest(ProfileTomlTest):
         # Read-only, the work logs and the history are fine; the old apod's too, while it's beside this one.
         old = self.home / ".agent-pod"
         (old / "worklog").mkdir(parents=True)
-        self.addCleanup(shutil.rmtree, old)  # a profile left there is announced at each launch
+        self.addCleanup(shutil.rmtree, old)  # an identity left there is announced at each launch
         argv, _ = self.launch("plain", "--ro", str(self.tmp / "data/worklog"), "--ro", str(self.tmp / "state/history.jsonl"),
                               "--ro", str(old / "worklog"))
         self.assertIn("@TMP@/data/worklog:@TMP@/data/worklog:ro,z", argv)
         self.assertIn("@TMP@/state/history.jsonl:@TMP@/state/history.jsonl:ro,z", argv)
         self.assertIn("@TMP@/home/.agent-pod/worklog:@TMP@/home/.agent-pod/worklog:ro,z", argv)
-        # So is the config folder, but for its profiles and presets (their [pod.env] may hold secrets),
+        # So is the config folder, but for its identities and presets (their [pod.env] may hold secrets),
         # what's in them and what contains them; not read-write.
         (self.tmp / "config/images").mkdir(exist_ok=True)
         (self.tmp / "config/presets").mkdir(exist_ok=True)
@@ -873,8 +873,8 @@ class NewLayoutTest(ProfileTomlTest):
         self.assertIn("@TMP@/config/roles.toml:@TMP@/config/roles.toml:ro,z", argv)
         for opts, what in ((["--rw", str(self.tmp / "config/images")], "is inside apod's config folder"),
                            (["--ro", str(self.tmp / "config/presets")], "is @TMP@/config/presets, whose files may hold secrets"),
-                           (["--ro", str(self.tmp / "config/profiles/plain.toml")], "is inside @TMP@/config/profiles,"),
-                           (["--ro", str(self.tmp / "config")], "contains @TMP@/config/profiles,")):
+                           (["--ro", str(self.tmp / "config/identities/plain.toml")], "is inside @TMP@/config/identities,"),
+                           (["--ro", str(self.tmp / "config")], "contains @TMP@/config/identities,")):
             r = subprocess.run([APOD, "plain", *opts, str(self.proj)], env=self.env, cwd=self.tmp,
                                stdin=subprocess.DEVNULL, capture_output=True, text=True)
             self.assertEqual(r.returncode, 2, opts)
@@ -884,9 +884,9 @@ class NewLayoutTest(ProfileTomlTest):
                                stdin=subprocess.DEVNULL, capture_output=True, text=True)
             self.assertEqual(r.returncode, 2, opts)
             self.assertIn("apod's legacy folder", r.stderr)
-        # Another profile's transcripts, read-only, for a pod that reviews its sessions; not read-write,
+        # Another identity's transcripts, read-only, for a pod that reviews its sessions; not read-write,
         # nor the home around them.
-        tr = self.tmp / "data/profiles/brk/home/.claude/projects"
+        tr = self.tmp / "data/identities/brk/home/.claude/projects"
         tr.mkdir(parents=True)
         self.launch("plain", "--ro", str(tr))
         self.assertIn(f"{tr}:{tr}:ro,z", self.log.read_text().split("\n"))
@@ -896,7 +896,7 @@ class NewLayoutTest(ProfileTomlTest):
             self.assertEqual(r.returncode, 2, opts)
             self.assertIn("is inside apod's data folder", r.stderr)
         # Nor one its pod turned into a symlink, to somewhere else on the host.
-        evil = self.tmp / "data/profiles/evil/home/.claude"
+        evil = self.tmp / "data/identities/evil/home/.claude"
         evil.mkdir(parents=True)
         (evil / "projects").symlink_to(self.m)
         self.log.write_text("")
@@ -905,8 +905,8 @@ class NewLayoutTest(ProfileTomlTest):
         self.assertEqual(r.returncode, 2)
         self.assertIn(f"goes through {evil}/projects, a symlink in apod's data folder", r.stderr)
         self.assertEqual(self.log.read_text(), "", "no pod")
-        # So is a profile's own mount list.
-        f = self.tmp / "config/profiles/plain.toml"
+        # So is an identity's own mount list.
+        f = self.tmp / "config/identities/plain.toml"
         text = f.read_text()
         self.addCleanup(f.write_text, text)
         f.write_text(text.replace('rw = [', f'rw = ["{self.tmp}/state", '))
@@ -917,8 +917,8 @@ class NewLayoutTest(ProfileTomlTest):
 
     def test_a_project_in_apods_folders_is_refused(self):
         (self.tmp / "state").mkdir(exist_ok=True)
-        self.addCleanup(shutil.rmtree, self.home / ".agent-pod")  # a profile left there is announced at each launch
-        for proj, what in ((self.tmp / "config", "is apod's config folder"), (self.tmp / "config/profiles", "is inside"),
+        self.addCleanup(shutil.rmtree, self.home / ".agent-pod")  # an identity left there is announced at each launch
+        for proj, what in ((self.tmp / "config", "is apod's config folder"), (self.tmp / "config/identities", "is inside"),
                            (self.tmp / "data", "is apod's data folder"), (self.tmp / "state", "is apod's state folder"),
                            (self.rundir, "is apod's runtime folder"), (self.tmp, "contains apod's config folder"),
                            (self.home / ".agent-pod/old", "is inside apod's legacy folder")):
@@ -941,7 +941,7 @@ class NewLayoutTest(ProfileTomlTest):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"{checkout}:{checkout}:z", self.log.read_text())
 
-    def test_names_a_profile_cant_have(self):
+    def test_names_a_identity_cant_have(self):
         for name, msg in (("x.google-credentials", "ends in .google-credentials"), ("worklog", "is an apod command or folder")):
             r = subprocess.run([APOD, name, str(self.proj)], env=self.env, cwd=self.tmp, stdin=subprocess.DEVNULL,
                                capture_output=True, text=True)
@@ -949,43 +949,43 @@ class NewLayoutTest(ProfileTomlTest):
             self.assertIn(msg, r.stderr)
         r = subprocess.run([APOD, "nonesuch", str(self.proj)], env=self.env, cwd=self.tmp, stdin=subprocess.DEVNULL,
                            capture_output=True, text=True)
-        self.assertIn("no profile named nonesuch (profiles: brk brkhost", r.stderr)
-        r = subprocess.run([APOD, "--list-profiles"], env=self.env, capture_output=True, text=True)  # for _apod
+        self.assertIn("no identity named nonesuch (identities: brk brkhost", r.stderr)
+        r = subprocess.run([APOD, "--list-identities"], env=self.env, capture_output=True, text=True)  # for _apod
         self.assertLessEqual({"brk", "brkhost", "notoken", "plain", "sshkey", "tokenother"}, set(r.stdout.split()))
         self.assertEqual(r.stderr, "")
 
-    def test_a_profile_left_in_the_legacy_folder(self):
+    def test_a_identity_left_in_the_legacy_folder(self):
         old = self.home / ".agent-pod"
         (old / "leftover").mkdir(parents=True)
         self.addCleanup(shutil.rmtree, old)
         r = subprocess.run([APOD, "leftover", str(self.proj)], env=self.env, cwd=self.tmp, stdin=subprocess.DEVNULL,
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
-        self.assertIn(f"{old} still has profiles of the legacy layout (leftover), which only the old apod launches: "
-                      f"apod migrate --layout PROFILE moves one", r.stderr)
-        self.assertIn(f"{old}/leftover is a profile of the legacy layout, which isn't used once one of the new "
+        self.assertIn(f"{old} still has identities of the legacy layout (leftover), which only the old apod launches: "
+                      f"apod migrate --layout IDENTITY moves one", r.stderr)
+        self.assertIn(f"{old}/leftover is an identity of the legacy layout, which isn't used once one of the new "
                       f"layout's folders is there (apod broker paths): apod migrate --layout leftover moves it", r.stderr)
 
     def test_new_writes_one_file(self):
         r = subprocess.run([APOD, "new", "wiz2"], env=self.env, cwd=self.tmp, capture_output=True, text=True,
                            input="\n".join(["reader", "", "n", "", "", "n", "n", "n", "", "", "", "y"]) + "\n")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((self.tmp / "config/profiles/wiz2.toml").read_text(), "broker = false\n")
-        self.assertTrue((self.tmp / "data/profiles/wiz2/home").is_dir())
-        self.assertIn(f"Created {self.tmp}/config/profiles/wiz2.toml", r.stderr)
+        self.assertEqual((self.tmp / "config/identities/wiz2.toml").read_text(), "broker = false\n")
+        self.assertTrue((self.tmp / "data/identities/wiz2/home").is_dir())
+        self.assertIn(f"Created {self.tmp}/config/identities/wiz2.toml", r.stderr)
         r = subprocess.run([APOD, "new", "wiz2"], env=self.env, cwd=self.tmp, capture_output=True, text=True, input="")
         self.assertIn("wiz2.toml already exists", r.stderr)
 
 
 class PresetTest(Launcher, unittest.TestCase):
-    """Presets, presets/NAME.toml in the config folder: pod settings and a scope any profile
-    launches with (-p), over the profile's own and under the command line's."""
+    """Presets, presets/NAME.toml in the config folder: pod settings and a scope any identity
+    launches with (-p), over the identity's own and under the command line's."""
     LAYOUT = "xdg"
 
     @classmethod
-    def make_profiles(cls):
+    def make_identities(cls):
         m = cls.m
-        cls.toml_profile("who", f"""\
+        cls.toml_identity("who", f"""\
             broker = false
             [pod]
             image = "whoimage"
@@ -994,12 +994,12 @@ class PresetTest(Launcher, unittest.TestCase):
             env_from = ["APOD_TEST_FROM"]
             [pod.env]
             A = "1"
-            OVER = "profile"
+            OVER = "identity"
             [git]
             name = "Who"
             email = "who@example.org"
             """)
-        cls.toml_profile("bot", '[gh]\nuser = "agentbot"\n[git]\nname = "Bot"\nemail = "bot@example.org"\n')
+        cls.toml_identity("bot", '[gh]\nuser = "agentbot"\n[git]\nname = "Bot"\nemail = "bot@example.org"\n')
         cls.preset("tools", f"""\
             description = "the tools"
             [pod]
@@ -1032,31 +1032,31 @@ class PresetTest(Launcher, unittest.TestCase):
         self.assertEqual(self.log.read_text(), "", "no pod")
         return r.stderr
 
-    def test_a_preset_over_the_profile(self):
+    def test_a_preset_over_the_identity(self):
         argv, _ = self.launch("who", "-p", "tools", extra_env={"APOD_TEST_FROM": "host value"})
         self.assertIn("toolsimage", argv)
         self.assertNotIn("whoimage", argv)
         self.assertEqual(argv[argv.index("--network") + 1], "host")
-        # The profile's mount, read-write as the preset says, and the preset's own.
+        # The identity's mount, read-write as the preset says, and the preset's own.
         self.assertIn("@TMP@/mounts/ro1:@TMP@/mounts/ro1:z", argv)
         self.assertNotIn("@TMP@/mounts/ro1:@TMP@/mounts/ro1:ro,z", argv)
         self.assertIn("@TMP@/mounts/cli-ro:@TMP@/mounts/cli-ro:ro,z", argv)
         # One volume at /nix: the preset's.
         self.assertIn("apod-tools-nix:/nix", argv)
         self.assertNotIn("apod-who-nix:/nix", argv)
-        # The environment: both, the preset's value over the profile's, a value over a name.
+        # The environment: both, the preset's value over the identity's, a value over a name.
         for e in ("-e A=1", "-e B=2", "-e OVER=tools", "-e APOD_TEST_FROM=a value"):
             self.assertIn(e, argv)
         self.assertNotIn("-e APOD_TEST_FROM", argv)
         self.assertIn("apod.preset=tools", argv)
         raw = self.log.read_text()
-        self.assertIn('profile "who", preset tools. Only these host paths are mounted', raw)
+        self.assertIn('identity "who", preset tools. Only these host paths are mounted', raw)
         # Recorded with the launch, so that apod resume launches with it again.
         last = json.loads(self.P.history.read_text().splitlines()[-1])
         self.assertEqual(last["opts"], ["who", "-p", "tools"])
-        self.assertEqual(last["profile"], "who")
+        self.assertEqual(last["identity"], "who")
 
-    def test_without_a_preset_the_profile_alone(self):
+    def test_without_a_preset_the_identity_alone(self):
         argv, _ = self.launch("who", extra_env={"APOD_TEST_FROM": "host value"})
         self.assertIn("whoimage", argv)
         self.assertIn("@TMP@/mounts/ro1:@TMP@/mounts/ro1:ro,z", argv)
@@ -1064,7 +1064,7 @@ class PresetTest(Launcher, unittest.TestCase):
         self.assertIn("-e APOD_TEST_FROM", argv)
         self.assertNotIn("--network", argv)
         self.assertFalse(any(a.startswith("apod.preset=") for a in argv), argv)
-        self.assertIn('profile "who". Only these host paths are mounted', self.log.read_text())
+        self.assertIn('identity "who". Only these host paths are mounted', self.log.read_text())
 
     def test_the_command_line_over_the_presets(self):
         argv, _ = self.launch("who", "-p", "tools", "-i", "cliimage", "--ro", str(self.m / "ro1"))
@@ -1125,7 +1125,7 @@ class PresetTest(Launcher, unittest.TestCase):
             with self.subTest(presets=presets):
                 err = self.refused("who", "-p", presets).replace(str(self.m), "@TMP@/mounts")
                 self.assertIn(msg, err.replace(str(self.tmp), "@TMP@"))
-        # A preset over the profile's own settings is no collision, and neither is a preset twice.
+        # A preset over the identity's own settings is no collision, and neither is a preset twice.
         self.launch("who", "-p", "tools,tools")
         # The image is no collision: the last preset's wins, with a warning.
         for n in ("imga", "imgb"):
@@ -1137,7 +1137,7 @@ class PresetTest(Launcher, unittest.TestCase):
             self.assertNotIn(lose, argv)
             self.assertIn(f"{win}' replaces preset", err)
 
-    def test_a_broker_profile_with_a_preset(self):
+    def test_a_broker_identity_with_a_preset(self):
         argv, _ = self.launch("bot", "-p", "tools", "-a", "bash")
         self.assertIn("toolsimage", argv)
         self.assertTrue(any(a.endswith(":/run/apod-broker") for a in argv), argv)
@@ -1160,9 +1160,9 @@ class PresetTest(Launcher, unittest.TestCase):
         self.assertIn("gh:acme/other", scope)
 
     def test_a_malformed_scope_entry_stops_the_launch(self):
-        """An entry its kind can't mean (a stray ',' that zsh left), from --scope, the profile or a
+        """An entry its kind can't mean (a stray ',' that zsh left), from --scope, the identity or a
         preset: exit 2, before any pod, naming the file it's in. One the broker saved for the
-        profile (grants.json) is left out, with a warning."""
+        identity (grants.json) is left out, with a warning."""
         err = self.refused("bot", "--scope", "gh:o/r:maintain,")
         self.assertIn("apod broker: scope entry 'gh:o/r:maintain,': 'maintain,' isn't a level of gh "
                       "(read, triage, write, maintain): a stray ','?", err)
@@ -1170,15 +1170,15 @@ class PresetTest(Launcher, unittest.TestCase):
         self.addCleanup(f.unlink)
         err = self.refused("bot", "-p", "stray")
         self.assertIn(f"apod broker: {f}: scope entry 'gh:acme/gadget,': ", err)
-        self.toml_profile("strayprof", 'scope = ["ssh:nas,"]\n[gh]\nuser = "agentbot"\n')
+        self.toml_identity("strayprof", 'scope = ["ssh:nas,"]\n[gh]\nuser = "agentbot"\n')
         err = self.refused("strayprof")
-        self.assertIn(f"apod broker: {self.P.profile('strayprof')['file']}: scope entry 'ssh:nas,': ", err)
+        self.assertIn(f"apod broker: {self.P.identity('strayprof')['file']}: scope entry 'ssh:nas,': ", err)
         grants = self.P.grants
         grants.parent.mkdir(parents=True, exist_ok=True)
-        grants.write_text(json.dumps({"profiles": {"bot": {"allow": [], "scope": ["gh:acme/gadget:maintain,"]}}}))
+        grants.write_text(json.dumps({"identities": {"bot": {"allow": [], "scope": ["gh:acme/gadget:maintain,"]}}}))
         self.addCleanup(grants.unlink)
         _, err = self.launch("bot")
-        self.assertIn(f"apod broker: ignoring saved entry in {grants} (approved for profile bot): scope entry "
+        self.assertIn(f"apod broker: ignoring saved entry in {grants} (approved for identity bot): scope entry "
                       "'gh:acme/gadget:maintain,'", err)
         self.assertNotIn("gh:acme/gadget", self.broker_note()[1])
 
@@ -1201,8 +1201,8 @@ class PresetTest(Launcher, unittest.TestCase):
     def test_what_a_preset_cant_set(self):
         for text, msg in (
                 ('[pod]\nconnectors = ["gdoc"]\n', "[pod] connectors: a preset has none, since connectors act as the "
-                                                    "profile's own Claude and Google logins"),
-                ('allow = ["gh:issue edit"]\n', "allow = ... can't be in a preset (a preset holds description, scope and [pod] only). Move it to the profile's file, "),
+                                                    "identity's own Claude and Google logins"),
+                ('allow = ["gh:issue edit"]\n', "allow = ... can't be in a preset (a preset holds description, scope and [pod] only). Move it to the identity's file, "),
                 ('broker = false\n', "broker = ... can't be in a preset"),
                 ('[gh]\nuser = "x"\n', "[gh] can't be in a preset"),
                 ('[git]\nname = "x"\n', "[git] can't be in a preset"),
@@ -1228,11 +1228,11 @@ class PresetTest(Launcher, unittest.TestCase):
                       err)
         r = subprocess.run([APOD, "--list-presets"], env=self.env, capture_output=True, text=True)  # for _apod
         self.assertEqual(r.stdout.split(), ["job", "second", "tools"])
-        # presets is a command, not a profile's name.
+        # presets is a command, not an identity's name.
         r = subprocess.run([APOD, "presets", str(self.proj)], env=self.env, capture_output=True, text=True)
         self.assertIn("usage: apod presets", r.stderr)
         self.assertIn("'presets' is an apod command or folder", paths.name_error("presets"))
-        # So is images: the legacy layout's images/, read-only mounts of which are allowed, is no profile's.
+        # So is images: the legacy layout's images/, read-only mounts of which are allowed, is no identity's.
         self.assertIn("'images' is an apod command or folder", paths.name_error("images"))
 
     def test_apod_presets_lists_them(self):
@@ -1254,7 +1254,7 @@ class RebuildTest(Launcher, unittest.TestCase):
     LAYOUT = "xdg"
 
     @classmethod
-    def make_profiles(cls):
+    def make_identities(cls):
         d = cls.P.images
         d.mkdir(parents=True)
         for n in ("go", "zig"):
@@ -1387,7 +1387,7 @@ class SelinuxTest(Launcher, unittest.TestCase):
     LAYOUT = "xdg"
 
     @classmethod
-    def make_profiles(cls):
+    def make_identities(cls):
         for name, body in (("selinuxenabled", "exit 0"), ("getenforce", "echo Enforcing"),
                            ("sudo", f'echo "$*" >> {cls.tmp}/sudo')):
             (cls.bin / name).write_text(f"#!/bin/sh\n{body}\n")
@@ -1419,7 +1419,7 @@ class VncTest(Launcher, unittest.TestCase):
     LAYOUT = "xdg"
 
     @classmethod
-    def make_profiles(cls):
+    def make_identities(cls):
         cls.ddir = cls.P.runtime / "display"
         cls.ddir.mkdir(parents=True)
         cls.socks = []
@@ -1474,7 +1474,7 @@ class VncBridgeTest(Launcher, unittest.TestCase):
     LAYOUT = "xdg"
 
     @classmethod
-    def make_profiles(cls):
+    def make_identities(cls):
         ddir = cls.P.runtime / "display"
         ddir.mkdir(parents=True)
         # The broker's socket for the pod: says hello, then echoes.
@@ -1582,9 +1582,9 @@ class ResumeTest(Launcher, unittest.TestCase):
     SID = "00000000-0000-4000-8000-000000000001"  # the first uuidgen of a launch
 
     @classmethod
-    def make_profiles(cls):
-        cls.toml_profile("bot", '[gh]\nuser = "agentbot"\n[git]\nname = "Bot"\nemail = "bot@example.org"\n')
-        cls.toml_profile("conn", 'broker = false\n[pod]\nconnectors = ["todoist"]\n')
+    def make_identities(cls):
+        cls.toml_identity("bot", '[gh]\nuser = "agentbot"\n[git]\nname = "Bot"\nemail = "bot@example.org"\n')
+        cls.toml_identity("conn", 'broker = false\n[pod]\nconnectors = ["todoist"]\n')
         for name in ("pa", "pb"):
             f = cls.P.preset_file(name)
             f.parent.mkdir(parents=True, exist_ok=True)
@@ -1603,24 +1603,24 @@ class ResumeTest(Launcher, unittest.TestCase):
         self.assertEqual(r.returncode, expect, r.stderr)
         return self.argv(), r.stderr
 
-    def launched(self, *args, profile="bot", pane=None, prompts=("fix the widget",), answered=False):
+    def launched(self, *args, identity="bot", pane=None, prompts=("fix the widget",), answered=False):
         """A launch in the project, then its conversation as Claude saves it."""
-        self.launch(profile, *args, extra_env={"HERDR_PANE_ID": pane} if pane else None)
-        self.transcript(profile, self.SID, prompts, answered)
+        self.launch(identity, *args, extra_env={"HERDR_PANE_ID": pane} if pane else None)
+        self.transcript(identity, self.SID, prompts, answered)
 
-    def transcript(self, profile, sid, prompts=("fix the widget",), answered=False):
+    def transcript(self, identity, sid, prompts=("fix the widget",), answered=False):
         """A conversation as Claude saves it (compact JSON lines, as Claude writes them)."""
-        t = Path(self.P.profile(profile)["home"]) / ".claude/projects/-proj" / f"{sid}.jsonl"
+        t = Path(self.P.identity(identity)["home"]) / ".claude/projects/-proj" / f"{sid}.jsonl"
         t.parent.mkdir(parents=True, exist_ok=True)
         entries = [{"type": "user", "message": {"content": p}} for p in prompts]
         if answered:
             entries.append({"type": "assistant", "message": {"content": [{"type": "text", "text": "done"}]}})
         t.write_text("".join(json.dumps(e, separators=(",", ":")) + "\n" for e in entries))
 
-    def oc_session(self, profile, sid, title=None, prompts=("tidy the gadget",), updated=1796021361864):
-        """An opencode session in opencode's database in the profile's home (the columns apod reads)."""
+    def oc_session(self, identity, sid, title=None, prompts=("tidy the gadget",), updated=1796021361864):
+        """An opencode session in opencode's database in the identity's home (the columns apod reads)."""
         import sqlite3
-        db = Path(self.P.profile(profile)["home"]) / ".local/share/opencode/opencode.db"
+        db = Path(self.P.identity(identity)["home"]) / ".local/share/opencode/opencode.db"
         db.parent.mkdir(parents=True, exist_ok=True)
         c = sqlite3.connect(db)
         c.execute("CREATE TABLE IF NOT EXISTS session_v2 (id text PRIMARY KEY, title text, time_updated integer)")
@@ -1647,12 +1647,12 @@ class ResumeTest(Launcher, unittest.TestCase):
         """A running pod's session isn't offered: the one its hook last said Claude is in (after
         /clear, /resume or --continue), else the one it was launched with."""
         a, b = "00000000-0000-4000-8000-0000000000a1", "00000000-0000-4000-8000-0000000000b2"
-        home = Path(self.P.profile("bot")["home"]) / ".claude/projects/-proj"
+        home = Path(self.P.identity("bot")["home"]) / ".claude/projects/-proj"
         home.mkdir(parents=True, exist_ok=True)
         lines = []
         for i, sid in enumerate((a, b)):
             (home / f"{sid}.jsonl").write_text(json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n")
-            lines.append(json.dumps({"ts": i, "profile": "bot", "agent": "claude", "project": str(self.proj),
+            lines.append(json.dumps({"ts": i, "identity": "bot", "agent": "claude", "project": str(self.proj),
                                      "session": sid, "worklog": sid, "pane": None, "opts": ["bot"]}))
         self.P.history.parent.mkdir(parents=True, exist_ok=True)
         self.P.history.write_text("\n".join(lines) + "\n")
@@ -1739,12 +1739,12 @@ class ResumeTest(Launcher, unittest.TestCase):
         self.assertEqual(self.last_opts(), ["bot", "--no-broker"])
 
     def test_connectors(self):
-        """-c adds to the session's connectors: the profile's when it was launched without -c;
+        """-c adds to the session's connectors: the identity's when it was launched without -c;
         none turns them off, and a group after none turns that one on."""
         def enabled():
             m = re.search(r"claude\.ai connectors enabled for this run: ([^.]*)\.", self.log.read_text())
             return m.group(1).split() if m else []
-        self.launched(profile="conn")
+        self.launched(identity="conn")
         self.assertEqual(enabled(), ["todoist"])
         for opts, want, recorded in ((["-c", "notion"], ["todoist", "notion"], ["-c", "todoist", "-c", "notion"]),
                                      (["-c", "none"], [], ["-c", "todoist", "-c", "notion", "-c", "none"]),
@@ -1840,42 +1840,42 @@ class ResumeTest(Launcher, unittest.TestCase):
                 self.assertEqual((last["agent"], last["session"], last["worklog"]), ("opencode", sid, sid))
                 self.assertEqual(last["opts"], ["bot", "-a", "opencode", "--ro", str(self.m / "ro1")])
                 self.P.history.write_text(self.P.history.read_text().splitlines(keepends=True)[0])
-                Path(self.P.profile("bot")["home"], ".local/share/opencode/opencode.db").unlink()
+                Path(self.P.identity("bot")["home"], ".local/share/opencode/opencode.db").unlink()
         # A row without its time of last change: not listed, said, and no traceback.
         self.oc_session("bot", sid, "Tidy the gadget", updated=None)
         _, err = self.resume("--latest", str(self.proj), expect=2)
         self.assertIn("isn't listed: opencode's database couldn't be read", err)
         self.assertNotIn("Traceback", err)
-        Path(self.P.profile("bot")["home"], ".local/share/opencode/opencode.db").unlink()
+        Path(self.P.identity("bot")["home"], ".local/share/opencode/opencode.db").unlink()
 
     def entries(self, *rows):
-        """History rows (ts, profile, agent, session, pane), in the project."""
+        """History rows (ts, identity, agent, session, pane), in the project."""
         proj = os.path.realpath(self.proj)
-        def entry(ts, profile, agent, session, pane=None):
-            return json.dumps({"ts": ts, "profile": profile, "agent": agent, "project": proj, "session": session,
-                               "worklog": "w", "pane": pane, "opts": [profile] + (["-a", agent] if agent != "claude" else [])})
+        def entry(ts, identity, agent, session, pane=None):
+            return json.dumps({"ts": ts, "identity": identity, "agent": agent, "project": proj, "session": session,
+                               "worklog": "w", "pane": pane, "opts": [identity] + (["-a", agent] if agent != "claude" else [])})
         self.P.history.parent.mkdir(parents=True, exist_ok=True)
         self.P.history.write_text("".join(entry(*e) + "\n" for e in rows))
 
-    def changed_at(self, profile, sid, secs):
-        t = Path(self.P.profile(profile)["home"]) / ".claude/projects/-proj" / f"{sid}.jsonl"
+    def changed_at(self, identity, sid, secs):
+        t = Path(self.P.identity(identity)["home"]) / ".claude/projects/-proj" / f"{sid}.jsonl"
         os.utime(t, (secs, secs))
 
     def test_the_last_changed_first(self):
-        """Listed by last change, not by launch nor profile; a latest launch that recorded no
+        """Listed by last change, not by launch nor identity; a latest launch that recorded no
         session is said; the tab's own newest launch goes first."""
         a, b = "00000000-0000-4000-8000-0000000000aa", "00000000-0000-4000-8000-0000000000bb"
         self.transcript("conn", a, ("the conn one",))
         self.transcript("bot", b, ("the bot one",))
         self.changed_at("conn", a, 2_000_000_000)
         self.changed_at("bot", b, 1_900_000_000)
-        # b launched last, and in the latest launch's profile; a changed last.
+        # b launched last, and in the latest launch's identity; a changed last.
         self.entries((100, "conn", "claude", a, "HERDR_PANE_ID:p1"), (200, "bot", "claude", b, "HERDR_PANE_ID:p1"),
                      (300, "bot", "bash", None))
         argv, err = self.resume("--latest", str(self.proj))
         self.assertEqual(argv[argv.index("--resume") + 1], a)
         self.assertIn("conn  claude    the conn one\n", err)
-        self.assertRegex(err, r"the latest launch here \(bash, [^)]*, profile bot\) isn't listed: it recorded no session")
+        self.assertRegex(err, r"the latest launch here \(bash, [^)]*, identity bot\) isn't listed: it recorded no session")
         self.changed_at("bot", b, 2_100_000_000)
         argv, _ = self.resume("--latest", str(self.proj))
         self.assertEqual(argv[argv.index("--resume") + 1], b)
@@ -2036,10 +2036,10 @@ class ProgramResumeTest(Launcher, unittest.TestCase):
     TOKEN = "Tok_en-0123456789abcdefghij"
 
     @classmethod
-    def make_profiles(cls):
-        cls.toml_profile("bot", '[gh]\nuser = "agentbot"\n[git]\nname = "Bot"\nemail = "bot@example.org"\n')
-        cls.toml_profile("nob", 'broker = false\n[pod]\nenv_from = ["OSC7577_TOKEN"]\n')
-        cls.toml_profile("key", f'broker = false\n[ssh-agent]\nkey = "{cls.tmp / "key"}"\n')
+    def make_identities(cls):
+        cls.toml_identity("bot", '[gh]\nuser = "agentbot"\n[git]\nname = "Bot"\nemail = "bot@example.org"\n')
+        cls.toml_identity("nob", 'broker = false\n[pod]\nenv_from = ["OSC7577_TOKEN"]\n')
+        cls.toml_identity("key", f'broker = false\n[ssh-agent]\nkey = "{cls.tmp / "key"}"\n')
 
     def setUp(self):
         self.P.history.unlink(missing_ok=True)
@@ -2095,13 +2095,13 @@ class ProgramResumeTest(Launcher, unittest.TestCase):
         return keys
 
     def test_a_claude_launch_reports_its_resume_command_then_clears_it(self):
-        for profile in ("bot", "nob", "key"):  # broker, no broker (apod would exec podman), ssh-agent
-            with self.subTest(profile=profile):
-                reports, _ = self.run_in_terminal(profile, "--ro", str(self.m / "ro1"))
+        for identity in ("bot", "nob", "key"):  # broker, no broker (apod would exec podman), ssh-agent
+            with self.subTest(identity=identity):
+                reports, _ = self.run_in_terminal(identity, "--ro", str(self.m / "ro1"))
                 self.assertEqual(len(reports), 2, reports)
                 first, last = (self.decode(*r) for r in reports)
                 # A new session: nothing to resume yet, so the launch again.
-                self.assertEqual(first["argv"], [str(APOD), profile, "--ro", str(self.m / "ro1"), str(self.proj)])
+                self.assertEqual(first["argv"], [str(APOD), identity, "--ro", str(self.m / "ro1"), str(self.proj)])
                 self.assertEqual(first["cwd"], [str(self.proj)])
                 self.assertEqual(last, {"pid": first["pid"], "time": last["time"], "clear": "1"})
                 self.assertEqual((self.tmp / "env-seen").read_text(), "no\n")  # podman never got the token
@@ -2113,7 +2113,7 @@ class ProgramResumeTest(Launcher, unittest.TestCase):
         argv = self.decode(*reports[0])["argv"]
         again, _ = self.run_in_terminal(cmd=argv)
         self.assertEqual(self.decode(*again[0])["argv"], argv)
-        t = Path(self.P.profile("bot")["home"]) / ".claude/projects/-proj" / f"{self.SID}.jsonl"
+        t = Path(self.P.identity("bot")["home"]) / ".claude/projects/-proj" / f"{self.SID}.jsonl"
         t.parent.mkdir(parents=True, exist_ok=True)
         t.write_text(json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n")
         resumed, _ = self.run_in_terminal(cmd=[str(APOD), "resume", "--latest"])
@@ -2202,11 +2202,11 @@ class ProgramResumeTest(Launcher, unittest.TestCase):
         """apod gets SIGHUP or SIGTERM (the terminal going away): it stops the pod, and the report
         stays. A pod that ends by itself, whatever its status (podman stop: 143), is cleared."""
         import time
-        for profile in ("bot", "nob"):
+        for identity in ("bot", "nob"):
             for sig in ("HUP", "TERM"):
-                with self.subTest(profile=profile, sig=sig):
+                with self.subTest(identity=identity, sig=sig):
                     t = time.monotonic()
-                    reports, _ = self.run_in_terminal(profile, extra_env={"STUB_KILL_PARENT": sig}, expect=130)
+                    reports, _ = self.run_in_terminal(identity, extra_env={"STUB_KILL_PARENT": sig}, expect=130)
                     self.assertLess(time.monotonic() - t, 15)  # the pod was stopped, not waited for
                     self.assertEqual([("argv" in self.decode(*r)) for r in reports], [True])
         for code in (1, 129, 143):
@@ -2246,14 +2246,14 @@ class ProgramResumeTest(Launcher, unittest.TestCase):
 
 
 class MigratedLayoutTest(Launcher, unittest.TestCase):
-    """A legacy folder (the old profiles, a profile.toml, the broker's state, work logs...) after
+    """A legacy folder (the old identities, a profile.toml, the broker's state, work logs...) after
     `apod migrate --layout`: the same command lines in the new layout, and nothing deleted."""
     LAYOUT = "xdg"
 
     @classmethod
-    def make_profiles(cls):
+    def make_identities(cls):
         cls.root.mkdir()
-        cls.make_old_profiles()
+        cls.make_old_identities()
         r = cls.root
         (r / "tomlp/home").mkdir(parents=True)
         (r / "tomlp/profile.toml").write_text('# kept\nbroker = false\n[git]\nname = "T"\nemail = "t@example.org"\n')
@@ -2268,10 +2268,10 @@ class MigratedLayoutTest(Launcher, unittest.TestCase):
         (r / "broker-extensions/mine.py").write_text("")
         (r / "worklog/w1").mkdir(parents=True)
         (r / "worklog/w1/worklog.md").write_text("# log\n")
-        (r / "history.jsonl").write_text('{"ts": 1, "profile": "plain", "agent": "bash", "project": "/x", "opts": ["plain"]}\n')
+        (r / "history.jsonl").write_text('{"ts": 1, "identity": "plain", "agent": "bash", "project": "/x", "opts": ["plain"]}\n')
         (r / "broker/sessions/s1").mkdir(parents=True)
         (r / "broker/sessions/s1/allowed_signers").write_text("")
-        (r / "broker/sessions/s1.json").write_text('{"id": "s1", "profile": "brk"}\n')
+        (r / "broker/sessions/s1.json").write_text('{"id": "s1", "identity": "brk"}\n')
         for f in ("log.jsonl", "grants.json", "broker.log"):
             (r / "broker" / f).write_text("{}\n")
         (r / "broker/gh-api").mkdir()
@@ -2287,19 +2287,19 @@ class MigratedLayoutTest(Launcher, unittest.TestCase):
         self.run_cases("migrated layout")
         _, err = self.launch("plain")
         self.assertNotIn("legacy layout", err)
-        self.assertNotIn("old profile files", err)
+        self.assertNotIn("old identity files", err)
 
     def test_where_everything_went(self):
         t = self.tmp
-        for f in ("config/profiles/plain.toml", "config/profiles/brk.toml", "config/profiles/tomlp.toml",
-                  "config/profiles/bare.toml", "config/profiles/plain.google-credentials.json", "config/config.toml",
-                  "config/roles.toml", "config/extensions/mine.py", "data/profiles/plain/home/.claude/x.json",
+        for f in ("config/identities/plain.toml", "config/identities/brk.toml", "config/identities/tomlp.toml",
+                  "config/identities/bare.toml", "config/identities/plain.google-credentials.json", "config/config.toml",
+                  "config/roles.toml", "config/extensions/mine.py", "data/identities/plain/home/.claude/x.json",
                   "data/worklog/w1/worklog.md", "state/history.jsonl", "state/broker/log.jsonl", "state/broker/grants.json",
                   "state/broker/broker.log", "state/broker/sessions/s1.json", "state/broker/gh-api/ca.pem"):
             self.assertTrue((t / f).is_file(), f)
-        self.assertEqual((t / "config/profiles/tomlp.toml").read_text().splitlines()[0], "# kept")
-        self.assertTrue((t / "config/profiles/bare.toml").read_text().startswith("broker = false"))
-        self.assertEqual((t / "config/profiles/plain.toml").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((t / "config/identities/tomlp.toml").read_text().splitlines()[0], "# kept")
+        self.assertTrue((t / "config/identities/bare.toml").read_text().startswith("broker = false"))
+        self.assertEqual((t / "config/identities/plain.toml").stat().st_mode & 0o777, 0o600)
         self.assertIn("plain/ (converted from env, mounts, image, network, volumes, connectors)", self.migrated)
         self.assertIn("broker = false", self.migrated)  # it shows the files it writes
         self.assertIn("moved;", self.migrated)
@@ -2323,9 +2323,9 @@ class MigratedLayoutTest(Launcher, unittest.TestCase):
             here = (old / f).exists() or (self.tmp / moved.get(f, "-")).exists()
             if not here and "/" in f:
                 top, rest = f.split("/", 1)
-                here = any((self.tmp / p).exists() for p in (f"data/profiles/{top}/{rest}", f"data/{f}",
+                here = any((self.tmp / p).exists() for p in (f"data/identities/{top}/{rest}", f"data/{f}",
                                                              f"config/extensions/{rest}", f"state/{f}",
-                                                             f"config/profiles/{top}.google-credentials.json"))
+                                                             f"config/identities/{top}.google-credentials.json"))
             self.assertTrue(here, f)
 
     def test_it_is_idempotent(self):
@@ -2386,8 +2386,8 @@ class KeyTtlTest(unittest.TestCase):
     def test_env_wins(self):
         self.assertEqual(self.layout('[keys]\nttl = "8h"\n', APOD_SSH_TTL="30m").key_ttl(), "30m")
 
-    def test_per_type_and_profile(self):
-        """A key type's [TYPE] ttl beats [keys] ttl; the profile's own beats both; the
+    def test_per_type_and_identity(self):
+        """A key type's [TYPE] ttl beats [keys] ttl; the identity's own beats both; the
         environment beats them all. Each says where it was set."""
         lay = self.layout('[keys]\nttl = "8h"\n[git-sign]\nttl = "1d"\n')
         self.assertEqual(lay.key_ttl_from("git-sign")[0], "1d")
@@ -2445,7 +2445,7 @@ class MigrateLayoutChecksTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("a broker of the legacy layout is running: apod broker stop", r.stderr)
         (self.root / "broker/admin.sock").unlink()
-        # A pod that mounts the legacy folder's files (a profile's home): refused; one that doesn't
+        # A pod that mounts the legacy folder's files (an identity's home): refused; one that doesn't
         # (a pod of another apod folder, a copy) doesn't count.
         r = self.migrate("--yes", STUB_PS="c1", STUB_INSPECT=f"apod-p-proj-1 /x/proj {self.root}/p/home")
         self.assertEqual(r.returncode, 2)
@@ -2473,21 +2473,21 @@ class MigrateLayoutChecksTest(unittest.TestCase):
         r = self.migrate(input="n\n")
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn(f"careful: p.toml has paths in {self.root}/, which will be {self.root}.migrated/: move what "
-                      f"they point to (and fix them in {self.tmp}/c/profiles/p.toml) after:\n"
+                      f"they point to (and fix them in {self.tmp}/c/identities/p.toml) after:\n"
                       f'  4: key = "{self.root}/p/ssh/id"\n  6: KEYS = "{self.root}/keys"\n', r.stderr)
         self.assertIn("p/ssh", r.stderr)  # it stays behind, and the list says so
-        # One profile at a time: its folder moves at once; the rest of the old folder, later.
+        # One identity at a time: its folder moves at once; the rest of the old folder, later.
         r = self.migrate("p", input="n\n")
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn(f"careful: p.toml has paths in {self.root}/p/, which moves to {self.tmp}/old.migrated/p/: move "
-                      f"what they point to (and fix them in {self.tmp}/c/profiles/p.toml) after:\n"
+                      f"what they point to (and fix them in {self.tmp}/c/identities/p.toml) after:\n"
                       f'  4: key = "{self.root}/p/ssh/id"\n', r.stderr)
-        self.assertIn(f"careful: p.toml has paths in {self.root}/, which is renamed once every profile is migrated: "
-                      f"move what they point to (and fix them in {self.tmp}/c/profiles/p.toml) after:\n"
+        self.assertIn(f"careful: p.toml has paths in {self.root}/, which is renamed once every identity is migrated: "
+                      f"move what they point to (and fix them in {self.tmp}/c/identities/p.toml) after:\n"
                       f'  6: KEYS = "{self.root}/keys"\n', r.stderr)
         self.assertNotIn("a comment", r.stderr)
 
-    def test_one_profile_at_a_time(self):
+    def test_one_identity_at_a_time(self):
         import socket
         root, c, d, st = self.root, self.tmp / "c", self.tmp / "d", self.tmp / "s"
         (root / "q/home").mkdir(parents=True)
@@ -2501,7 +2501,7 @@ class MigrateLayoutChecksTest(unittest.TestCase):
         (root / "broker-extensions/e.py").write_text("# e\n")
         (root / "broker").mkdir()
         (root / "broker/grants.json").write_text("{}")
-        (root / "history.jsonl").write_text('{"ts": 1, "profile": "p"}\n{"ts": 2, "profile": "q"}\n{"ts": 3, "profile": "p"}\n')
+        (root / "history.jsonl").write_text('{"ts": 1, "identity": "p"}\n{"ts": 2, "identity": "q"}\n{"ts": 3, "identity": "p"}\n')
         # The old broker runs, and so does a pod of p: q moves all the same.
         s = socket.socket(socket.AF_UNIX)
         s.bind(str(root / "broker/admin.sock"))
@@ -2510,10 +2510,10 @@ class MigrateLayoutChecksTest(unittest.TestCase):
         running = dict(STUB_PS="c1", STUB_INSPECT=f"apod-p-proj-1 /x/proj {root}/p/home")
         r = self.migrate("q", "--yes", **running)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((c / "profiles/q.toml").read_text(), "broker = false\n")
-        self.assertEqual((d / "profiles/q/home/f").read_text(), "q's")
-        self.assertTrue((c / "profiles/q.google-credentials.json").is_file())
-        # What the profiles share is copied (the old apod still reads it), and q's launches.
+        self.assertEqual((c / "identities/q.toml").read_text(), "broker = false\n")
+        self.assertEqual((d / "identities/q/home/f").read_text(), "q's")
+        self.assertTrue((c / "identities/q.google-credentials.json").is_file())
+        # What the identities share is copied (the old apod still reads it), and q's launches.
         for old, copy in (("roles.toml", c / "roles.toml"), ("broker.toml", c / "config.toml"),
                           ("broker-extensions/e.py", c / "extensions/e.py"), ("selinux", st / "selinux"),
                           ("broker/grants.json", st / "broker/grants.json")):
@@ -2524,7 +2524,7 @@ class MigrateLayoutChecksTest(unittest.TestCase):
         self.assertTrue((self.tmp / "old.migrated/q/profile.toml").is_file())
         self.assertTrue((self.tmp / "old.migrated/q/.old").is_dir())
         self.assertTrue((root / "p/home").is_dir() and (root / "p/env").is_file())
-        self.assertIn(f"{root} stays, for the old apod and the profiles still in it (p)", r.stderr)
+        self.assertIn(f"{root} stays, for the old apod and the identities still in it (p)", r.stderr)
         # A pod of p stops p's migration; q is done.
         r = self.migrate("p", "--yes", **running)
         self.assertEqual(r.returncode, 2)
@@ -2532,27 +2532,27 @@ class MigrateLayoutChecksTest(unittest.TestCase):
         r = self.migrate("q", "--yes")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("q is in the new layout already: nothing to migrate", r.stderr)
-        for bad, msg in (("nope", f"no profile nope in {root}"), ("worklog", "is an apod command or folder")):
+        for bad, msg in (("nope", f"no identity nope in {root}"), ("worklog", "is an apod command or folder")):
             r = self.migrate(bad, "--yes")
             self.assertEqual(r.returncode, 2)
             self.assertIn(msg, r.stderr)
         # All the rest, once the old broker is stopped: what's the same stays, the history is merged.
         r = self.migrate("--yes")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("or migrate one profile at a time: apod migrate --layout PROFILE", r.stderr)
+        self.assertIn("or migrate one identity at a time: apod migrate --layout IDENTITY", r.stderr)
         s.close()
         (root / "broker/admin.sock").unlink()
         r = self.migrate("--yes")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue((d / "profiles/p/home").is_dir())
+        self.assertTrue((d / "identities/p/home").is_dir())
         self.assertEqual([json.loads(l)["ts"] for l in (st / "history.jsonl").read_text().splitlines()], [1, 2, 3])
         self.assertIn("roles.toml (the same in the new layout)", r.stderr)
         self.assertIn("broker/grants.json (the new layout's broker has its own)", r.stderr)
         self.assertFalse(root.exists())
         self.assertTrue((self.tmp / "old.migrated.1/roles.toml").is_file())
-        self.assertIn(f"(and {self.tmp}/old.migrated, from the profiles moved one at a time)", r.stderr)
+        self.assertIn(f"(and {self.tmp}/old.migrated, from the identities moved one at a time)", r.stderr)
 
-    def test_one_profile_and_a_shared_file_already_there(self):
+    def test_one_identity_and_a_shared_file_already_there(self):
         (self.root / "q").mkdir()
         (self.root / "q/profile.toml").write_text("broker = false\n")
         (self.root / "roles.toml").write_text("[roles.x]\n")
@@ -2572,7 +2572,7 @@ class MigrateLayoutChecksTest(unittest.TestCase):
         r = self.migrate(input="n\n")
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"p/home/", r.stderr)
-        self.assertIn(f"-> {self.tmp}/d/profiles/p/home", r.stderr)
+        self.assertIn(f"-> {self.tmp}/d/identities/p/home", r.stderr)
         self.assertIn("selinux", r.stderr)
         self.assertIn("Move them? [Y/n]", r.stderr)
         self.assertIn("nothing moved", r.stderr)
@@ -2583,22 +2583,22 @@ class MigrateLayoutChecksTest(unittest.TestCase):
         self.assertEqual((self.tmp / "s/selinux").read_text(), "apod\n")
 
     def test_what_is_there_already_stops_it(self):
-        (self.tmp / "d/profiles/p/home").mkdir(parents=True)
+        (self.tmp / "d/identities/p/home").mkdir(parents=True)
         r = self.migrate("--yes")
         self.assertEqual(r.returncode, 2)
-        self.assertIn(f"{self.tmp}/d/profiles/p/home", r.stderr)
-        self.assertTrue(self.root.exists() and not (self.tmp / "c/profiles/p.toml").exists())
+        self.assertIn(f"{self.tmp}/d/identities/p/home", r.stderr)
+        self.assertTrue(self.root.exists() and not (self.tmp / "c/identities/p.toml").exists())
 
     def test_a_second_run_finishes_the_first(self):
-        # As if a first run had written the profile's file and moved its home, then stopped.
-        text = 'broker = false\n\n[git]   # the identity (GIT_AUTHOR_* and GIT_COMMITTER_* in the old env file)\nname = "A"\nemail = "a@example.org"\n'
-        (self.tmp / "c/profiles").mkdir(parents=True)
-        (self.tmp / "c/profiles/p.toml").write_text(text)
-        (self.tmp / "d/profiles/p").mkdir(parents=True)
-        os.rename(self.root / "p/home", self.tmp / "d/profiles/p/home")
+        # As if a first run had written the identity's file and moved its home, then stopped.
+        text = 'broker = false\n\n[git]   # the git identity (GIT_AUTHOR_* and GIT_COMMITTER_* in the old env file)\nname = "A"\nemail = "a@example.org"\n'
+        (self.tmp / "c/identities").mkdir(parents=True)
+        (self.tmp / "c/identities/p.toml").write_text(text)
+        (self.tmp / "d/identities/p").mkdir(parents=True)
+        os.rename(self.root / "p/home", self.tmp / "d/identities/p/home")
         r = self.migrate("--yes")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((self.tmp / "c/profiles/p.toml").read_text(), text)
+        self.assertEqual((self.tmp / "c/identities/p.toml").read_text(), text)
         self.assertTrue((self.tmp / "s/selinux").exists() and (self.tmp / "old.migrated/p/env").exists())
 
     def test_new_folders_inside_the_old_one_are_refused(self):
@@ -2614,11 +2614,11 @@ class MigrateLayoutChecksTest(unittest.TestCase):
 
 
 class MigratedTest(Launcher, unittest.TestCase):
-    """The old profiles after `apod migrate`: the same command lines again."""
+    """The old identities after `apod migrate`: the same command lines again."""
 
     @classmethod
-    def make_profiles(cls):
-        cls.make_old_profiles()
+    def make_identities(cls):
+        cls.make_old_identities()
         r = cls.migrate("--all", "--yes")
         assert r.returncode == 0, r.stderr
 
@@ -2626,11 +2626,11 @@ class MigratedTest(Launcher, unittest.TestCase):
     def migrate(cls, *args, input=""):
         return subprocess.run([APOD, "migrate", *args], env=cls.env, cwd=cls.tmp, input=input, capture_output=True, text=True)
 
-    def test_migrated_profiles_launch_as_before(self):
+    def test_migrated_identities_launch_as_before(self):
         self.run_cases("migrated")
         # And without a warning about old files.
         _, err = self.launch("plain")
-        self.assertNotIn("old profile files", err)
+        self.assertNotIn("old identity files", err)
 
     def test_the_old_files_are_moved_not_deleted(self):
         d = self.root / "plain"
@@ -2640,7 +2640,7 @@ class MigratedTest(Launcher, unittest.TestCase):
         self.assertEqual((d / ".old/env").read_text().splitlines()[0], 'GIT_AUTHOR_NAME="Bot Agent"')
         self.assertTrue((self.root / "sshkey/.old/ssh-key").exists() and (self.root / "sshkey/.old/ssh-confirm").exists())
 
-    def test_the_profile_toml_written(self):
+    def test_the_identity_toml_written(self):
         m = self.m
         self.assertEqual((self.root / "plain/profile.toml").read_text(), textwrap.dedent(f"""\
             broker = false
@@ -2657,7 +2657,7 @@ class MigratedTest(Launcher, unittest.TestCase):
             SOME_VAR = "a b"
             PLAIN = "value"
 
-            [git]   # the identity (GIT_AUTHOR_* and GIT_COMMITTER_* in the old env file)
+            [git]   # the git identity (GIT_AUTHOR_* and GIT_COMMITTER_* in the old env file)
             name = "Bot Agent"
             email = "bot@example.com"
             """))
@@ -2666,7 +2666,7 @@ class MigratedTest(Launcher, unittest.TestCase):
         self.assertNotIn("broker = ", brk)
         self.assertIn('[gh]\nuser = "agentbot"', brk)
         self.assertIn('committer_name = "Committer"', brk)
-        self.assertIn('[token]   # without the broker: another profile\'s GitHub token\nprofile = "other"', (self.root / "tokenother/profile.toml").read_text())
+        self.assertIn('[token]   # without the broker: another identity\'s GitHub token\nidentity = "other"', (self.root / "tokenother/profile.toml").read_text())
         self.assertIn("confirm = true", (self.root / "sshkey/profile.toml").read_text())
 
     def test_it_is_idempotent(self):
@@ -2678,7 +2678,7 @@ class MigratedTest(Launcher, unittest.TestCase):
         self.assertEqual({f: f.read_text() for f in self.root.glob("*/profile.toml")}, before)
 
     def test_it_shows_the_file_and_asks_first(self):
-        self.profile("asked", env="GIT_AUTHOR_NAME=A\nGIT_AUTHOR_EMAIL=a@example.org\n", image="img\n")
+        self.identity("asked", env="GIT_AUTHOR_NAME=A\nGIT_AUTHOR_EMAIL=a@example.org\n", image="img\n")
         r = self.migrate("asked", input="n\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"asked: {self.root}/asked/profile.toml would be:", r.stderr)
@@ -2692,24 +2692,24 @@ class MigratedTest(Launcher, unittest.TestCase):
         self.assertFalse((self.root / "asked/env").exists())
         self.assertEqual(self.migrate("asked", input="").returncode, 0)
         # No answer (stdin closed) is a no.
-        self.profile("silent", image="img\n")
+        self.identity("silent", image="img\n")
         self.migrate("silent", input="")
         self.assertTrue((self.root / "silent/image").exists() and not (self.root / "silent/profile.toml").exists())
 
-    def test_the_profile_toml_is_private(self):
-        self.profile("secretive", env="GIT_AUTHOR_NAME=A\nGIT_AUTHOR_EMAIL=a@example.org\nAPI_KEY=hunter2\n")
+    def test_the_identity_toml_is_private(self):
+        self.identity("secretive", env="GIT_AUTHOR_NAME=A\nGIT_AUTHOR_EMAIL=a@example.org\nAPI_KEY=hunter2\n")
         (self.root / "secretive/env").chmod(0o600)
         self.assertEqual(self.migrate("secretive", "--yes").returncode, 0)
         self.assertEqual((self.root / "secretive/profile.toml").stat().st_mode & 0o777, 0o600)
 
     def test_persona_is_renamed_only_at_the_top(self):
-        self.profile("pers", broker_toml='persona = "dev"\n[x]\npersona = "keep"\n')
+        self.identity("pers", broker_toml='persona = "dev"\n[x]\npersona = "keep"\n')
         r = self.migrate("pers", "--yes")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.root / "pers/profile.toml").read_text(), 'role = "dev"\n[x]\npersona = "keep"\n')
 
-    def test_old_files_beside_a_profile_toml_are_moved_away(self):
-        self.toml_profile("both", 'broker = false\n[git]\nname = "New"\nemail = "new@example.org"\n')
+    def test_old_files_beside_a_identity_toml_are_moved_away(self):
+        self.toml_identity("both", 'broker = false\n[git]\nname = "New"\nemail = "new@example.org"\n')
         (self.root / "both/env").write_text("GIT_AUTHOR_NAME=Old\n")
         r = self.migrate("both", input="y\n")
         self.assertIn("both: profile.toml exists, so the old files (env) are ignored.", r.stderr)
@@ -2717,7 +2717,7 @@ class MigratedTest(Launcher, unittest.TestCase):
         self.assertIn('name = "New"', (self.root / "both/profile.toml").read_text())  # untouched
 
     def test_comments_and_persona_survive(self):
-        self.profile("old", broker_toml='# my broker\npersona = "maintainer"   # was persona\nscope = ["gh:a/b"]\n\n[gh]\nuser = "x"  # the bot\n')
+        self.identity("old", broker_toml='# my broker\npersona = "maintainer"   # was persona\nscope = ["gh:a/b"]\n\n[gh]\nuser = "x"  # the bot\n')
         r = self.migrate("old", "--yes")
         self.assertEqual(r.returncode, 0, r.stderr)
         text = (self.root / "old/profile.toml").read_text()
@@ -2726,7 +2726,7 @@ class MigratedTest(Launcher, unittest.TestCase):
 
     def test_what_does_not_convert_is_reported_and_nothing_changes(self):
         # A key after a [table] line was gh.scope for the old reading; profile.toml refuses it.
-        self.profile("odd", broker_toml='[gh]\nuser = "x"\nscope = ["gh:a/b"]\n', image="img\n")
+        self.identity("odd", broker_toml='[gh]\nuser = "x"\nscope = ["gh:a/b"]\n', image="img\n")
         r = self.migrate("odd", "--yes")
         self.assertEqual(r.returncode, 2)
         self.assertIn("odd: the old files don't convert to a profile.toml", r.stderr)
@@ -2734,19 +2734,19 @@ class MigratedTest(Launcher, unittest.TestCase):
         self.assertTrue((self.root / "odd/broker.toml").exists() and not (self.root / "odd/profile.toml").exists())
         r = self.migrate("nonesuch")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("no profile named nonesuch", r.stderr)
-        self.assertEqual(self.migrate().returncode, 2)  # a profile or --all
+        self.assertIn("no identity named nonesuch", r.stderr)
+        self.assertEqual(self.migrate().returncode, 2)  # an identity or --all
 
-    def test_migrate_is_not_a_profile_name(self):
+    def test_migrate_is_not_a_identity_name(self):
         r = subprocess.run([APOD, "migrate-me"], env=self.env, cwd=self.tmp, capture_output=True, text=True)
-        self.assertIn("no profile named migrate-me", r.stderr)
+        self.assertIn("no identity named migrate-me", r.stderr)
 
 
 class WizardTest(Launcher, unittest.TestCase):
     """apod new: answers on stdin; it writes one profile.toml."""
 
     @classmethod
-    def make_profiles(cls):
+    def make_identities(cls):
         (cls.bin / "rad").write_text("#!/bin/sh\nexit 0\n")  # there's a rad, so the wizard asks about it
         (cls.bin / "rad").chmod(0o755)
 
@@ -2754,7 +2754,7 @@ class WizardTest(Launcher, unittest.TestCase):
         return subprocess.run([APOD, "new", name], env=self.env, cwd=self.tmp, input="\n".join(answers) + "\n",
                               capture_output=True, text=True)
 
-    def test_a_broker_profile(self):
+    def test_a_broker_identity(self):
         m = self.m
         r = self.new("wiz",
                      "dev",                       # role
@@ -2764,7 +2764,7 @@ class WizardTest(Launcher, unittest.TestCase):
                      "",                          # ssh hosts
                      "n",                         # radicle
                      "n",                         # notifications
-                     "y", "y",                    # paste images; allow it for this profile
+                     "y", "y",                    # paste images; allow it for this identity
                      "gh:acme/*",                 # more scope
                      f"{m}/nonesuch", str(self.root), f"{m}/ro1", "",   # read-only mounts: missing, refused, fine, done
                      f"{m}/rw1", "",              # read-write mounts
@@ -2777,7 +2777,7 @@ class WizardTest(Launcher, unittest.TestCase):
         text = (self.root / "wiz/profile.toml").read_text()
         self.assertEqual(text, textwrap.dedent(f"""\
             role = "dev"
-            allow = ["clipboard:image"]   # on top of the role, for this profile
+            allow = ["clipboard:image"]   # on top of the role, for this identity
             scope = ["gh:acme/*"]
 
             [pod]
@@ -2796,9 +2796,9 @@ class WizardTest(Launcher, unittest.TestCase):
             enabled = true
             """))
         self.assertEqual(sorted(f.name for f in (self.root / "wiz").iterdir()), ["home", "profile.toml"])
-        # It's a profile apod can launch, with what was asked for.
+        # It's an identity apod can launch, with what was asked for.
         argv, err = self.launch("wiz")
-        self.assertNotIn("old profile files", err)
+        self.assertNotIn("old identity files", err)
         self.assertIn("-e GIT_AUTHOR_NAME=Bot Agent", argv)
         self.assertIn("@TMP@/mounts/ro1:@TMP@/mounts/ro1:ro", argv)
         self.assertIn("@TMP@/mounts/rw1:@TMP@/mounts/rw1", argv)
@@ -2810,7 +2810,7 @@ class WizardTest(Launcher, unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f'ro = ["{self.m}/ro1"]', (self.root / "relwiz/profile.toml").read_text())
 
-    def test_a_profile_without_the_broker(self):
+    def test_a_identity_without_the_broker(self):
         r = self.new("plainwiz", "reader", "", "n", "", "", "n", "n", "n", "", "", "", "y")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("No broker: the agent works on the launch folder", r.stderr)
@@ -2862,7 +2862,7 @@ class ZshCompletionTest(unittest.TestCase):
         (cls.tmp / "bin/apod").write_text(
             "#!/bin/sh\ncase $1 in\n"
             "--list-scopes) printf 'gh\\tread triage write maintain\\tgh:OWNER/REPO\\nssh\\t-\\tssh:HOST\\n' ;;\n"
-            "--list-presets) echo job ;;\n--list-connectors) echo todoist ;;\n--list-profiles) echo bot ;;\nesac\n")
+            "--list-presets) echo job ;;\n--list-connectors) echo todoist ;;\n--list-identities) echo bot ;;\nesac\n")
         (cls.tmp / "bin/apod").chmod(0o755)
         (cls.tmp / "driver.zsh").write_text(ZSH_DRIVER)
         subprocess.run(["git", "init", "-q", cls.tmp], check=True)

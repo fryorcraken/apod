@@ -2,12 +2,12 @@
 gpg.ssh.program (the pod's apod-sign) with the object to sign; the broker checks it and signs it
 with the key in the broker's agent.
 
-The profile holds the key ([git-sign] key) and the identity (its git author); the scope says
+The identity holds the key ([git-sign] key) and the git identity (its git author); the scope says
 where, and at which level: the repository the commit is for, at write (gh:, rad:) or sign
 (git-local:).
 
 Actions: git-sign:commit, git-sign:tag; git-sign:other (anything that isn't a commit or tag object); sign:as
-other (a commit or tag whose author, committer or tagger isn't the profile's git identity).
+other (a commit or tag whose author, committer or tagger isn't the identity's git identity).
 Targets: the repository, by the remote git would push the branch to (gh:OWNER/REPO, rad:RID), or
 git-local:PATH for a repository with no such remote. The pod reports both, so they keep honest
 agents to the scope rather than stop a hostile one: the push itself is checked separately."""
@@ -39,7 +39,7 @@ def classify(payload, namespace, sess=None, remote="", toplevel=""):
     req = Request("git-sign", f"sign {kind}: {subject}" if subject else f"sign {kind}")
     req.actions = [f"git-sign:{kind}"]
     fields = ("author", "committer") if kind == "commit" else ("tagger",) if kind == "tag" else ()
-    mine = {e.lower() for e in (sess.identity.get("emails", []) if sess else [])}
+    mine = {e.lower() for e in (sess.git_identity.get("emails", []) if sess else [])}
     others = []
     for line in head.splitlines():
         k, _, v = line.partition(" ")
@@ -140,8 +140,8 @@ class SignProvider(Provider):
         out["mounts"].append([str(SHIM), "/usr/local/bin/apod-sign", "ro"])
         out["git_config"] += [["gpg.format", "ssh"], ["gpg.ssh.program", "/usr/local/bin/apod-sign"],
                               ["user.signingkey", f"key::{line}"]]
-        # So git log --show-signature and verify-commit in the pod accept the profile's own signatures.
-        emails = sess.identity.get("emails") or ["*"]
+        # So git log --show-signature and verify-commit in the pod accept the identity's own signatures.
+        emails = sess.git_identity.get("emails") or ["*"]
         sess.dir.mkdir(parents=True, exist_ok=True)
         (sess.dir / "allowed_signers").write_text("".join(f'{e} namespaces="git" {line}\n' for e in emails))
         out["git_config"].append(["gpg.ssh.allowedSignersFile", f"{POD_DIR}/allowed_signers"])
@@ -160,7 +160,7 @@ class SignProvider(Provider):
         out["context"].append(
             f"{lead} with an SSH key held on the host (gpg.format=ssh), in the repositories in scope (by the remote "
             f"the branch pushes to; a repository without a remote, by its folder: only under {sess.project}) and "
-            "as the profile's git identity; anything else waits for the user's approval. To test signing, commit "
+            "as the identity's git identity; anything else waits for the user's approval. To test signing, commit "
             f"with -S in a repository under {sess.project}, not in /tmp or a scratchpad.")
         return True
 

@@ -1,8 +1,8 @@
-"""apod migrate --layout [PROFILE] [--yes]: the legacy layout (~/.agent-pod, or APOD_ROOT) to the
-new one, all at once or one profile at a time.
+"""apod migrate --layout [IDENTITY] [--yes]: the legacy layout (~/.agent-pod, or APOD_ROOT) to the
+new one, all at once or one identity at a time.
 
-All at once, it shows what moves where, asks, and then moves: each profile's settings to
-profiles/NAME.toml in the config folder (old profile files converted on the way, with the same
+All at once, it shows what moves where, asks, and then moves: each identity's settings to
+identities/NAME.toml in the config folder (old identity files converted on the way, with the same
 check as `apod migrate`), its home to the data folder, its Google client beside its file;
 broker.toml to config.toml, roles.toml and broker-extensions/ (now extensions/) to the config
 folder; worklog/ to the data folder; history.jsonl, selinux and the broker's state (its log,
@@ -12,12 +12,12 @@ what isn't moved (the old files, .old/, stale sockets) stays in the legacy folde
 and while a file it would move to is there already with something else in it. Run again, it
 finishes what's left; once done, there's nothing to do.
 
-One profile (PROFILE), it moves that profile's file, home and Google client the same way, copies
-its launches from the history, and copies what the profiles share (config.toml, roles.toml,
+One identity (IDENTITY), it moves that identity's file, home and Google client the same way, copies
+its launches from the history, and copies what the identities share (config.toml, roles.toml,
 extensions/, the SELinux marker, the broker's approvals) unless the new layout has them already;
-the rest of the profile's folder goes to ~/.agent-pod.migrated/PROFILE, out of the old apod's
-sight. The legacy folder stays, for the profiles still in it: the old apod (and its broker, and
-pods of the other profiles) can go on running; only a pod of PROFILE stops it. A run for all of
+the rest of the identity's folder goes to ~/.agent-pod.migrated/IDENTITY, out of the old apod's
+sight. The legacy folder stays, for the identities still in it: the old apod (and its broker, and
+pods of the other identities) can go on running; only a pod of IDENTITY stops it. A run for all of
 them after that takes the new layout as it finds it: the same shared files stay behind, the
 history is merged, and the broker's state stays where the new broker has its own.
 """
@@ -32,13 +32,13 @@ import sys
 from pathlib import Path
 
 import paths
-import profiles
+import identities
 
-USAGE = "usage: apod migrate --layout [PROFILE] [--yes]"
+USAGE = "usage: apod migrate --layout [IDENTITY] [--yes]"
 
 
 def tilde(p):
-    return profiles.tilde(str(p))
+    return identities.tilde(str(p))
 
 
 def is_socket(p):
@@ -68,7 +68,7 @@ def running_pods(top):
             return subprocess.run(["podman", *args], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.TimeoutExpired):
             return None
-    r = podman("ps", "-q", "--filter", "label=apod.profile")
+    r = podman("ps", "-q", "--filter", "label=apod.identity")
     ids = r.stdout.split() if r and r.returncode == 0 else []
     if not ids:
         return []
@@ -78,23 +78,23 @@ def running_pods(top):
     top, out = os.path.realpath(top), []
     for line in r.stdout.splitlines():
         name, *sources = line.split()
-        if any(profiles.inside(os.path.realpath(s), top) for s in sources):
+        if any(identities.inside(os.path.realpath(s), top) for s in sources):
             out.append(name)
     return out
 
 
-def profile_text(pdir):
-    """What profiles/NAME.toml gets for a legacy profile folder: its profile.toml's text, or its
+def identity_text(pdir):
+    """What identities/NAME.toml gets for a legacy identity folder: its profile.toml's text, or its
     old files converted (checked as `apod migrate` checks them), or broker = false for a folder
     with no settings at all (which launches without the broker; an empty file would have it)."""
     f = pdir / "profile.toml"
     if f.exists():
-        profiles.load(pdir, guard=False)  # fails if it's no good
+        identities.load(pdir, guard=False)  # fails if it's no good
         return f.read_text(), "its profile.toml"
-    old = profiles.old_files_in(pdir)
+    old = identities.old_files_in(pdir)
     if not old:
-        return "broker = false   # a profile folder without settings: no broker, as before\n", "no settings: broker = false"
-    text, _ = profiles.convert_old(pdir, "apod migrate --layout")
+        return "broker = false   # an identity folder without settings: no broker, as before\n", "no settings: broker = false"
+    text, _ = identities.convert_old(pdir, "apod migrate --layout")
     return text, f"converted from {', '.join(old)}"
 
 
@@ -122,7 +122,7 @@ def free(path):
 
 
 def shared(root, new):
-    """What the profiles share: [(in the legacy folder, in the new layout)], for those the legacy
+    """What the identities share: [(in the legacy folder, in the new layout)], for those the legacy
     folder has."""
     roles = root / "roles.toml" if (root / "roles.toml").exists() else root / "personas.toml"
     pairs = [(root / "broker.toml", new.config_file), (roles, new.roles), (root / "broker-extensions", new.extensions),
@@ -130,10 +130,10 @@ def shared(root, new):
     return [(s, d) for s, d in pairs if s.exists()]
 
 
-def profile_ops(root, new, d):
-    """A profile folder's moves: its file written, its home and Google client moved."""
-    p = new.profile(d.name)
-    text, why = profile_text(d)
+def identity_ops(root, new, d):
+    """An identity folder's moves: its file written, its home and Google client moved."""
+    p = new.identity(d.name)
+    text, why = identity_text(d)
     ops = [(d / "profile.toml" if why == "its profile.toml" else d, p["file"], ("write", text, why))]
     for src, dst in ((d / "home", p["home"]), (d / "google-credentials.json", p["google_credentials"])):
         if src.exists():
@@ -143,7 +143,7 @@ def profile_ops(root, new, d):
 
 def plan(root, new):
     """All of the legacy folder: the moves, [(source, target, how)] with how ("move",), ("write",
-    text, why) for a profile's file (written from its folder's settings, which stay where they are,
+    text, why) for an identity's file (written from its folder's settings, which stay where they are,
     so that a second run finds the same text) or ("history", None), the history merged into the
     new layout's; what stays in the legacy folder."""
     ops, stays = [], []
@@ -151,14 +151,14 @@ def plan(root, new):
         if not d.is_dir() or d.name in paths.LEGACY_FOLDERS:
             continue
         if paths.name_error(d.name):
-            stays.append(f"{d.name}/ (not a profile name)")
+            stays.append(f"{d.name}/ (not an identity name)")
             continue
-        ops += profile_ops(root, new, d)
+        ops += identity_ops(root, new, d)
         for x in sorted(d.iterdir()):
             if x.name not in ("home", "google-credentials.json", "profile.toml"):
                 stays.append(f"{d.name}/{x.name}")
     for src, dst in shared(root, new):
-        if dst.exists() and same(src, dst):  # copied there by a migration of one profile
+        if dst.exists() and same(src, dst):  # copied there by a migration of one identity
             stays.append(f"{src.name} (the same in the new layout)")
         else:
             ops.append((src, dst, ("move",)))  # a conflict if dst is there
@@ -196,11 +196,11 @@ def plan(root, new):
 
 
 def plan_one(root, new, name):
-    """One profile: its moves (as plan's, and ("copy",) for what the profiles share and the new
+    """One identity: its moves (as plan's, and ("copy",) for what the identities share and the new
     layout doesn't have yet, ("history", NAME) for its launches), then the rest of its folder to
     ~/.agent-pod.migrated/NAME; notes on what the new layout has already, but different."""
     d = root / name
-    ops, notes = profile_ops(root, new, d), []
+    ops, notes = identity_ops(root, new, d), []
     for src, dst in shared(root, new) + [(root / "broker/grants.json", new.grants)]:
         if not src.exists():
             continue
@@ -230,7 +230,7 @@ def history(src, dst, name):
         except ValueError:
             return {}
     have = lines(dst)
-    add = [l for l in lines(src) if name is None or entry(l).get("profile") == name]
+    add = [l for l in lines(src) if name is None or entry(l).get("identity") == name]
     seen, out = set(), []
     for l in have + add:
         if l not in seen:
@@ -244,7 +244,7 @@ def history(src, dst, name):
 
 
 def lines_with(text, *parts):
-    """(number, line) of the lines of a profile's text that have one of `parts` in them, but for
+    """(number, line) of the lines of an identity's text that have one of `parts` in them, but for
     comments."""
     return [(n, line.strip()) for n, line in enumerate(text.splitlines(), 1)
             if not line.lstrip().startswith("#") and any(x in line for x in parts)]
@@ -273,7 +273,7 @@ def main(argv):
             return 2
         else:
             name = a
-    say, ask = profiles.prompts(yes)
+    say, ask = identities.prompts(yes)
     try:
         cur = paths.layout()
         root = cur.legacy_root
@@ -287,7 +287,7 @@ def main(argv):
         say(f"apod: nothing to migrate: there's no {tilde(root)}" + ("" if cur.legacy else " (this is the new layout already)"))
         return 0
     r = os.path.realpath(root)
-    inner = [d for d in (new.config, new.data, new.state) if profiles.inside(os.path.realpath(d), r)]
+    inner = [d for d in (new.config, new.data, new.state) if identities.inside(os.path.realpath(d), r)]
     if inner:
         say(f"apod: {', '.join(map(tilde, inner))} is inside {tilde(root)}, which is renamed at the end: set "
             f"APOD_CONFIG_DIR, APOD_DATA_DIR and APOD_STATE_DIR (or the XDG_* variables) to folders outside it")
@@ -298,12 +298,12 @@ def main(argv):
             say(f"apod: {err}")
             return 2
         if not (root / name).is_dir():
-            if new.profile(name)["exists"]:
+            if new.identity(name)["exists"]:
                 say(f"apod: {name} is in the new layout already: nothing to migrate")
                 return 0
-            say(f"apod: no profile {name} in {tilde(root)}")
+            say(f"apod: no identity {name} in {tilde(root)}")
             return 2
-        pods = running_pods(root / name)  # its pods: those of other profiles may run
+        pods = running_pods(root / name)  # its pods: those of other identities may run
         if pods:
             say(f"apod: pods of {name} are running ({', '.join(pods)}): exit them, then run {again} again")
             return 2
@@ -312,19 +312,19 @@ def main(argv):
             # Beside the new layout, `apod broker stop` would stop the new layout's broker.
             stop = "apod broker stop" if cur.legacy else f"APOD_ROOT={tilde(root)} apod broker stop"
             say(f"apod: a broker of the legacy layout is running: {stop} (and exit its pods), then run {again} "
-                f"again (or migrate one profile at a time: apod migrate --layout PROFILE)")
+                f"again (or migrate one identity at a time: apod migrate --layout IDENTITY)")
             return 2
         pods = running_pods(root)
         if pods:
             say(f"apod: pods of the legacy layout are running ({', '.join(pods)}): exit them (and apod broker stop), "
-                f"then run {again} again (or migrate one profile at a time: apod migrate --layout PROFILE)")
+                f"then run {again} again (or migrate one identity at a time: apod migrate --layout IDENTITY)")
             return 2
     try:
         if name:
             (ops, notes), stays = plan_one(root, new, name), []
         else:
             (ops, stays), notes = plan(root, new), []
-    except (profiles.ProfileError, paths.PathError) as e:
+    except (identities.IdentityError, paths.PathError) as e:
         say(f"apod: {e}")
         return 2
     todo, conflicts = [], []
@@ -339,10 +339,10 @@ def main(argv):
         say("apod: these are there already, so nothing was moved (move them away, or merge them by hand, then run "
             f"{again} again):\n" + "".join(f"  {tilde(c)}\n" for c in conflicts))
         return 2
-    left = root.with_name(root.name + ".migrated")  # what's left of the profiles moved one at a time
+    left = root.with_name(root.name + ".migrated")  # what's left of the identities moved one at a time
     dest = free(left)  # where the legacy folder goes, once all of it is migrated
-    rest = ops[-1][1] if name else None  # where what's left of this profile's folder goes
-    say(f"apod: {f'the profile {name}' if name else 'the legacy layout'}, in {tilde(root)}, to the new layout:")
+    rest = ops[-1][1] if name else None  # where what's left of this identity's folder goes
+    say(f"apod: {f'the identity {name}' if name else 'the legacy layout'}, in {tilde(root)}, to the new layout:")
     for k, d in (("config", new.config), ("data", new.data), ("state", new.state)):
         say(f"  {k:<7} {tilde(d)}")
     say("")
@@ -362,14 +362,14 @@ def main(argv):
     if name:
         others = [d.name for d in sorted(root.iterdir()) if d.is_dir() and d.name not in paths.LEGACY_FOLDERS
                 and d.name != name and not paths.name_error(d.name)]
-        say(f"\n{tilde(root)} stays, for the old apod and the profiles still in it" + (f" ({', '.join(others)})" if others else "")
+        say(f"\n{tilde(root)} stays, for the old apod and the identities still in it" + (f" ({', '.join(others)})" if others else "")
             + ": apod migrate --layout moves them all once its broker is stopped. Nothing is deleted.")
     else:
         if stays:
             say(f"\nThese stay in the legacy folder: {', '.join(stays)}.")
         say(f"Then {tilde(root)} becomes {tilde(dest)}: nothing is deleted.")
     # Mounts the new layout's guard refuses (a mount of ~/.config, say): say so before, not at launch.
-    # Paths into the legacy folder (a key in <profile>/ssh/, say) point to where nothing is after.
+    # Paths into the legacy folder (a key in <identity>/ssh/, say) point to where nothing is after.
     for src, dst, how in todo:
         if how[0] != "write":
             continue
@@ -380,14 +380,14 @@ def main(argv):
             say(f"apod: careful: {dst.name} has paths in {tilde(root / pname)}/, which moves to "
                 f"{tilde(rest)}/: move what they point to (and fix them in {tilde(dst)}) after:\n{shown_lines(own)}")
         if other:
-            later = "is renamed once every profile is migrated" if name else f"will be {tilde(dest)}/"
+            later = "is renamed once every identity is migrated" if name else f"will be {tilde(dest)}/"
             say(f"apod: careful: {dst.name} has paths in {tilde(root)}/, which {later}: move what they point to "
                 f"(and fix them in {tilde(dst)}) after:\n{shown_lines(other)}")
         try:
-            p = profiles.from_toml(profiles.tomllib.loads(how[1]), dst)
+            p = identities.from_toml(identities.tomllib.loads(how[1]), dst)
             for mode, path in p["pod"]["mounts"]:
-                profiles.check_mount(mode, path, dst.name, lay=new)
-        except profiles.ProfileError as e:
+                identities.check_mount(mode, path, dst.name, lay=new)
+        except identities.IdentityError as e:
             say(f"apod: careful: {e}")
     if not ask("Move them?"):
         say("apod: nothing moved")
@@ -415,8 +415,8 @@ def main(argv):
             f"has it: launch it with this apod.")
     else:
         os.rename(root, dest)
-        say(f"apod: moved; {tilde(root)} is now {tilde(dest)}: delete it once your profiles work in the new layout"
-            + (f" (and {tilde(left)}, from the profiles moved one at a time)" if dest != left and left.is_dir() else "")
+        say(f"apod: moved; {tilde(root)} is now {tilde(dest)}: delete it once your identities work in the new layout"
+            + (f" (and {tilde(left)}, from the identities moved one at a time)" if dest != left and left.is_dir() else "")
             + ".")
         if os.environ.get("APOD_ROOT"):
             say("apod: unset APOD_ROOT: it means the legacy layout")

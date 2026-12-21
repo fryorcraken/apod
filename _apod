@@ -2,28 +2,28 @@
 # zsh completion for apod. Link this file into a directory on $fpath,
 # e.g. ln -s ~/src/rad/apod/_apod ~/.oh-my-zsh/custom/completions/_apod
 
-_apod_profiles() {
-  # profiles/*.toml in apod's config folder (the folders of ~/.agent-pod in the legacy layout)
-  local -a profiles
-  profiles=(${(f)"$(apod --list-profiles 2>/dev/null)"})
-  _describe -t profiles 'profile' profiles
+_apod_identities() {
+  # identities/*.toml in apod's config folder (the folders of ~/.agent-pod in the legacy layout)
+  local -an identities
+  identities=(${(f)"$(apod --list-identities 2>/dev/null)"})
+  _describe -t identities 'identity' identities
 }
 
 _apod_first() {
   local -a cmds
-  cmds=('new:create a profile, step by step' 'migrate:move a profile'"'"'s old files into one profile.toml (--layout: ~/.agent-pod to the new layout)'
-        'token:set, replace or remove a profile GitHub token' 'profiles:list profiles and token status'
-        'presets:list presets: pod settings and scope any profile can launch with (-p)'
-        'google-auth:sign a profile in to Google for google-docs-mcp'
+  cmds=('new:create an identity, step by step' 'migrate:move an identity'"'"'s old files into one identity.toml (--layout: ~/.agent-pod to the new layout)'
+        'token:set, replace or remove an identity GitHub token' 'identities:list identities and token status'
+        'presets:list presets: pod settings and scope any identity can launch with (-p)'
+        'google-auth:sign an identity in to Google for google-docs-mcp'
         'images:list the images (apod, and images/Containerfile.NAME), or rebuild them'
         'resume:resume a stopped Claude or opencode session started in a folder (this pane'"'"'s, or pick)'
-        'history:folders and profiles launched, most recent first'
-        'ps:running pods with their profile, folder and session'
+        'history:folders and identities launched, most recent first'
+        'ps:running pods with their identity, folder and session'
         'vnc:a VNC viewer on a pod'"'"'s display (the display extension)'
         'broker:the broker: approvals, request log, sessions, keys'
         'selinux:let broker and ssh-agent pods keep SELinux labelling (install, remove, status)')
   _describe -t commands 'command' cmds
-  _apod_profiles
+  _apod_identities
 }
 
 _apod_presets() {
@@ -71,7 +71,7 @@ _apod_scope() {
     (( ${#lv} )) && { compset -P '*:*:'; compadd -- $lv; }
   elif [[ $kind == gh || $kind == gh-owner || $kind == gh-search || $kind == gh-project ]]; then
     # KIND: -> the owners (and for gh, the repositories) of the current folder's GitHub remotes
-    # the project folder is the word after the profile, if it is one; else the current folder
+    # the project folder is the word after the identity, if it is one; else the current folder
     local dir=${words[3]}; [[ -d $dir ]] || dir=.
     local -a slugs owners
     slugs=(${(u)${(f)"$(git -C $dir remote -v 2>/dev/null | sed -nE 's#.*github\.com[:/]([^/ ]+/[^/ ]+)( .*)?$#\1#;T;s#\.git$##;p')"}})
@@ -94,7 +94,7 @@ _apod_connectors() {
 }
 
 # The launch options (apod resume takes them too, but -a), also listed with the folders on a bare
-# <TAB> after the profile (the folder is optional, and _arguments alone offers options only once
+# <TAB> after the identity (the folder is optional, and _arguments alone offers options only once
 # the word starts with -).
 launchopts=(
   '-a[agent to run]:agent:(claude opencode bash)'
@@ -104,8 +104,8 @@ launchopts=(
   '*'{-c,--connectors}'[enable claude.ai connectors for this run]:connectors:_apod_connectors'
   '*'{-m,--ro}'[mount a file or folder read-only]:path:_files'
   '*--rw[mount a file or folder read-write]:path:_files'
-  '--role[use the broker with this role'"'"'s default levels (default: from profile.toml)]:role:_apod_roles'
-  '--no-broker[no broker for this run, even for a profile that uses it]'
+  '--role[use the broker with this role'"'"'s default levels (default: from identity.toml)]:role:_apod_roles'
+  '--no-broker[no broker for this run, even for an identity that uses it]'
   '--gh-user[use the broker, acting on GitHub as this host gh account]:account:'
   '*--scope[use the broker, adding to its scope: KIND:VALUE:LEVEL (VALUE and LEVEL optional): gh:OWNER/REPO:read, gh:OWNER, gh-owner:OWNER, gh-project:OWNER/N, gh-search:OWNER, rad:RID, ssh:HOST, git-local:PATH]:scope:_apod_scope'
 )
@@ -126,27 +126,27 @@ case ${words[2]} in
               _arguments $iopts '*:image:_apod_buildable'
             fi
             return ;;
-  token)    _arguments '1: :(token)' '2:profile:_apod_profiles' '3:option:(--rm)'; return ;;
-  google-auth) _arguments '1: :(google-auth)' '2:profile:_apod_profiles'; return ;;
+  token)    _arguments '1: :(token)' '2:identity:_apod_identities' '3:option:(--rm)'; return ;;
+  google-auth) _arguments '1: :(google-auth)' '2:identity:_apod_identities'; return ;;
   new)      return ;;
-  migrate)  _arguments '1: :(migrate)' '2:profile:{_apod_profiles; compadd -- --all --layout}' \
-              '3:profile or option:{[[ $words[3] == --layout ]] && _path_files -W "${APOD_ROOT:-$HOME/.agent-pod}" -/; compadd -- --yes}' \
+  migrate)  _arguments '1: :(migrate)' '2:identity:{_apod_identities; compadd -- --all --layout}' \
+              '3:identity or option:{[[ $words[3] == --layout ]] && _path_files -W "${APOD_ROOT:-$HOME/.agent-pod}" -/; compadd -- --yes}' \
               '4:option:(--yes)'; return ;;
   resume)   _arguments '1: :(resume)' '(--latest --claude --done)--list[always list and ask]' \
               '(--list --claude --done)--latest[resume the first listed without asking]' \
               '(--list --latest --done)--claude[use Claude'"'"'s own session picker]' \
               '(--list --latest --claude)--done[mark sessions done: not offered again]' '2:folder:_directories' \
               ${${launchopts:#-a\[*}:#\(-n --name\)*}; return ;;
-  profiles|presets|history|ps) return ;;
+  identities|presets|history|ps) return ;;
   vnc) _arguments '--port[a bridge on 127.0.0.1 for a viewer that takes host:port]' '*:pod folder:_directories'; return ;;
   selinux)  _arguments '1: :(selinux)' '2:action:(install remove status)'; return ;;
   broker|gh)
     if (( CURRENT == 3 )); then
       local -a sub
       sub=('ui:terminal UI to approve requests (also plain apod broker)' 'log:recent requests (-f to follow, -n N)'
-           'pending:requests waiting for approval' 'allow:approve a request (--session, --profile)'
+           'pending:requests waiting for approval' 'allow:approve a request (--session, --identity)'
            'deny:deny a waiting request' 'dismiss:take a request off "Needs you"' 'sessions:sessions with their role and scope'
-           'roles:each role'"'"'s default levels; with NAME, what they allow' 'scopes:scope kinds and their levels; with KIND, what each allows' 'extensions:the extensions; with NAME, its guide and levels' 'grants:approvals saved for profiles (rm PROFILE ENTRY)'
+           'roles:each role'"'"'s default levels; with NAME, what they allow' 'scopes:scope kinds and their levels; with KIND, what each allows' 'extensions:the extensions; with NAME, its guide and levels' 'grants:approvals saved for identities (rm IDENTITY ENTRY)'
            'keys:load keys the sessions use into the broker agent (after a restart)'
            'restart:restart the broker (sessions are kept)' 'stop:stop the broker')
       _describe -t commands 'broker command' sub
@@ -157,7 +157,7 @@ case ${words[2]} in
     elif [[ ${words[3]} == roles ]] && (( CURRENT == 4 )); then
       _apod_roles
     elif [[ ${words[3]} == allow ]]; then
-      _arguments '3:request id:' '4:scope:(--session --profile)'
+      _arguments '3:request id:' '4:scope:(--session --identity)'
     fi
     return ;;
 esac
@@ -175,4 +175,4 @@ _apod_dir() {
   _describe -t launch-options 'option' opts
 }
 
-_arguments -s -S '1:profile:_apod_first' '2:project dir:_apod_dir' $launchopts
+_arguments -s -S '1:identity:_apod_first' '2:project dir:_apod_dir' $launchopts

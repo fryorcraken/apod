@@ -34,7 +34,7 @@ do to them: check on it, or restart it too. Three pieces:
 2. **A client** in the pod, named `systemctl` like the command it stands for: it hands its
    arguments to the broker and prints the answer. The agent needs nothing new to learn, only
    what's different (user services only, four commands).
-3. **Settings:** which units a profile's pods may touch, and at which level (its `profile.toml`).
+3. **Settings:** which units an identity's pods may touch, and at which level (its `identity.toml`).
 
 ### 1. The extension
 
@@ -108,7 +108,7 @@ def handle(h, sess, method):
 
 
 class Systemctl(Provider):
-    name = "systemctl"   # [systemctl] in profile.toml, systemctl:... actions
+    name = "systemctl"   # [systemctl] in identity.toml, systemctl:... actions
     description = "systemctl --user on the host, for the units in scope"   # apod broker extensions
     routes = [("POST", "/systemctl", handle)]
 
@@ -172,10 +172,10 @@ sys.exit(out["exit"])
 
 ### 3. Turn it on
 
-For a profile, and say which services its pods may touch, and at which level:
+For an identity, and say which services its pods may touch, and at which level:
 
 ```toml
-# ~/.config/apod/profiles/work.toml
+# ~/.config/apod/identities/work.toml
 scope = ["unit:web:control"]   # web: status, start, stop, restart; --scope unit:db adds db, at status
 [systemctl]
 enabled = true
@@ -183,7 +183,7 @@ enabled = true
 
 ### 4. Try it
 
-`apod broker restart` (it loads extensions when it starts), launch a pod of that profile, and in
+`apod broker restart` (it loads extensions when it starts), launch a pod of that identity, and in
 the pod:
 
 ```sh
@@ -233,7 +233,7 @@ what sort of thing it is, and which extension it belongs to; the value says whic
 its value, with patterns (`gh:acme` covers every repository of `acme`, `unit:dev-*` every
 service starting with `dev-`), and its level is that entry's (of several: an exact name over a
 pattern, then the highest level). Entries come from the host's side only: the user writes them
-(`scope =` in `profile.toml`, `--scope unit:db`), and `gh` adds the project's own repository, its
+(`scope =` in `identity.toml`, `--scope unit:db`), and `gh` adds the project's own repository, its
 **project entry** (the kind alone, `gh`).
 
 **The levels** say which actions go through without asking on a target. `scope_kind("unit", ...)`
@@ -250,25 +250,25 @@ only if both are in scope at `control`.
 allows `systemctl:restart`. `restart db` waited, because `db.service` isn't in scope; with
 `--scope unit:db`, it would still wait, as `db` would be at `status`. You can approve a waiting
 request once, for the session (it then adds `unit:db.service` to that pod's scope, at the level
-the request needed, `control`), or for the profile (the same, for its later launches too).
+the request needed, `control`), or for the identity (the same, for its later launches too).
 
 **Loaded, then on per pod.** The broker loaded your file when it started: `provider()` and
 `scope_kind()` registered the extension, its routes and its kind, and nothing more. Whether it's
 on for a pod is decided at each launch, the same way for every extension:
 
 1. `[systemctl] enabled = false` would have kept it off, without calling your code.
-2. **The scope** was built first: the profile's entries and the launch's, then the project
+2. **The scope** was built first: the identity's entries and the launch's, then the project
    entries of the kinds that have one (`gh`: the project's own repository). Since the extension
    declares a kind (`unit`), the broker keeps it off for a pod whose scope has no `unit:` entry:
    there's nothing for it to act on.
 3. **`configure`** ran next, before any request. It said whether the extension is set up for
-   this profile (only with `enabled = true`: nothing is on by surprise), and told `apod` what the
+   this identity (only with `enabled = true`: nothing is on by surprise), and told `apod` what the
    pod needs: the client mounted at `/usr/local/bin/systemctl`, and a sentence for the agent's
    system prompt. That sentence says only what's different from the `systemctl` the agent
    knows (user services, four commands, approval outside the scope), so it can rely on what it
    already knows of the command. `gh` does the same: it puts its own `gh` in the pod.
 4. **Keys**, if it had any (`need_key(..., actions=[...])`), are asked for at launch only when
-   an entry's level (or the profile's `allow`) allows an action that uses them.
+   an entry's level (or the identity's `allow`) allows an action that uses them.
 
 The agent is told which extensions are off for its pod, and why, and their kinds' entries are
 dropped from its scope.
@@ -302,10 +302,10 @@ entry: `acme/widget`, at `write`):
 | `gh pr create -R acme/other` | `gh:pr create`           | `gh` `acme/other`  | waits: not in scope                                   |
 | `gh pr merge 12`             | `gh:pr merge`            | `gh` `acme/widget` | waits: merging needs `maintain`                       |
 | `gh api /rate_limit`         | `gh:api GET /rate_limit` | none               | goes through: an entry at `read` or above allows it   |
-| `gh search repos broker`     | `gh:search repos`        | `gh-search` `*`    | waits: not in scope (a profile can add `gh-search:*`) |
+| `gh search repos broker`     | `gh:search repos`        | `gh-search` `*`    | waits: not in scope (an identity can add `gh-search:*`) |
 
 **A request with no target** touches nothing the scope could name: your own rate limit isn't any
-repository's. It goes through when any entry's level allows its action, or the profile's `allow`
+repository's. It goes through when any entry's level allows its action, or the identity's `allow`
 does. In this extension, a `systemctl:list` action that lists every service might be one: put in
 `status`, it would let any pod with a unit at `status` list them all; give it no target only if
 that's fine.
@@ -315,7 +315,7 @@ search across all of GitHub reaches any repository. Give it the target `("unscop
 is")`: that kind is the core's, never in scope, so the request always waits, whatever the levels.
 Approving it for the session remembers that one, so the same request goes through for the rest
 of the session. If users will want to allow such a request up front, declare a scope kind for it
-instead, as `gh` does: a search across GitHub targets `gh-search` `*`, which a profile's
+instead, as `gh` does: a search across GitHub targets `gh-search` `*`, which an identity's
 `gh-search:*` entry puts in scope.
 
 **Name the extension after the command it stands for.** An extension gives pods limited access
@@ -366,9 +366,9 @@ The pattern:
    host (`systemctl` here) that records its arguments.
 2. Start `apod-broker serve` with those variables set, and `APOD_BROKER_ASK_TIMEOUT=4` so that
    requests that wait fail quickly.
-3. `apod-broker register --profile test --profile-file FILE --project /p --role ROLE`, with the
-   profile in `FILE` (`NAME.toml`; or `--profile-dir DIR`, a legacy profile folder, with its
-   `profile.toml` or the old files: `broker.toml`, `env`...; `apod-broker profile --profile-file
+3. `apod-broker register --identity test --identity-file FILE --project /p --role ROLE`, with the
+   identity in `FILE` (`NAME.toml`; or `--identity-dir DIR`, a legacy identity folder, with its
+   `identity.toml` or the old files: `broker.toml`, `env`...; `apod-broker identity --identity-file
    FILE` shows how it's read). It prints the registration as JSON: `dir` holds the pod's
    `broker.sock`, plus `env`, `mounts`, `context`, `providers`.
 4. Call the socket, or run your client with `APOD_BROKER_SOCK` pointing at it. Cover what's
@@ -390,29 +390,29 @@ object the same attributes:
 
 | Attribute                        |                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`                           | Required: lowercase letters, digits and `-`, unique, not a `roles.toml` key (`allow`, `deny`, `default_level`, `description`), `unscoped` or one of the profile's own tables (`pod`, `git`, `token`, `ssh-agent`). It names the `profile.toml` table and the action prefix.                                                                                                                                                                       |
+| `name`                           | Required: lowercase letters, digits and `-`, unique, not a `roles.toml` key (`allow`, `deny`, `default_level`, `description`), `unscoped` or one of the identity's own tables (`pod`, `git`, `token`, `ssh-agent`). It names the `identity.toml` table and the action prefix.                                                                                                                                                                       |
 | `routes`                         | `[(method, path, handler)]`. `method` is `GET`, `POST` or `CONNECT`. `path` matches a request's path exactly, or as a prefix that ends at a `/` or `?` (`/systemctl` takes `/systemctl` and `/systemctl/x`, not `/systemctlx`); `CONNECT` may use `""` for every CONNECT. A route that overlaps another provider's is refused. `/whoami` is the core's.                                                                                           |
 | `description`                    | One line for `apod broker extensions`: what the extension gives pods.                                                                                                                                                                                                                                                                                                                                                                             |
-| `guide`                          | Where its guide is, `"docs/guides.md#anchor"` in the apod checkout (the shipped extensions). Without one, `apod broker extensions NAME` shows your module's docstring, so write it as the extension's guide: what it does, its `profile.toml` settings, its actions.                                                                                                                                                                              |
+| `guide`                          | Where its guide is, `"docs/guides.md#anchor"` in the apod checkout (the shipped extensions). Without one, `apod broker extensions NAME` shows your module's docstring, so write it as the extension's guide: what it does, its `identity.toml` settings, its actions.                                                                                                                                                                              |
 | `requires`                       | Names of providers this one needs. It's configured after them, and only when they're on for the pod (`github` requires `gh`).                                                                                                                                                                                                                                                                                                                     |
 | `needs_target`                   | Default `True`: when you declare scope kinds, you're off for a pod whose scope has no entry of them. `False` to be on without one, if you act on what isn't known up front (`gh`: `gh repo create`, `gh search`).                                                                                                                                                                                                                                 |
 | `configure(sess, cfg, reg, out)` | Required. Runs when a pod registers, before its socket exists, and only when the rules let you on: not `enabled = false`, what you `require` on, and a target of your kinds in scope (unless `needs_target` is `False`). Returns whether you're set up for this pod: return `False` when your table lacks what you need; nothing should be on just because it could be. Requests to your routes from a pod you're off for are refused. See below. |
 | `listen(sess)`                   | Optional. Start sockets of your own in `sess.dir`, e.g. one that doesn't speak HTTP (`ssh` serves its agent this way). Called for every provider, on or off, at registration and when the broker starts again, so check `sess.cfg` first. Return the servers; the core stops them when the session ends.                                                                                                                                          |
 | `close(session_id)`              | Optional. The session ended.                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `account(sess)`                  | Optional. The account it acts as for this pod (`gh`: the GitHub login), shown to the agent, in the TUI and in `/whoami`'s `accounts`.                                                                                                                                                                                                                                                                                                             |
-| `renamed_from`                   | Optional. The extension's earlier names: their `profile.toml` tables and actions keep working, with a warning (`git-sign` has `["sign"]`).                                                                                                                                                                                                                                                                                                        |
-| `keys(cfg)`                      | Optional. `[(key path, confirm)]` named by your `profile.toml` table, for `apod broker keys` to list and load before any pod starts.                                                                                                                                                                                                                                                                                                              |
+| `renamed_from`                   | Optional. The extension's earlier names: their `identity.toml` tables and actions keep working, with a warning (`git-sign` has `["sign"]`).                                                                                                                                                                                                                                                                                                        |
+| `keys(cfg)`                      | Optional. `[(key path, confirm)]` named by your `identity.toml` table, for `apod broker keys` to list and load before any pod starts.                                                                                                                                                                                                                                                                                                              |
 
 **`configure(sess, cfg, reg, out)`:**
 
-- `cfg` is your table: `~/.config/apod/config.toml`'s, overridden key by key by the profile's
-  `profile.toml` table (`{}` if neither has one). What `configure` gets is the same however the
-  profile is written (`profile.toml` or the old files); `[pod]`, `[git]`, `[token]` and `[ssh-agent]`
-  are the profile's own tables, so don't name an extension that. A table with `enabled = false` never reaches you: the broker
-  leaves your extension off for that profile and tells the agent so. Its `default_level` key is
+- `cfg` is your table: `~/.config/apod/config.toml`'s, overridden key by key by the identity's
+  `identity.toml` table (`{}` if neither has one). What `configure` gets is the same however the
+  identity is written (`identity.toml` or the old files); `[pod]`, `[git]`, `[token]` and `[ssh-agent]`
+  are the identity's own tables, so don't name an extension that. A table with `enabled = false` never reaches you: the broker
+  leaves your extension off for that identity and tells the agent so. Its `default_level` key is
   the core's (your kinds' defaults).
-- `reg` is the registration: `id`, `profile`, `profile_file` (the file the settings came from, or
-  would be, for messages: `profiles/NAME.toml`), `profile_dir` (the profile's folder, in the legacy
+- `reg` is the registration: `id`, `identity`, `identity_file` (the file the settings came from, or
+  would be, for messages: `identities/NAME.toml`), `identity_dir` (the identity's folder, in the legacy
   layout only), `project` (the host path), `role` and
   `gh_user` (when given at launch), `scope` (the launch's `--scope` entries), `remotes` (the
   project's git remote URLs), `origin` (its `origin` remote's URL, when it has one).
@@ -434,7 +434,7 @@ What `configure` can add to `out`, which `apod` applies to the pod:
 | `out["start"]`                                                                    | `[[argv...]]`: commands the pod runs before the agent, in order. Each must return once it's ready (a server forks to the background); one that fails is reported and the agent starts anyway. Mount the program with `out["mounts"]`.                                                                                                                                                                                                                                                                                                                          |
 | `out["context"]`                                                                  | Sentences for the agent's system prompt: what's available and how to use it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `out["warnings"]`                                                                 | Lines `apod` prints at launch, for the user.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `need_key(sess, out, path, confirm=False, purpose="", actions=None, target=None)` | A function, not a key: the broker's ssh-agent must hold this key, and `apod` runs `ssh-add` at launch if it doesn't, after telling the user what it's for (`purpose`, such as `"signing commits"`). With `actions` (those that use the key, such as `["ssh:login"]`), only when an entry's level (or the profile's `allow`) allows one of them, on `target` if given: otherwise the launch doesn't ask, and `apod broker keys` loads it if the user approves such a request. Returns `(public key line, blob)`; raises `BrokerError` if `path.pub` is missing. |
+| `need_key(sess, out, path, confirm=False, purpose="", actions=None, target=None)` | A function, not a key: the broker's ssh-agent must hold this key, and `apod` runs `ssh-add` at launch if it doesn't, after telling the user what it's for (`purpose`, such as `"signing commits"`). With `actions` (those that use the key, such as `["ssh:login"]`), only when an entry's level (or the identity's `allow`) allows one of them, on `target` if given: otherwise the launch doesn't ask, and `apod broker keys` loads it if the user approves such a request. Returns `(public key line, blob)`; raises `BrokerError` if `path.pub` is missing. |
 
 ### Handlers
 
@@ -517,13 +517,13 @@ doesn't matter); an addition to a level the kind lacks is dropped, with a line i
 
 | Member                                        |                                                                                                                                                                                                                                                                             |
 | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `id`, `profile`, `role`, `project`, `created` | The registration; `role` is `""` without one.                                                                                                                                                                                                                               |
-| `sess.rules()`                                | `(allow, deny)` patterns: the role's, the profile's own `allow` and `deny` (`sess.extra`), and what the user approved for the profile. `check` and `allowed` use them.                                                                                                      |
-| `identity`                                    | `{"name", "emails"}`: the profile's git identity: the host's global git config, unless the profile's `[git]` overrides it.                                                                                                                                                  |
+| `id`, `identity`, `role`, `project`, `created` | The registration; `role` is `""` without one.                                                                                                                                                                                                                               |
+| `sess.rules()`                                | `(allow, deny)` patterns: the role's, the identity's own `allow` and `deny` (`sess.extra`), and what the user approved for the identity. `check` and `allowed` use them.                                                                                                      |
+| `git_identity`                                  | `{"name", "emails"}`: the identity's git identity: the host's global git config, unless the identity's `[git]` overrides it.                                                                                                                                                  |
 | `scope`, `entries(prefix)`                    | The scope entries, `{prefix: [values]}` (a project entry as the values it covers); one kind's list.                                                                                                                                                                         |
 | `in_scope(target)`                            | Whether a `(kind, value)` target is in scope, at any level.                                                                                                                                                                                                                 |
 | `level_of(target)`, `at_least(target, level)` | A target's level, `None` when it's out of scope; whether it's in scope at `level` or above.                                                                                                                                                                                 |
-| `add_scope(target, level=None)`               | Add an entry for the target (through the kind's `grant`), at `level` (`None`: the session's default for its kind); an entry that's there already keeps the higher level. Only from host-side facts: your `profile.toml` table, or something the broker created for the pod. |
+| `add_scope(target, level=None)`               | Add an entry for the target (through the kind's `grant`), at `level` (`None`: the session's default for its kind); an entry that's there already keeps the higher level. Only from host-side facts: your `identity.toml` table, or something the broker created for the pod. |
 | `grants`                                      | What the user approved for the session: `{"actions": [...], "unscoped": [...]}`.                                                                                                                                                                                            |
 | `cfg[name]`                                   | Yours, for per-session state; saved with the session, so it survives a broker restart. Keys starting with `_` are the core's.                                                                                                                                               |
 | `accounts()`                                  | `{provider: account}`: who each extension that's on acts as for this pod (its `account(sess)`), such as `{"gh": "my-bot"}`.                                                                                                                                                 |
@@ -575,7 +575,7 @@ an extension must not weaken.
   real effect. `gh` resolves GraphQL node ids on GitHub to find the repository; text in an issue
   body is not a target. If you can't tell what a request touches, use an `unscoped` target, so
   that it asks.
-- **Widen the scope only from the host's side:** your `profile.toml` table, or something the
+- **Widen the scope only from the host's side:** your `identity.toml` table, or something the
   broker itself created (a fork it made). Never from the pod's request, from `sess.dir`, or from
   the project folder (`reg["remotes"]` comes from the project's `.git/config`, which the pod can
   edit; the shipped extensions accept that for the user's own remotes).

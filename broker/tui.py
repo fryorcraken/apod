@@ -81,11 +81,11 @@ def status_seq(pending, needs=()):
     more = f" (+{n - 1} more)" if n > 1 else ""
     if pending:
         e = max(pending, key=lambda e: e["ts"])
-        msg = f"{e.get('name') or e['profile']} asks: {e['request']}{more}"
+        msg = f"{e.get('name') or e['identity']} asks: {e['request']}{more}"
     else:
         e = max(needs, key=lambda e: e["ts"])
         up = e.get("upstream") or {}
-        msg = f"{e.get('name') or e['profile']} is blocked by {up.get('by')}: {up.get('cause') or e['request']}{more}"
+        msg = f"{e.get('name') or e['identity']} is blocked by {up.get('by')}: {up.get('cause') or e['request']}{more}"
     return herdr.status_report(STATUS_APP, "blocked", kind="permission", msg=herdr._text(msg)[:200])
 
 
@@ -133,7 +133,7 @@ def tui_sections(view, st, marked=()):
     if st is None:
         return [(None, rows)]
     names = {x["id"]: x.get("name") for x in st["sessions"]}
-    who = lambda e: (names.get(e["session"]) or e.get("name") or e["profile"])[:24]
+    who = lambda e: (names.get(e["session"]) or e.get("name") or e["identity"])[:24]
     if view == "requests":
         needs = st.get("needs") or []
         ids = {e["id"] for e in needs}
@@ -155,7 +155,7 @@ def tui_sections(view, st, marked=()):
     elif view == "sessions":
         for s in st["sessions"]:
             login = ", ".join((s.get("accounts") or {}).values())
-            rows.append((("s", s["id"]), (f"{s['name']}  ·  " if s.get("name") else "") + f"{s['profile']}" + (f"  ·  {s['role']}" if s.get("role") else "") + (f" as {login}" if login else "")
+            rows.append((("s", s["id"]), (f"{s['name']}  ·  " if s.get("name") else "") + f"{s['identity']}" + (f"  ·  {s['role']}" if s.get("role") else "") + (f" as {login}" if login else "")
                          + f"  ·  {s['project']}  ·  {s['id']}", "head", s))
             lv = s.get("levels") or {}
             entries = [(k, fmt_scope(k, v) + (f"  {lv[k][v]}" if v in lv.get(k, {}) else ""), v)
@@ -173,9 +173,9 @@ def tui_sections(view, st, marked=()):
         for p, saved in st["grants"].items():
             for what in ("scope", "allow"):
                 for a in saved.get(what, []):
-                    rows.append((("g", p, a), f"{p:<14} {what:<6} {a}", "", {"profile": p, "entry": a}))
+                    rows.append((("g", p, a), f"{p:<14} {what:<6} {a}", "", {"identity": p, "entry": a}))
         if not rows:
-            rows.append((None, "Nothing approved for a profile (\"for profile\" adds it here, for its later launches).",
+            rows.append((None, "Nothing approved for an identity (\"for identity\" adds it here, for its later launches).",
                          "dim", None))
     return [(None, rows)]
 
@@ -230,7 +230,7 @@ def tui_detail_lines(e, st):
         return []
     name = next((x.get("name") for x in st["sessions"] if x["id"] == e["session"]), None) or e.get("name")
     lines = [f"#{e['id']}  {e['request']}",
-             (f"{name} · " if name else "") + f"{e['profile']}" + (f" · role {e['role']}" if e.get("role") else "") + (f" as {', '.join(e['accounts'].values())}" if e.get("accounts") else "") + f" · {e['project']}",
+             (f"{name} · " if name else "") + f"{e['identity']}" + (f" · role {e['role']}" if e.get("role") else "") + (f" as {', '.join(e['accounts'].values())}" if e.get("accounts") else "") + f" · {e['project']}",
              f"actions: {', '.join(e['actions']) or '-'}",
              f"targets: {', '.join(fmt_target(tuple(t)) for t in e['targets']) or '-'}"]
     if e.get("reason"):
@@ -278,9 +278,9 @@ def tui_buttons(view, item, mouse=True, marked=()):
     decide them all, whichever row is selected."""
     b = []
     if view == "requests" and marked:
-        n, profiles = len(marked), sorted({e["profile"] for e in marked})
+        n, identities = len(marked), sorted({e["identity"] for e in marked})
         b = [("a", f"Allow {n} once"), ("s", f"{n} for session"),
-             ("p", f"{n} for profile {profiles[0]}" if len(profiles) == 1 else f"{n} for their profiles"),
+             ("p", f"{n} for identity {identities[0]}" if len(identities) == 1 else f"{n} for their identities"),
              ("d", f"Deny {n}")]
         if item and item["decision"] == "pending":
             b.append((" ", "Unmark" if item["id"] in {e["id"] for e in marked} else "Mark"))
@@ -289,10 +289,10 @@ def tui_buttons(view, item, mouse=True, marked=()):
             b.append(("y", "Copy"))
     elif view == "requests" and item:
         if item["decision"] == "pending":
-            b = [("a", "Allow once"), ("s", "For session"), ("p", f"For profile {item['profile']}"), ("d", "Deny"),
+            b = [("a", "Allow once"), ("s", "For session"), ("p", f"For identity {item['identity']}"), ("d", "Deny"),
                  (" ", "Mark"), ("*", "All")]
         elif can_grant(item):
-            b = [("s", "Grant for session"), ("p", f"Grant for profile {item['profile']}")]
+            b = [("s", "Grant for session"), ("p", f"Grant for identity {item['identity']}")]
         if (item.get("upstream") or {}).get("fix"):
             b.append(("c", "Copy fix"))
         if item.get("needs"):
@@ -437,7 +437,7 @@ def run(scr):
             if notify:
                 curses.beep()
                 e = next(e for e in st["pending"] if e["id"] == min(pend_ids - seen))
-                notify_terminal(notify, f"apod broker: {e.get('name') or e['profile']} asks", e["request"])
+                notify_terminal(notify, f"apod broker: {e.get('name') or e['identity']} asks", e["request"])
             # Not while a waiting request is selected: that would pull you off the one you're
             # deciding (or working down the list).
             if view == "requests" and not (sel and sel[0] == "ev" and sel[1] in seen & pend_ids):
@@ -448,7 +448,7 @@ def run(scr):
                 curses.beep()
                 e = next(e for e in needs if e["id"] == min(need_ids - seen_needs))
                 up = e["upstream"]
-                notify_terminal(notify, f"apod broker: {e.get('name') or e['profile']} is blocked by {up['by']}",
+                notify_terminal(notify, f"apod broker: {e.get('name') or e['identity']} is blocked by {up['by']}",
                                 up.get("cause") or e["request"])
             if view == "requests" and not (seen is not None and pend_ids - seen):  # what waits, selected first
                 sel = ("need", min(need_ids - seen_needs))
@@ -578,7 +578,7 @@ def run(scr):
             elif view == "requests" and ch == "*" and pend_ids:
                 marked = set() if marked else set(pend_ids)
             elif view == "requests" and ch and ch in "aspd" and (marked or item):
-                how = {"a": "once", "s": "session", "p": "profile", "d": "deny"}[ch]
+                how = {"a": "once", "s": "session", "p": "identity", "d": "deny"}[ch]
                 waiting = [k[1] for k in keys if k[1] in pend_ids]
                 ids = [i for i in waiting if i in marked] if marked else [item["id"]]
                 done, errors = [], []
@@ -609,6 +609,6 @@ def run(scr):
                 msg, msg_t = f"removed {item['value']} from session {item['session']}", now()
             elif view == "grants" and item and ch == "x":
                 client("/grants/remove", item)
-                msg, msg_t = f"removed {item['entry']} from profile {item['profile']}", now()
+                msg, msg_t = f"removed {item['entry']} from identity {item['identity']}", now()
         except (OSError, BrokerError, ValueError) as e:
             msg, msg_t = str(e), now()

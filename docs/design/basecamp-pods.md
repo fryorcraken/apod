@@ -28,7 +28,7 @@ Part 2 is built first: part 1 needs it, for Nix to download nixpkgs through gh-a
 | Pod      | Runs as `container_t:s0:cN,cM`, with `--userns=keep-id`: the pod's uid 1000 is yours on the host. Nested user namespaces work (`unshare -Urm`). With gh-api on, `api.github.com` resolves to the relay at 127.0.0.1.                                                                                                                                                                                                                                                                     |
 | Basecamp | A Nix flake, Qt 6. Its `flake.lock` pins 162 GitHub tarballs (156 logos-co, 4 NixOS, 2 oxalica) and one git input (logos-storage). The flake asks for the binary cache `cache.nix.logos.co`. Its launch script picks Wayland when `WAYLAND_DISPLAY` is set. Its tests run it offscreen and drive it with a QML inspector (MCP tools `qml_screenshot`, `qml_find_and_click`). The clone's `result` link points into a `/nix/store` on the host: the host has Nix, and has built Basecamp. |
 | Broker   | An extension can serve sockets of its own in the pod's folder (`listen`), and mount files, set the environment and add host names in the pod (`configure`). Every mount it asks for is relabelled for the pod (`:z`).                                                                                                                                                                                                                                                                    |
-| Scope    | Entries are `KIND[:VALUE][:LEVEL]` (`gh:acme/widget:write`, `gh:acme:read`). A request is allowed when every target is in scope and each action is held by the level of the targets whose kind lists it. An action with no target is allowed by any entry whose level holds it, or, when no level holds it (`notify:send`, `clipboard:image`), by the profile's `allow` (or the role's). Roles are named sets of default levels.                                                         |
+| Scope    | Entries are `KIND[:VALUE][:LEVEL]` (`gh:acme/widget:write`, `gh:acme:read`). A request is allowed when every target is in scope and each action is held by the level of the targets whose kind lists it. An action with no target is allowed by any entry whose level holds it, or, when no level holds it (`notify:send`, `clipboard:image`), by the identity's `allow` (or the role's). Roles are named sets of default levels.                                                         |
 | Public   | `github:fetch public`, a git fetch of a public repository outside the scope, is special-cased in `extensions/github.py`: it has no target, and sits in `gh`'s lowest level, so it's always allowed. gh commands, `gh api` and gh-api have nothing like it: a public repository outside the scope asks (gh) or is refused at once (gh-api).                                                                                                                                               |
 
 ## 1. Nix through the host
@@ -85,15 +85,15 @@ Part 2 is built first: part 1 needs it, for Nix to download nixpkgs through gh-a
 
 A broker extension, `nix`:
 
-- **On** when `[nix] enabled = true`, in `config.toml` (every profile) or a `profile.toml`, like
+- **On** when `[nix] enabled = true`, in `config.toml` (every identity) or a `identity.toml`, like
   `clipboard`. It declares no scope kind: the store isn't a target.
 - **Action:** `nix:store`. It has no target, so no level holds it: like `notify:send` and
-  `clipboard:image`, the profile's `allow` allows it (or a role's `allow`, for a role the profile
+  `clipboard:image`, the identity's `allow` allows it (or a role's `allow`, for a role the identity
   names). A preset can set neither `allow` nor an extension's table, so `[nix]` says the host
-  offers Nix and the profile's `allow` says its pods use it:
+  offers Nix and the identity's `allow` says its pods use it:
 
   ```toml
-  # ~/.config/apod/profiles/work.toml
+  # ~/.config/apod/identities/work.toml
   allow = ["nix:store"]
   [nix]
   enabled = true
@@ -122,7 +122,7 @@ A broker extension, `nix`:
   - Each connection is checked (`nix:store`) with nobody asked (`ask=False`): a Nix command opens
     several connections, and holds them while it waits, so it's refused at once if `allow`
     doesn't have it. A refused connection is in the log, and can be allowed after the fact for
-    the profile (`apod broker allow ID --profile`, or `p` in the TUI); the agent then retries.
+    the identity (`apod broker allow ID --identity`, or `p` in the TUI); the agent then retries.
   - Logged once per ten minutes while it's allowed (`recently_allowed`), not once per
     connection: a build opens dozens.
   - An allowed connection is relayed to
@@ -218,7 +218,7 @@ alone, not the role's writes. What's left:
 
 ### The form
 
-How to say "public repositories, at `read`", turn it off for a profile, and name it in a scope:
+How to say "public repositories, at `read`", turn it off for an identity, and name it in a scope:
 
 **F1. A setting:** `[gh] public = false` turns it off.
 
@@ -227,7 +227,7 @@ How to say "public repositories, at `read`", turn it off for a profile, and name
   - Not in the scope: the agent's note and `gh auth status` need a line of their own for it, and
     the TUI has nothing to show or remove.
   - Can't be turned on for one launch or by a preset (presets can't set extension tables), only in
-    `profile.toml` or `config.toml`.
+    `identity.toml` or `config.toml`.
 
 **F2. An entry, `gh:@public`, implied by default** (chosen).
 
@@ -236,7 +236,7 @@ How to say "public repositories, at `read`", turn it off for a profile, and name
     `gh:@public read` is "every public repository, at `read`", next to the other `gh:` entries.
   - It's implied like a project entry, so it shows where the scope shows (the agent's note,
     `gh auth status`, `apod broker sessions`, the TUI, where `x` removes it for a session).
-  - `[gh] public = false` leaves the implied entry out for a profile, as `[rad] autodetect` puts
+  - `[gh] public = false` leaves the implied entry out for an identity, as `[rad] autodetect` puts
     Radicle's in; written in a scope (`--scope gh:@public`, a preset's), it's there anyway.
 - Cons:
   - A value that isn't a repository or an owner: `@` marks it, because `gh:public` already means
@@ -259,8 +259,8 @@ F2: it reads as what it is, and its level is in plain sight.
   `pull`, always at `read`. Where the account can triage, write or administer, its token reads what
   the public can't (draft releases, Actions variables), so those aren't covered (from the code
   review, 2026-12-12).
-  - Implied in every pod with `gh` on, unless `[gh] public = false` (in `profile.toml`, or
-    `config.toml` for every profile). Written in a scope (profile, preset, `--scope`), it's in
+  - Implied in every pod with `gh` on, unless `[gh] public = false` (in `identity.toml`, or
+    `config.toml` for every identity). Written in a scope (identity, preset, `--scope`), it's in
     whatever the setting says.
   - Shown as `gh:@public read (implied)`.
 - **How it's matched:** the `gh:` kind's `level` hook, as `gh-owner:` gives an owner `read`.
@@ -380,8 +380,8 @@ choice to make after reviewing it, not a mode.
 
 ### Design (D4)
 
-- **The setting:** `[display] enabled = true` (and `size`, default `1600x1000`), in a profile's
-  `profile.toml` or `config.toml`: the `display` extension.
+- **The setting:** `[display] enabled = true` (and `size`, default `1600x1000`), in an identity's
+  `identity.toml` or `config.toml`: the `display` extension.
 - **In the pod**, before the agent, `apod-display` (mounted from `extensions/`) starts sway
   headless (`WLR_BACKENDS=headless`, `WLR_RENDERER=pixman`, no input devices) with one output of
   that size, then `wayvnc --unix-socket /run/apod-broker/vnc.sock`, and returns once it listens.
@@ -432,7 +432,7 @@ These need the host; the guide lists them under "To check on your host".
 
 ## Decisions to confirm
 
-Confirmed 2026-12-12: 1 (the profiles act as the user's own account, which sees private
+Confirmed 2026-12-12: 1 (the identities act as the user's own account, which sees private
 repositories, so `gh:*:read` would be too broad) and 6 (VNC is the display).
 
 1. **Confirmed.** `gh:@public`, implied, with `[gh] public = false` to leave it out (F2), rather

@@ -13,10 +13,10 @@ if sys.argv[1:2] == ["paths"]:  # where apod's files are: for apod, which asks o
 if sys.argv[1:2] == ["migrate"] and "--layout" in sys.argv[2:]:  # the legacy layout to the new one
     import migrate_layout  # noqa: E402
     sys.exit(migrate_layout.main(sys.argv[2:]))
-if sys.argv[1:2] in (["profile"], ["presets"], ["migrate"]):  # settings: need neither the broker nor its extensions
-    import profiles  # noqa: E402
-    sys.exit({"profile": profiles.main, "presets": profiles.presets_main,
-              "migrate": profiles.migrate_main}[sys.argv[1]](sys.argv[2:]))
+if sys.argv[1:2] in (["identity"], ["presets"], ["migrate"]):  # settings: need neither the broker nor its extensions
+    import identities  # noqa: E402
+    sys.exit({"identity": identities.main, "presets": identities.presets_main,
+              "migrate": identities.migrate_main}[sys.argv[1]](sys.argv[2:]))
 
 if sys.argv[1:2] == ["images-order"]:  # the order apod images rebuild builds them in
     import images  # noqa: E402

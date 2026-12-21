@@ -1,6 +1,6 @@
 """gh-api provider: https://api.github.com from the pod, through the broker, for tools that call
 GitHub's API themselves with the token `gh auth token` gives them (Claude Code's PR status, for
-one). Off unless the profile has [gh-api] enabled = true; it needs gh (the account is [gh] user).
+one). Off unless the identity has [gh-api] enabled = true; it needs gh (the account is [gh] user).
 
 How: in the pod, api.github.com resolves to 127.0.0.1, where apod-gh-api-relay passes each
 connection to the broker. The broker ends TLS there with a certificate from a CA of its own (in
@@ -336,7 +336,7 @@ class GhApiProvider(Provider):
         out["env"]["NODE_EXTRA_CA_CERTS"] = f"{POD_DIR}/ca.pem"
         out["context"].append(
             f"https://{HOST} goes through the broker: requests are checked against the scope and its levels as gh api "
-            f"would be (refused at once, never waiting for approval) and sent as the profile's GitHub account. gh auth "
+            f"would be (refused at once, never waiting for approval) and sent as the identity's GitHub account. gh auth "
             f"token prints a placeholder that only works there; Node and Bun tools trust the broker's certificate "
             f"(NODE_EXTRA_CA_CERTS); for curl, pass --cacert {POD_DIR}/ca.pem. Prefer gh for your own requests.")
         return True

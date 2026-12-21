@@ -1,11 +1,11 @@
 """nix provider: the pod uses the host's Nix: its store, read-only, and its daemon, through the
 broker, as an untrusted Nix user.
 
-    # ~/.config/apod/config.toml (every profile) or a profile's profile.toml
+    # ~/.config/apod/config.toml (every identity) or an identity's identity.toml
     [nix]
     enabled = true
 
-    # and, at the top of the profile's profile.toml (no level holds it: it has no target):
+    # and, at the top of the identity's identity.toml (no level holds it: it has no target):
     allow = ["nix:store"]
 
 What the pod gets: the host's /nix/store at the same path, read-only and not relabelled; the
@@ -16,14 +16,14 @@ gh-api is on for the pod, for github: flake inputs).
 
 The broker serves nix.sock in the pod's folder. Each connection is checked (nix:store) without
 asking: a Nix command opens several and holds them, so one that isn't allowed is refused at once
-(logged; allow it for the profile after the fact, then retry). While it's allowed, it's logged
+(logged; allow it for the identity after the fact, then retry). While it's allowed, it's logged
 once per ten minutes. An allowed connection is relayed to `nix daemon --stdio --force-untrusted
 --process-ops`, started on the host, as you, for that connection: it applies an untrusted user's
 rules to what the pod sends and passes the rest to the host's daemon. The pod never gets the
 daemon's own socket: to the daemon the pod is you (keep-id), and you may be a trusted user, whom
 Nix treats as root.
 
-Action: nix:store; no target, and in no level: the profile's allow. Needs a multi-user Nix (the
+Action: nix:store; no target, and in no level: the identity's allow. Needs a multi-user Nix (the
 daemon's socket, /nix/var/nix/daemon-socket/socket) whose daemon takes --force-untrusted
 (experimental feature daemon-trust-override) and --process-ops (mounted-ssh-store): the broker turns
 both features on for that command only."""
@@ -264,10 +264,10 @@ class NixProvider(Provider):
         else:
             out["warnings"].append("nix: no CA bundle found on the host; the pod's Nix uses its own default")
         if not allowed(sess, "nix:store"):
-            out["warnings"].append(f"[nix] is on, but this profile doesn't allow nix:store, so every connection to "
+            out["warnings"].append(f"[nix] is on, but this identity doesn't allow nix:store, so every connection to "
                                    f"the host's Nix will be refused: add allow = [\"nix:store\"] to "
-                                   f"{reg.get('profile_file') or 'its profile.toml'}, or allow the first refused "
-                                   f"one for the profile")
+                                   f"{reg.get('identity_file') or 'its identity.toml'}, or allow the first refused "
+                                   f"one for the identity")
         out["context"].append(
             "nix is the host's Nix: /nix/store is the host's (read-only), and builds run in the host's daemon, "
             "through the broker, as an untrusted Nix user (no unsigned paths, no substituters or sandbox settings "

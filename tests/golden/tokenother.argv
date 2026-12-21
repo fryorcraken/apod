@@ -20,7 +20,7 @@ gh-other,type=env,target=GH_TOKEN
 -w
 @TMP@/proj
 --label
-apod.profile=tokenother
+apod.identity=tokenother
 --label
 apod.project=@TMP@/proj
 --label
@@ -41,13 +41,13 @@ bypassPermissions
 --session-id
 00000000-0000-4000-8000-000000000001
 --append-system-prompt
-You are running inside an apod container (podman), profile "tokenother". Only these host paths are mounted:
+You are running inside an apod container (podman), identity "tokenother". Only these host paths are mounted:
 - @TMP@/proj (read-write, the project)
 Nothing else from the host is available. There are no permission prompts: the container is the isolation boundary.
-gh and git push over HTTPS use this profile's GitHub token.
+gh and git push over HTTPS use this identity's GitHub token.
 claude.ai connectors (Notion, Google Docs, etc.) are disabled for this run; they can be enabled at launch with apod -c.
 Work log: keep /run/apod-worklog/worklog.md up to date. It is kept on the host after this pod ends, and the user reviews it, across sessions, for work reports. After each meaningful step, append a few lines under a heading with today's date (## YYYY-MM-DD, a new one when the day changes): what you did, decided or found, what's blocked, what's next. Link PRs, issues and commits; facts, not narration; never secrets. Don't rewrite earlier entries.
--e APOD_PROFILE=tokenother
+-e APOD_IDENTITY=tokenother
 -e CLAUDE_CODE_DISABLE_AGENT_VIEW=1
 -e GIT_COMMITTER_EMAIL=host@example.com
 -e GIT_COMMITTER_NAME=Host User

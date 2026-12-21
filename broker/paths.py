@@ -1,17 +1,17 @@
 """Where apod keeps its files, decided in one place.
 
-apod (through `apod-broker paths --json`), profiles.py, the broker, its extensions and the tests ask
-here; nothing else builds a path in apod's folders by hand. Like profiles.py, this module uses the
+apod (through `apod-broker paths --json`), identities.py, the broker, its extensions and the tests ask
+here; nothing else builds a path in apod's folders by hand. Like identities.py, this module uses the
 standard library only and imports nothing of apod's.
 
 The layout follows the XDG Base Directory specification, on macOS too:
 
     config   $APOD_CONFIG_DIR, else ${XDG_CONFIG_HOME:-~/.config}/apod       what you write; versionable
-             config.toml, roles.toml, extensions/, profiles/NAME.toml,
-             profiles/NAME.google-credentials.json, presets/NAME.toml,
+             config.toml, roles.toml, extensions/, identities/NAME.toml,
+             identities/NAME.google-credentials.json, presets/NAME.toml,
              images/Containerfile.NAME (apod images)
     data     $APOD_DATA_DIR, else ${XDG_DATA_HOME:-~/.local/share}/apod      what you'd back up
-             profiles/NAME/home/ (a pod's $HOME), worklog/<session>/
+             identities/NAME/home/ (a pod's $HOME), worklog/<session>/
     state    $APOD_STATE_DIR, else ${XDG_STATE_HOME:-~/.local/state}/apod    what the tools write
              history.jsonl, broker/ (log.jsonl, grants.json, sessions/<id>.json, broker.log,
              gh-api/, home/, tmp/), selinux
@@ -19,7 +19,7 @@ The layout follows the XDG Base Directory specification, on macOS too:
              mode 0700, gone at logout: admin.sock, agent.sock, sessions/<id>/ (what a pod
              mounts: broker.sock...), ssh-NAME-PID.sock
 
-The legacy layout is one folder, ~/.agent-pod, with everything in it (a profile is a folder there,
+The legacy layout is one folder, ~/.agent-pod, with everything in it (an identity is a folder there,
 the sockets are in its broker/). It's used when APOD_ROOT=DIR is set (the legacy layout rooted at
 DIR), or when none of the new config, data and state folders exists and ~/.agent-pod does. `apod
 migrate --layout` moves it to the new layout. All of it is the `legacy` branch of Layout below,
@@ -58,9 +58,9 @@ def ttl_seconds(ttl):
         return 0
     return sum(int(n) * TTL_UNITS[u.lower()] for n, u in re.findall(r"([0-9]+)([smhdwSMHDW])", ttl)) + \
         int(re.search(r"[0-9]*$", ttl).group() or 0)
-COMMANDS = ("new", "migrate", "resume", "history", "ps", "vnc", "profiles", "presets", "token", "google-auth", "selinux",
+COMMANDS = ("new", "migrate", "resume", "history", "ps", "vnc", "identities", "presets", "token", "google-auth", "selinux",
             "broker", "gh", "images")
-LEGACY_FOLDERS = ("broker", "broker-extensions", "worklog")  # folders in ~/.agent-pod that aren't profiles
+LEGACY_FOLDERS = ("broker", "broker-extensions", "worklog")  # folders in ~/.agent-pod that aren't identities
 NOTICE = "legacy layout: apod migrate --layout"
 
 
@@ -115,13 +115,13 @@ def ensure_private(d):
 
 
 def name_error(name):
-    """Why NAME can't be a profile's name, or None."""
+    """Why NAME can't be an identity's name, or None."""
     if not NAME.fullmatch(name or ""):
-        return f"{name!r} isn't a profile name: letters, digits, '.', '_' and '-', starting with a letter or digit"
+        return f"{name!r} isn't an identity name: letters, digits, '.', '_' and '-', starting with a letter or digit"
     if name in COMMANDS or name in LEGACY_FOLDERS:
-        return f"'{name}' is an apod command or folder, not a profile name"
+        return f"'{name}' is an apod command or folder, not an identity name"
     if name.endswith(".google-credentials"):
-        return f"'{name}' ends in .google-credentials, which names a profile's Google OAuth client"
+        return f"'{name}' ends in .google-credentials, which names an identity's Google OAuth client"
     return None
 
 
@@ -142,7 +142,7 @@ class Layout:
             not any(d.exists() for d in (self.config, self.data, self.state)) and self.legacy_root.is_dir()))
         self.notice = None
         if self.legacy:
-            # The legacy layout: one folder for all of it, a profile a folder in it, the sockets in
+            # The legacy layout: one folder for all of it, an identity a folder in it, the sockets in
             # its broker/. Deleting this branch (and the lines marked legacy) removes it.
             r = self.legacy_root
             self.notice = NOTICE + (", then unset APOD_ROOT" if env.get("APOD_ROOT") else "")
@@ -155,13 +155,13 @@ class Layout:
             self.history = r / "history.jsonl"
             self.broker = r / "broker"
             self.selinux = r / "selinux"
-            self.profiles = r
-            self.homes = r  # <profile>/home: each profile's
+            self.identities = r
+            self.homes = r  # <identity>/home: each identity's
             self.presets = None  # presets are the new layout's only
             self.images = r / "images"
             self.guarded = [("apod's folder", r)]
             self._names = lambda: [d.name for d in sorted(r.iterdir()) if d.is_dir() and d.name != "images"] if r.is_dir() else []
-            self._profile = lambda n, pid: {
+            self._identity = lambda n, pid: {
                 "dir": r / n, "file": r / n / "profile.toml", "home": r / n / "home",
                 "google_credentials": r / n / "google-credentials.json",
                 "exists": (r / n).is_dir(), "ssh_agent_dir": r / n / "agent",
@@ -175,18 +175,18 @@ class Layout:
             self.history = self.state / "history.jsonl"
             self.broker = self.state / "broker"
             self.selinux = self.state / "selinux"
-            self.profiles = self.config / "profiles"
-            self.homes = self.data / "profiles"  # <profile>/home: each profile's
+            self.identities = self.config / "identities"
+            self.homes = self.data / "identities"  # <identity>/home: each identity's
             self.presets = self.config / "presets"
             self.images = self.config / "images"
             self.guarded = [("apod's config folder", self.config), ("apod's data folder", self.data),
                             ("apod's state folder", self.state), ("apod's runtime folder", self.runtime),
                             # (legacy) the old apod's, while one runs beside this one: its settings and logins
                             ("apod's legacy folder", self.legacy_root)]
-            p = self.profiles
+            p = self.identities
             self._names = lambda: [f.name[:-5] for f in sorted(p.glob("*.toml")) if f.is_file()]
-            self._profile = lambda n, pid: {
-                "dir": None, "file": p / f"{n}.toml", "home": self.data / "profiles" / n / "home",
+            self._identity = lambda n, pid: {
+                "dir": None, "file": p / f"{n}.toml", "home": self.data / "identities" / n / "home",
                 "google_credentials": p / f"{n}.google-credentials.json",
                 "exists": (p / f"{n}.toml").is_file(), "ssh_agent_dir": self.runtime,
                 **({"ssh_agent_sock": self.runtime / f"ssh-{n}-{pid}.sock",
@@ -194,29 +194,29 @@ class Layout:
         if not self.legacy and self.legacy_root.is_dir():  # (legacy) left beside the new layout: say so
             r = self.legacy_root
             left = [d.name for d in sorted(r.iterdir()) if d.is_dir() and not name_error(d.name)]
-            self.notice = (f"{r} still has profiles of the legacy layout ({', '.join(left)}), which only the old apod "
-                           f"launches: apod migrate --layout PROFILE moves one" if left else
+            self.notice = (f"{r} still has identities of the legacy layout ({', '.join(left)}), which only the old apod "
+                           f"launches: apod migrate --layout IDENTITY moves one" if left else
                            f"{r} is there too, and isn't used: apod migrate --layout moves what's in it")
         self.roles = self.config / "roles.toml"
         self.log = self.broker / "log.jsonl"              # every request the broker decided
         self.daemon_log = self.broker / "broker.log"       # the broker's own output
-        self.grants = self.broker / "grants.json"          # approvals saved for profiles
+        self.grants = self.broker / "grants.json"          # approvals saved for identities
         self.sessions_state = self.broker / "sessions"     # <id>.json: each session's saved state
         self.sessions_run = self.runtime / "sessions"      # <id>/: each session's folder, mounted in its pod
         self.admin_sock = self.runtime / "admin.sock"
         self.agent_sock = self.runtime / "agent.sock"      # the broker's ssh-agent
         # Read-only mounts that are fine although they're in a guarded folder: these, and a
-        # profile's Claude transcripts (<profile>/home/.claude/projects in a folder of
-        # transcripts_in). The config folder is, but for what's in `secret`: the profiles and
-        # presets, whose [pod.env] may hold tokens, and the profiles' Google clients. (The legacy
+        # identity's Claude transcripts (<identity>/home/.claude/projects in a folder of
+        # transcripts_in). The config folder is, but for what's in `secret`: the identities and
+        # presets, whose [pod.env] may hold tokens, and the identities' Google clients. (The legacy
         # layout's folder holds the logins too: only its images, Containerfiles, are, unless images/
-        # is a profile's folder, made before that name was reserved.)
+        # is an identity's folder, made before that name was reserved.)
         self.readable = [self.worklog, self.history, self.log]
         if not self.legacy:
             self.readable.append(self.config)
         elif not (self.images / "home").exists() and not (self.images / "profile.toml").exists():
             self.readable.append(self.images)
-        self.secret = [] if self.legacy else [self.profiles, self.presets]
+        self.secret = [] if self.legacy else [self.identities, self.presets]
         self.transcripts_in = [self.homes]
         if not self.legacy and self.legacy_root.is_dir():  # (legacy) the old apod's too, while one runs beside this one
             r = self.legacy_root
@@ -232,18 +232,18 @@ class Layout:
     def layout(self):
         return "legacy" if self.legacy else "xdg"
 
-    def profile_names(self):
-        """The profiles there are, by name."""
+    def identity_names(self):
+        """The identities there are, by name."""
         return [n for n in self._names() if not name_error(n)]
 
-    def profile(self, name, pid=None):
-        """A profile's paths (whether or not it exists): its settings file, its folder (the
+    def identity(self, name, pid=None):
+        """An identity's paths (whether or not it exists): its settings file, its folder (the
         legacy layout; None otherwise), its home, its Google OAuth client, its per-run ssh-agent
-        socket (with pid). Raises PathError for a name that can't be a profile's."""
+        socket (with pid). Raises PathError for a name that can't be an identity's."""
         why = name_error(name)
         if why:
             raise PathError(why)
-        return dict(self._profile(name, pid), name=name)
+        return dict(self._identity(name, pid), name=name)
 
     def preset_names(self):
         """The presets there are, by name (none in the legacy layout)."""
@@ -269,7 +269,7 @@ class Layout:
     def key_ttl_from(self, kind=None, ttl=None, where=None, use_env=True):
         """(ttl, where it was set) for a key of type `kind` (an extension's table name, such as
         git-sign, or ssh-agent): $APOD_SSH_TTL (unless not use_env: the broker, whose environment
-        is that of whichever run started it, leaves it to the run), else `ttl` (the profile's own
+        is that of whichever run started it, leaves it to the run), else `ttl` (the identity's own
         [KIND] ttl, set at `where`), else ttl in config.toml's [KIND] table, else in its [keys]
         table, else 4h. A bare number is seconds ("600s" is returned). Raises PathError for a
         value ssh-add wouldn't take."""
@@ -289,18 +289,18 @@ class Layout:
                 return check_ttl(t["ttl"], w), w
         return "4h", "default"
 
-    def as_json(self, profile=None, pid=None):
+    def as_json(self, identity=None, pid=None):
         def s(v):
             return {k: s(x) for k, x in v.items()} if isinstance(v, dict) else str(v) if isinstance(v, Path) else v
         out = {k: getattr(self, k) for k in (
             "layout", "legacy", "notice", "config", "data", "state", "runtime", "config_file", "roles", "extensions",
-            "profiles", "presets", "images", "worklog", "history", "broker", "selinux", "log", "grants", "sessions_state",
+            "identities", "presets", "images", "worklog", "history", "broker", "selinux", "log", "grants", "sessions_state",
             "sessions_run", "admin_sock", "agent_sock")}
         out["legacy_root"] = self.legacy_root
-        out["all_profiles"] = {n: self.profile(n) for n in self.profile_names()}
+        out["all_identities"] = {n: self.identity(n) for n in self.identity_names()}
         out["all_presets"] = {n: self.preset_file(n) for n in self.preset_names()}
-        if profile is not None:
-            out["profile"] = self.profile(profile, pid)
+        if identity is not None:
+            out["identity"] = self.identity(identity, pid)
         return s(out)
 
 
@@ -308,24 +308,24 @@ def layout(env=None):
     return Layout(env)
 
 
-USAGE = ("usage: apod-broker paths [--json] [--profile NAME [--pid PID]]\n"
+USAGE = ("usage: apod-broker paths [--json] [--identity NAME [--pid PID]]\n"
          "       apod-broker paths --check-name NAME | --ensure-runtime | --key-ttl [--type KIND] [--ttl TTL --from WHERE]")
 
 
 def main(argv):
     """apod-broker paths: where apod's files are. --json for apod; --check-name NAME says why NAME
-    can't be a profile's (exit 2); --ensure-runtime makes the runtime folder (exit 2 if it isn't
+    can't be an identity's (exit 2); --ensure-runtime makes the runtime folder (exit 2 if it isn't
     private); --key-ttl prints how long keys stay in an agent (exit 2 if the setting is invalid):
-    those of type KIND (--type), with the profile's own setting TTL, set at WHERE (an empty TTL:
+    those of type KIND (--type), with the identity's own setting TTL, set at WHERE (an empty TTL:
     none). --key-ttl-from prints, after a tab, where the value was set."""
-    js, profile, pid, it = False, None, None, iter(argv)
+    js, identity, pid, it = False, None, None, iter(argv)
     ttlq = None
     try:
         for a in it:
             if a == "--json":
                 js = True
-            elif a == "--profile":
-                profile = next(it)
+            elif a == "--identity":
+                identity = next(it)
             elif a == "--pid":
                 pid = next(it)
             elif a == "--check-name":
@@ -358,7 +358,7 @@ def main(argv):
         print(f"apod: {e}", file=sys.stderr)
         return 2
     try:
-        out = layout().as_json(profile, pid)
+        out = layout().as_json(identity, pid)
     except PathError as e:
         print(f"apod: {e}", file=sys.stderr)
         return 2
@@ -368,12 +368,12 @@ def main(argv):
     print(f"layout   {out['layout']}" + (f" ({out['legacy_root']}; {out['notice']})" if out["legacy"] else ""))
     for k in ("config", "data", "state", "runtime"):
         print(f"{k:<8} {out[k]}")
-    for k in ("config_file", "roles", "extensions", "profiles", "presets", "worklog", "history", "broker", "admin_sock"):
+    for k in ("config_file", "roles", "extensions", "identities", "presets", "worklog", "history", "broker", "admin_sock"):
         if out[k] is not None:
             print(f"  {k:<12} {out[k]}")
-    for n, p in out["all_profiles"].items():
-        print(f"  profile {n}: {p['file']}, home {p['home']}")
-    if profile is not None:
-        print(f"  profile {profile}: {out['profile']['file']}, home {out['profile']['home']}"
-              + ("" if out["profile"]["exists"] else " (doesn't exist)"))
+    for n, p in out["all_identities"].items():
+        print(f"  identity {n}: {p['file']}, home {p['home']}")
+    if identity is not None:
+        print(f"  identity {identity}: {out['identity']['file']}, home {out['identity']['home']}"
+              + ("" if out["identity"]["exists"] else " (doesn't exist)"))
     return 0

@@ -16,7 +16,7 @@ apod-sshkey
 -w
 @TMP@/proj
 --label
-apod.profile=sshkey
+apod.identity=sshkey
 --label
 apod.project=@TMP@/proj
 --label
@@ -35,7 +35,7 @@ gh auth setup-git >/dev/null 2>&1 || true; exec "$@"
 _
 bash
 -l
--e APOD_PROFILE=sshkey
+-e APOD_IDENTITY=sshkey
 -e CLAUDE_CODE_DISABLE_AGENT_VIEW=1
 -e GIT_COMMITTER_EMAIL=host@example.com
 -e GIT_COMMITTER_NAME=Host User

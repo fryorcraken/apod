@@ -1,13 +1,13 @@
 # Roles for the apod broker: named sets of default levels. A scope entry written without a level
 # (gh:OWNER/REPO, and the project entries: gh, rad, git-local) gets its kind's default: --role's,
-# else the extension's setting ([gh] default_level = { gh = "maintain" } in profile.toml), else
-# the profile's role's, else the kind's own. `apod broker scopes` lists the kinds, their levels
+# else the extension's setting ([gh] default_level = { gh = "maintain" } in identity.toml), else
+# the identity's role's, else the kind's own. `apod broker scopes` lists the kinds, their levels
 # and defaults; `apod broker scopes gh` what each level allows.
 #
 # A role has only:
 #   description     one line, for apod broker roles and apod new
 #   default_level   { KIND = LEVEL }: the kinds it names; the others keep their own default
-#   allow, deny     actions on anything in scope, as in a profile's allow and deny ("notify:send";
+#   allow, deny     actions on anything in scope, as in an identity's allow and deny ("notify:send";
 #                   shell-style patterns, * matches anything)
 #
 # Add roles in ~/.config/apod/roles.toml (`apod broker paths` says where); a role there with a

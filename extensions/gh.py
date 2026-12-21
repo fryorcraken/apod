@@ -1278,7 +1278,7 @@ def gh_login(user):
 
 class GhProvider(Provider):
     name = "gh"
-    description = "gh in the pod: the broker runs the real gh as the profile's host gh account"
+    description = "gh in the pod: the broker runs the real gh as the identity's host gh account"
     guide = "docs/guides.md#github"
     routes = [("POST", "/gh", handle_gh)]
     def account(self, sess):
@@ -1291,8 +1291,8 @@ class GhProvider(Provider):
         # would have a pod act as you.
         user = reg.get("gh_user") or cfg.get("user", "")  # --gh-user: this launch's account, over [gh] user
         if not user:
-            where = reg.get("profile_file") or Path(reg.get("profile_dir") or "the profile") / "profile.toml"
-            out["context"].append("gh and git pushes to GitHub are unavailable: this profile names no GitHub account.")
+            where = reg.get("identity_file") or Path(reg.get("identity_dir") or "the identity") / "profile.toml"
+            out["context"].append("gh and git pushes to GitHub are unavailable: this identity names no GitHub account.")
             if any(github_repo(u) for u in reg.get("remotes", [])):
                 out["warnings"].append(f"gh and GitHub remotes are off for this pod: add [gh] user = \"ACCOUNT\" "
                                        f"to {where}, or pass --gh-user ACCOUNT (an account logged in to the "
@@ -1309,7 +1309,7 @@ class GhProvider(Provider):
             if r and not named(sess, r):
                 out["warnings"].append(f"the project's remote github.com/{r} isn't in scope (gh alone covers origin and "
                                        f"its forks): add --scope gh:{r} to work with it")
-        # gh:@public: every pod's, like a project entry, unless the profile leaves it out; written
+        # gh:@public: every pod's, like a project entry, unless the identity leaves it out; written
         # in a scope, it's there anyway. Always at read, whatever level it was written with.
         if cfg.get("public", True) is not False:
             sess.set_entry("gh", PUBLIC, "read", implied=True)
@@ -1511,7 +1511,7 @@ scope_kind("gh", provider="gh", parse=_repo_value, remote=github_repo,
            help="gh:OWNER/REPO, gh:OWNER (every repository of OWNER); gh alone: the project's origin and its forks; "
                 "gh:@public: every public repository, at read (in every pod unless [gh] public = false)")
 scope_kind("gh-owner", provider="gh", parse=_gh_value,
-           levels=[("read", "list its repositories, read its profile",
+           levels=[("read", "list its repositories, read its identity",
                     _gh(["repo list", "graphql query organization", "graphql query user",
                          "graphql query repositoryOwner"])),
                    ("create", "create repositories in it, fork into it", _gh(["repo create", "repo fork"]))],

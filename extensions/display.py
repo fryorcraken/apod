@@ -1,6 +1,6 @@
 """display provider: a Wayland display in the pod, which you watch and use over VNC.
 
-    # ~/.config/apod/config.toml (every profile) or a profile's profile.toml
+    # ~/.config/apod/config.toml (every identity) or an identity's identity.toml
     [display]
     enabled = true
     # size = "1600x1000"     # the display's size, in pixels

@@ -27,8 +27,8 @@ steered by what it reads. A README, an issue, a web page or a dependency can car
 
 **The goal:** the agent runs with no permission prompts, and a misbehaving one is limited to:
 
-- the project folder and what the profile mounts;
-- whatever the scope's levels and the profile's `allow` allow (with the broker);
+- the project folder and what the identity mounts;
+- whatever the scope's levels and the identity's `allow` allow (with the broker);
 - anything you approve, which you see as it happens.
 
 apod does not try to make the agent's work *correct*. It limits how much damage the agent can
@@ -47,8 +47,8 @@ do and leaves a record of what it did.
     (read-write), which the main checkout and the other worktrees share, but for the other
     worktrees' records in `.git/worktrees` (read-only; so is a main checkout's `.git/worktrees`
     when some of its worktrees are outside the pod);
-  - the profile's own home (`~/.local/share/apod/profiles/<profile>/home`, read-write;
-    `~/.agent-pod/<profile>/home` in the legacy layout);
+  - the identity's own home (`~/.local/share/apod/identities/<identity>/home`, read-write;
+    `~/.agent-pod/<identity>/home` in the legacy layout);
   - its session's work log folder (`~/.local/share/apod/worklog/<id>`, read-write;
     `~/.agent-pod/worklog/<id>` in the legacy layout);
   - with the broker, its own folder of the broker's runtime folder (`sessions/<id>/`, read-write, at
@@ -56,59 +56,59 @@ do and leaves a record of what it did.
     (read-only: the gh-api CA's certificate, never its key; with `nix`, the host's whole
     `/nix/store` and its `nix`);
   - with an `[ssh-agent]` key, the per-run ssh-agent's socket alone;
-  - the profile's `[pod] ro` and `rw` mounts, those of the launch's presets (`-p`), and those of `--ro`
+  - the identity's `[pod] ro` and `rw` mounts, those of the launch's presets (`-p`), and those of `--ro`
     and `--rw` (see the guard below);
   - your `~/.claude/CLAUDE.md` and `~/.claude/skills`, read-only.
 - **Apod's own files stay out of reach (the mount guard).** apod refuses to start a pod with a
   mount that is, contains or is inside one of apod's folders (config `~/.config/apod`, data
   `~/.local/share/apod`, state `~/.local/state/apod`, runtime `$XDG_RUNTIME_DIR/apod`, wherever
   the `APOD_*_DIR` and `XDG_*` variables put them, and `~/.agent-pod`, which an older apod may
-  still read; `~/.agent-pod` or `APOD_ROOT` in the legacy layout) or, read-write, the apod checkout, whether it comes from the profile, a preset or `--ro`/`--rw`, and a
-  read-write mount of your home folder. A pod that could write its `profiles/<profile>.toml` could
+  still read; `~/.agent-pod` or `APOD_ROOT` in the legacy layout) or, read-write, the apod checkout, whether it comes from the identity, a preset or `--ro`/`--rw`, and a
+  read-write mount of your home folder. A pod that could write its `identities/<identity>.toml` could
   give itself a scope, levels and extensions on its next launch (and one that could write a
   `presets/NAME.toml`, a scope and mounts); one that could write the checkout
-  could change the code the broker runs on the host; the data folder holds every profile's login,
+  could change the code the broker runs on the host; the data folder holds every identity's login,
   the state folder the broker's approvals, sessions and the gh-api CA's key, and the runtime
   folder its sockets (through the admin socket, a pod could approve its own requests: a socket on
   a read-only mount still answers). The only exceptions are read-only mounts of the work logs
-  (`worklog/`, or one in it), `history.jsonl`, the broker's `log.jsonl`, the config folder (not its `profiles/` and `presets/`:
-  their `[pod.env]` may hold secrets, and `profiles/` the Google clients) and a profile's Claude
-  transcripts (`profiles/<profile>/home/.claude/projects` in the data folder, or a folder in it),
+  (`worklog/`, or one in it), `history.jsonl`, the broker's `log.jsonl`, the config folder (not its `identities/` and `presets/`:
+  their `[pod.env]` may hold secrets, and `identities/` the Google clients) and an identity's Claude
+  transcripts (`identities/<identity>/home/.claude/projects` in the data folder, or a folder in it),
   for a pod that reviews them (those in `~/.agent-pod` too, while an older apod runs beside this
   one). The check follows symlinks and `..`, and refuses a path that goes through a symlink in
   apod's folders, wherever it leads: pods write their homes and work logs there, and one could
   turn its `.claude/projects` into a symlink to `~/.ssh` for a reviewer to be given your keys. A
   folder with such a symlink in it is fine: in the pod that mounts it, the symlink leads to that
   pod's own files. apod itself mounts, from these folders, only
-  what the list above says: nothing from the config folder but the profile's
-  `<profile>.google-credentials.json`, read-only, when google-docs-mcp is enabled. The project
+  what the list above says: nothing from the config folder but the identity's
+  `<identity>.google-credentials.json`, read-only, when google-docs-mcp is enabled. The project
   folder, mounted read-write, is checked too: apod won't launch in one of its folders, or in one
   that contains them (`~`, `~/.config`, a dotfiles repository that holds `~/.config`). The project
   may be the apod checkout, for a pod that works on apod: that pod can change the code a broker
   started from that checkout runs. The guard checks the paths when apod starts, not a symlink
-  someone changes later. So a running pod could, when another is launched with its profile's
+  someone changes later. So a running pod could, when another is launched with its identity's
   transcripts (or its work log), swap a folder in them for a symlink between the check and the
   mount, and give that pod (read-only) wherever it leads on the host: if that matters, mount the
-  transcripts of a profile that has no pod running. An apod from before the new layout only knows `~/.agent-pod`: while you
-  run one beside this one ([one profile at a time](docs/guides.md#one-profile-at-a-time)), its
+  transcripts of an identity that has no pod running. An apod from before the new layout only knows `~/.agent-pod`: while you
+  run one beside this one ([one identity at a time](docs/guides.md#one-identity-at-a-time)), its
   pods can be given the new folders.
-- **Environment:** the pod gets the variables of its profile's `[pod.env]` and `[pod] env_from`,
+- **Environment:** the pod gets the variables of its identity's `[pod.env]` and `[pod] env_from`,
   and its presets' (yours, by name: apod passes `-e NAME` and podman reads the value, so it's in
-  neither the profile's file nor podman's command line). Whatever is passed is in the pod: an API
-  key passed this way is the agent's to use, whichever profile launches with that preset, so keep
-  an account's keys in its profile. The terminal's resume token (`OSC7577_TOKEN`) is never
+  neither the identity's file nor podman's command line). Whatever is passed is in the pod: an API
+  key passed this way is the agent's to use, whichever identity launches with that preset, so keep
+  an account's keys in its identity. The terminal's resume token (`OSC7577_TOKEN`) is never
   passed, not even when `env_from` names it: with it, a program in the pod could make the
   terminal run a command on the host after a restart.
 - **A preset's scope is the command line's.** A preset (`-p`) sets `[pod]` keys (image, mounts,
   network, volumes, environment) and, optionally, a `scope`, which apod passes to the broker as
   `--scope`: a launch with a preset may do what the same launch with that option may. Its scope
-  only adds, but its entries can carry any level, so a preset is as trusted as the profile files
+  only adds, but its entries can carry any level, so a preset is as trusted as the identity files
   beside it (both in the config folder, which the guard keeps out of the pods). It can't set the
-  identity, the role or default levels, the profile's `allow` and `deny`, connectors or an
+  identity, the role or default levels, the identity's `allow` and `deny`, connectors or an
   extension's table, and the broker never reads it: the scope it ends with, each entry at its
   level, is in the session, and in `apod broker sessions`.
 - **The host's Nix** (off unless `[nix] enabled`, and each connection needs `nix:store` in the
-  profile's `allow`):
+  identity's `allow`):
   - **what the pod reads:** the whole `/nix/store`, read-only. It's world-readable on the host, but
     whatever ended up in it (a config with a token in it, say) the pod can read too;
   - **what it may do:** build anything, through the broker, as an untrusted Nix user: the broker
@@ -136,20 +136,20 @@ do and leaves a record of what it did.
   (`clipboard:image`, checked like any request) and learn whether one is there; it never gets the
   clipboard's text. An allowed paste hands the pod whatever image is copied at that moment, a
   screenshot of something private included.
-- **Profiles are separate:** each has its own home, so its own Claude login, history and
-  settings. One profile's pod can't read another's, but for the transcripts you mount in it. A
-  profile's transcripts hold what its sessions saw (the files they read, their commands' output,
+- **Identities are separate:** each has its own home, so its own Claude login, history and
+  settings. One identity's pod can't read another's, but for the transcripts you mount in it. A
+  identity's transcripts hold what its sessions saw (the files they read, their commands' output,
   a token one printed) and whatever its pods wrote there, their Claude login included if one
-  copied it in: mount them only in a pod you'd trust with what that profile's pods could read.
+  copied it in: mount them only in a pod you'd trust with what that identity's pods could read.
 - **The agent is told what it can see:** Claude's system prompt lists the mounts and, with the
   broker, the scope and each entry's level. That's for the agent's benefit, not a security control.
 
 ### Credentials stay on the host (broker)
 
-With the broker (`broker = true` in `profile.toml`, the default), a pod holds no GitHub token and no ssh, signing or Radicle key:
+With the broker (`broker = true` in `identity.toml`, the default), a pod holds no GitHub token and no ssh, signing or Radicle key:
 
 - **GitHub:** `gh` and git's github.com remotes go to the host's broker, which uses the host
-  `gh` login the profile names (`[gh] user`). The token never enters the pod. A profile that names
+  `gh` login the identity names (`[gh] user`). The token never enters the pod. An identity that names
   no account gets no GitHub access through the broker; it never falls back to your active login.
 - **gh-api** (off unless `[gh-api] enabled`): the pod's `api.github.com` resolves to a relay in
   the pod, and the broker ends TLS with a certificate from its own CA, which the pod trusts
@@ -162,7 +162,7 @@ With the broker (`broker = true` in `profile.toml`, the default), a pod holds no
   pod gets a filtering agent that offers only the session's ssh keys. It signs only ssh login
   requests, never arbitrary data, and pods can't add, remove or lock its keys.
 - **Extensions are off unless set up.** Every extension is loaded, but is on for a pod only when
-  its `profile.toml` table sets it up (an account, a key, `[rad] autodetect`), it isn't
+  its `identity.toml` table sets it up (an account, a key, `[rad] autodetect`), it isn't
   `enabled = false`, and the pod's scope has something of its kind. A folder's `rad://` remote
   alone doesn't give a pod Radicle, and keys are unlocked only when the pod's levels (or `allow`)
   use them.
@@ -175,7 +175,7 @@ With the broker (`broker = true` in `profile.toml`, the default), a pod holds no
   (`broker/sessions/<id>.json`), out of the pod's reach, and what the broker writes into the pod's
   directory (ssh `known_hosts`, signers) only informs tools in the pod.
 
-Without the broker, a profile's GitHub token is in the pod's environment (`GH_TOKEN`). An agent
+Without the broker, an identity's GitHub token is in the pod's environment (`GH_TOKEN`). An agent
 can read it and use it for anything the token allows.
 
 ### Every request is checked
@@ -188,7 +188,7 @@ The broker turns each request into actions and targets, and checks them before a
   identity.
 - **The checks:** every target must be in the session's scope, and each action must be allowed
   by the level of the targets it acts on (each target whose kind lists it, or those the
-  extension binds it to), or by the profile's `allow`. A request with no target needs an entry
+  extension binds it to), or by the identity's `allow`. A request with no target needs an entry
   whose level holds the action. When several entries cover a target, an exact name beats a
   pattern, an entry you wrote beats a project entry the pod got without asking, then the
   highest level wins: a narrow entry can lower a pattern's level (`gh:acme/secrets:read` under
@@ -208,7 +208,7 @@ The broker turns each request into actions and targets, and checks them before a
   - Links in titles and bodies are not targets.
 - **git pushes are checked ref by ref.** Branch, default branch, tag, delete and patch are
   separate actions, and so is a force push (an update that isn't a fast-forward).
-- **Signing:** commits and tags are signed only as the profile's git identity, and only in the
+- **Signing:** commits and tags are signed only as the identity's git identity, and only in the
   repositories in scope, unless you approve otherwise. The broker sees the identity in the object
   it signs, but it learns the repository from the pod: a hostile agent can name an in-scope
   repository and use the signed commit elsewhere. Pushing it is still checked against the scope.
@@ -219,7 +219,7 @@ The broker turns each request into actions and targets, and checks them before a
   host key OpenSSH binds to the session (`session-bind@openssh.com`, verified by the real agent),
   matched against your `known_hosts`. Connections go through the broker, which connects only to
   hosts in scope, on their ssh port, or to ones you approve.
-- **A provider answers only the pods it's set up for.** A pod whose profile names no GitHub
+- **A provider answers only the pods it's set up for.** A pod whose identity names no GitHub
   account, or has no `[ssh]`, gets nothing from those providers even if it calls the broker
   directly.
 
@@ -249,8 +249,8 @@ The broker turns each request into actions and targets, and checks them before a
   adding `workflow` lets every pod with `write` on the account's repositories push workflow
   changes, and so reach their Actions secrets.
 - **You can withdraw approvals:** approvals for a session end with the pod, and you can remove a
-  scope entry or grant in the TUI. Approvals for a profile (scope entries with their levels, and
-  actions) are kept in `~/.local/state/apod/broker/grants.json` and apply to that profile's later
+  scope entry or grant in the TUI. Approvals for an identity (scope entries with their levels, and
+  actions) are kept in `~/.local/state/apod/broker/grants.json` and apply to that identity's later
   launches, its actions to its running pods too; `apod broker grants rm` removes one.
 
 ## What apod assumes
@@ -280,7 +280,7 @@ The broker turns each request into actions and targets, and checks them before a
   at `write`, the default, a pod can push branches, open PRs and edit issues in those
   repositories, the project's own included; at `maintain`, merge, push the default branch and tags,
   and delete branches (protect branches on GitHub to stop that); at `gh-project` `write`, edit
-  boards. Give each profile the narrowest levels and scope that fit the job.
+  boards. Give each identity the narrowest levels and scope that fit the job.
 - **The project folder is writable, and you run things from it on the host.** An agent can write
   `.git/hooks`, `.git/config`, `.envrc`, `.claude/settings.json`, `Makefile`s and other files
   that run code when *you* later use the repository on the host. Give pods their own worktrees,
@@ -290,9 +290,9 @@ The broker turns each request into actions and targets, and checks them before a
 - **Remotes a pod adds join later pods' scope.** At launch, the repository the project's `origin`
   remote names, and its forks among the other remotes, join the scope (the `gh` project entry,
   at the default level), and so do its `rad://` remotes with `[rad] autodetect`; a pod can edit
-  them. A pod can put a repository in a later pod's scope, under any profile: one launched in the same folder or, since linked worktrees share their config, in
+  them. A pod can put a repository in a later pod's scope, under any identity: one launched in the same folder or, since linked worktrees share their config, in
   the main checkout or any other worktree of the repository. Check `git remote -v` before
-  launching a more powerful profile there.
+  launching a more powerful identity there.
 - **Work logs are written by pods.** They're the agent's account of its work, not a record (the
   broker's log is), and text in them can try to steer whatever agent later reads them. Review
   them in a pod with the logs mounted read-only, not with an agent on the host.
@@ -301,7 +301,7 @@ The broker turns each request into actions and targets, and checks them before a
   host's localhost services and your LAN or Tailscale hosts directly. The ssh agent still signs
   logins only for hosts in scope.
 - **Credentials that live in the pod's home:**
-  - the profile's Claude login;
+  - the identity's Claude login;
   - its Google login for google-docs-mcp, with the scopes it was granted;
   - claude.ai connectors you enable with `-c`;
   - without the broker, the GitHub token.
@@ -367,11 +367,11 @@ The broker turns each request into actions and targets, and checks them before a
 ## Hardening checklist
 
 - Use the broker rather than tokens. Where you keep a token, make it fine-grained and limited to
-  the repositories and permissions the profile needs.
+  the repositories and permissions the identity needs.
 - On SELinux hosts, run `apod selinux install` so broker and `[ssh-agent]` pods keep SELinux
   labelling.
-- Give each profile the narrowest scope and levels it needs: `read` where a pod only reads, and
-  `maintain` only where it lands work. Grant extra access per session rather than per profile
+- Give each identity the narrowest scope and levels it needs: `read` where a pod only reads, and
+  `maintain` only where it lands work. Grant extra access per session rather than per identity
   when it's a one-off.
 - Give pods their own worktrees, or their own clones where the main checkout must stay out of
   reach, and set `core.hooksPath` on the host for repositories that pods write to.

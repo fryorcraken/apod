@@ -1,23 +1,23 @@
 """Example apod broker extension: the agent sends you a desktop notification on the host.
 
 In the pod: apod-notify [--urgent] TEXT. The broker checks the request (action notify:send or
-notify:urgent; no target, so no scope level holds it: the profile's allow does), then runs
+notify:urgent; no target, so no scope level holds it: the identity's allow does), then runs
 notify-send on the host, titled with the agent session's name.
 
-It's shipped, so it's always loaded; it's active for profiles that turn it on:
+It's shipped, so it's always loaded; it's active for identities that turn it on:
 
-    # ~/.config/apod/profiles/<profile>.toml (or ~/.config/apod/config.toml for every profile;
+    # ~/.config/apod/identities/<identity>.toml (or ~/.config/apod/config.toml for every identity;
     # `apod broker paths` says where they are, in the legacy layout too)
     [notify]
     enabled = true
     # command = ["notify-send", "-a", "apod"]    # the default; called with TITLE TEXT
     # urgent = ["-u", "critical"]                 # added to the command for --urgent
 
-    # and, at the top of profile.toml, to send them without asking:
+    # and, at the top of identity.toml, to send them without asking:
     allow = ["notify:send"]
 
 Without that, each notification waits for your approval like any other request (approve "for
-the profile" once to stop being asked). See EXTENSIONS.md for the API this uses.
+the identity" once to stop being asked). See EXTENSIONS.md for the API this uses.
 """
 import json
 import shutil
@@ -44,14 +44,14 @@ def handle(h, sess, method):
     req = Request("notify", f"notify{' (urgent)' if urgent else ''}: {text[:60]}")
     req.actions = ["notify:urgent" if urgent else "notify:send"]
 
-    # 3. Check it: allowed by the profile's allow, or approved by the user while it waits.
+    # 3. Check it: allowed by the identity's allow, or approved by the user while it waits.
     ok, ev = check(sess, req)
     if not ok:
         return h.send_json({"error": rejected_msg(req, ev)}, 403)
 
     # 4. Act on the host, with a fixed command and no shell: the text is an argument.
     cmd = sess.cfg["notify"]["command"] + (sess.cfg["notify"]["urgent"] if urgent else [])
-    r = subprocess.run([*cmd, sess.title() or f"apod {sess.profile}", text], capture_output=True, text=True,
+    r = subprocess.run([*cmd, sess.title() or f"apod {sess.identity}", text], capture_output=True, text=True,
                        stdin=subprocess.DEVNULL, timeout=30)
     ev["exit"] = r.returncode
     # 5. Say how it went: a failure shows in the TUI (and, if the pod can't fix it, under "Needs you").
@@ -63,13 +63,13 @@ def handle(h, sess, method):
 
 
 class NotifyProvider(Provider):
-    name = "notify"  # the [notify] table in profile.toml, notify:* actions
+    name = "notify"  # the [notify] table in identity.toml, notify:* actions
     description = "desktop notifications on the host (apod-notify)"
     guide = "docs/guides.md#notifications"
     routes = [("POST", "/notify", handle)]
 
     def configure(self, sess, cfg, reg, out):
-        """Called when a pod registers, with profile.toml's [notify] table. Returns whether the
+        """Called when a pod registers, with identity.toml's [notify] table. Returns whether the
         provider is active for this pod."""
         if not cfg.get("enabled"):
             return False

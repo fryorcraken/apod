@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# apod <profile> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]
+# apod <identity> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]
 # Run a coding agent in a podman container as a given GitHub identity.
-# Per profile: a persistent $HOME and a profile.toml (where: broker/paths.py, through apod-broker
+# Per identity: a persistent $HOME and an identity.toml (where: broker/paths.py, through apod-broker
 # paths): git identity, extra mounts, image, environment... and either the broker (no credentials
 # in the pod, the host's apod broker acts for it: gh, GitHub and Radicle remotes, commit signing,
-# ssh) or the podman secret gh-<profile> (GitHub token). In the legacy layout (~/.agent-pod),
-# profiles in the old files are read as before (apod migrate converts them). apod-broker profile
-# reads them all: see broker/profiles.py. A preset (-p, presets/NAME.toml in the config folder) is
-# a kind of job any profile can launch with: pod settings (image, mounts, network, volumes,
+# ssh) or the podman secret gh-<identity> (GitHub token). In the legacy layout (~/.agent-pod),
+# identities in the old files are read as before (apod migrate converts them). apod-broker identity
+# reads them all: see broker/identities.py. A preset (-p, presets/NAME.toml in the config folder) is
+# a kind of job any identity can launch with: pod settings (image, mounts, network, volumes,
 # environment), and a scope for the broker, as --scope gives.
 set -euo pipefail
 
@@ -31,9 +31,9 @@ read_session() {
 }
 
 usage() {
-  echo "usage: apod <profile> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]" >&2
-  echo "       apod new [profile] | migrate [profile|--all] | migrate --layout [profile] | resume [--list|--latest|--claude] [launch options] [dir] | resume --done [dir] | history | ps | vnc [--port [N]] [pod] | profiles | presets | images [list|rebuild [--dry-run]] [--system|--user] [IMAGE...] [-- podman build args...] | token <profile> [--rm] | google-auth <profile>" >&2
-  echo "       apod broker [ui]|log [-f] [-n N]|pending|allow ID [--session|--profile]|deny ID|sessions|roles|grants|scopes [KIND]|keys|restart|stop" >&2
+  echo "usage: apod <identity> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]" >&2
+  echo "       apod new [identity] | migrate [identity|--all] | migrate --layout [identity] | resume [--list|--latest|--claude] [launch options] [dir] | resume --done [dir] | history | ps | vnc [--port [N]] [pod] | identities | presets | images [list|rebuild [--dry-run]] [--system|--user] [IMAGE...] [-- podman build args...] | token <identity> [--rm] | google-auth <identity>" >&2
+  echo "       apod broker [ui]|log [-f] [-n N]|pending|allow ID [--session|--identity]|deny ID|sessions|roles|grants|scopes [KIND]|keys|restart|stop" >&2
   echo "       apod selinux [install|remove|status]" >&2
   exit 2
 }
@@ -49,9 +49,9 @@ declare -A connector_servers=(
   [claudedocs]="Claude_Docs"
 )
 # Local MCP servers for -c, run in the pod from a read-only mount of their checkout.
-# google-docs-mcp: OAuth client from the profile's google-credentials.json if present (mounted over
-# the checkout's credentials.json in the pod), else the checkout's; Google login per profile
-# (apod google-auth <profile>), limited to these scopes for both sign-in and use.
+# google-docs-mcp: OAuth client from the identity's google-credentials.json if present (mounted over
+# the checkout's credentials.json in the pod), else the checkout's; Google login per identity
+# (apod google-auth <identity>), limited to these scopes for both sign-in and use.
 local_mcps=(google-docs-mcp)
 gdocs_mcp=${APOD_GDOCS_MCP:-$HOME/src/fryorcraken/google-docs-mcp}
 gdocs_scopes=${APOD_GDOCS_SCOPES:-docs,sheets,slides,drive}
@@ -66,15 +66,15 @@ pane_id() {
 }
 # This checkout: the broker (apod-broker, broker/) lives next to apod.
 apoddir=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
-# apod reads profiles with Python's tomllib: Python 3.11 or newer.
+# apod reads identities with Python's tomllib: Python 3.11 or newer.
 need_python() {
   python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null || {
-    echo "apod: Python 3.11 or newer is required to read profiles (python3 here: $(python3 --version 2>&1 || echo missing))" >&2
+    echo "apod: Python 3.11 or newer is required to read identities (python3 here: $(python3 --version 2>&1 || echo missing))" >&2
     exit 2
   }
 }
 # Where apod's files are (broker/paths.py: the new layout, or the legacy ~/.agent-pod), as JSON:
-# load_paths [--profile NAME [--pid PID]] sets $paths, P runs a jq filter on it. The first call
+# load_paths [--identity NAME [--pid PID]] sets $paths, P runs a jq filter on it. The first call
 # in a run says when the legacy layout is in use.
 paths=
 load_paths() {
@@ -88,15 +88,15 @@ P() { jq -r "$@" <<< "$paths"; }
 # For shell completion.
 if [ "${1:-}" = --list-roles ]; then python3 "$apoddir/apod-broker" roles --plain 2>/dev/null | cut -f1; exit 0; fi
 if [ "${1:-}" = --list-scopes ]; then python3 "$apoddir/apod-broker" scopes --plain 2>/dev/null; exit 0; fi
-if [ "${1:-}" = --list-profiles ]; then python3 "$apoddir/apod-broker" paths --json 2>/dev/null | jq -r '.all_profiles | keys[]'; exit 0; fi
+if [ "${1:-}" = --list-identities ]; then python3 "$apoddir/apod-broker" paths --json 2>/dev/null | jq -r '.all_identities | keys[]'; exit 0; fi
 if [ "${1:-}" = --list-presets ]; then python3 "$apoddir/apod-broker" paths --json 2>/dev/null | jq -r '.all_presets | keys[]'; exit 0; fi
 if [ "${1:-}" = --list-buildable ]; then
   load_paths; { echo apod; for f in "$(P .images)"/Containerfile.*; do [ -f "$f" ] && echo "${f##*/Containerfile.}"; done; } 2>/dev/null; exit 0
 fi
 if [ "${1:-}" = --list-connectors ]; then printf '%s\n' "${!connector_servers[@]}" "${local_mcps[@]}" | sort; exit 0; fi
 
-# Subcommands: manage a profile's GitHub token (podman secret gh-<profile>) and Google login,
-# list profiles.
+# Subcommands: manage an identity's GitHub token (podman secret gh-<identity>) and Google login,
+# list identities.
 case ${1:-} in
   broker|gh)
     # The broker: approvals, log, sessions, keys (see apod-broker).
@@ -134,27 +134,27 @@ case ${1:-} in
     esac
     exit ;;
   migrate)
-    # Old profile files (env, mounts, broker.toml...) to one profile.toml; the old files move to .old/.
+    # Old identity files (env, mounts, broker.toml...) to one identity.toml; the old files move to .old/.
     # --layout: the legacy layout (~/.agent-pod) to the new one (broker/migrate_layout.py).
     need_python
     shift; exec python3 "$apoddir/apod-broker" migrate "$@" ;;
   google-auth)
-    [ $# -ge 2 ] || { echo "usage: apod google-auth <profile>" >&2; exit 2; }
-    load_paths --profile "$2"
-    [ "$(P .profile.exists)" = true ] || { echo "apod: no profile $2" >&2; exit 2; }
-    phome=$(P .profile.home); gcred=$(P .profile.google_credentials)
+    [ $# -ge 2 ] || { echo "usage: apod google-auth <identity>" >&2; exit 2; }
+    load_paths --identity "$2"
+    [ "$(P .identity.exists)" = true ] || { echo "apod: no identity $2" >&2; exit 2; }
+    phome=$(P .identity.home); gcred=$(P .identity.google_credentials)
     mkdir -p "$phome/.config"
     client=()
     if [ -f "$gcred" ]; then
       client=(GOOGLE_CLIENT_ID="$(jq -r '(.installed // .web).client_id' "$gcred")"
               GOOGLE_CLIENT_SECRET="$(jq -r '(.installed // .web).client_secret' "$gcred")")
     fi
-    echo "apod: Google sign-in for profile $2 (scopes: $gdocs_scopes), saved under $phome/.config/google-docs-mcp/" >&2
+    echo "apod: Google sign-in for identity $2 (scopes: $gdocs_scopes), saved under $phome/.config/google-docs-mcp/" >&2
     exec env -u GOOGLE_CLIENT_ID -u GOOGLE_CLIENT_SECRET -u GOOGLE_MCP_PROFILE "${client[@]}" \
       XDG_CONFIG_HOME="$phome/.config" GOOGLE_MCP_SCOPES="$gdocs_scopes" \
       node "$gdocs_mcp/dist/index.js" auth ;;
   token)
-    [ $# -ge 2 ] || { echo "usage: apod token <profile> [--rm]" >&2; exit 2; }
+    [ $# -ge 2 ] || { echo "usage: apod token <identity> [--rm]" >&2; exit 2; }
     if [ "${3:-}" = --rm ]; then
       podman secret rm "gh-$2" >/dev/null && echo "apod: removed token for $2"
       exit
@@ -168,15 +168,15 @@ case ${1:-} in
     echo "apod: the broker is recommended instead of tokens: no credentials in the pod, and you approve what's out of scope (see README, Broker)" >&2
     exit ;;
   history)
-    # Folders and profiles launched, most recent first (from history.jsonl, one line per launch).
+    # Folders and identities launched, most recent first (from history.jsonl, one line per launch).
     load_paths; hist=$(P .history)
     [ -f "$hist" ] || { echo "apod: no launches recorded yet" >&2; exit 0; }
-    jq -rs 'group_by([.project, .profile]) | map(max_by(.ts) + {n: length}) | sort_by(.ts) | reverse | .[]
-      | [(.ts | strflocaltime("%Y-%m-%d %H:%M")), .profile, "\(.n)x", .project] | @tsv' "$hist" | column -t -s $'\t'
+    jq -rs 'group_by([.project, .identity]) | map(max_by(.ts) + {n: length}) | sort_by(.ts) | reverse | .[]
+      | [(.ts | strflocaltime("%Y-%m-%d %H:%M")), .identity, "\(.n)x", .project] | @tsv' "$hist" | column -t -s $'\t'
     exit ;;
   ps)
-    # The profile column says the presets too, as the launch did: "work -p logos".
-    podman ps --filter label=apod.profile --format json | jq -r '.[] | [.Labels["apod.profile"]
+    # The identity column says the presets too, as the launch did: "work -p logos".
+    podman ps --filter label=apod.identity --format json | jq -r '.[] | [.Labels["apod.identity"]
         + (.Labels["apod.preset"] // "" | if . == "" then "" else " -p \(.)" end),
       (.Labels["apod.session"] // "" | .[:8]), .Status, .Labels["apod.project"]] | @tsv' | column -t -s $'\t'
     exit ;;
@@ -309,10 +309,10 @@ case ${1:-} in
     exit ;;
   resume)
     # Resume a stopped session started in a folder (a Claude or opencode one launched by apod,
-    # with a saved conversation), with the same agent, profile and options. In a herdr pane that
+    # with a saved conversation), with the same agent, identity and options. In a herdr pane that
     # launched one of them, resume that one; if there's only one, that one; otherwise list them,
     # the last changed first, and ask. --list always asks, --latest takes the first, --claude
-    # opens Claude's own picker for the latest Claude launch's profile. --done marks sessions done:
+    # opens Claude's own picker for the latest Claude launch's identity. --done marks sessions done:
     # not offered again until launched again (their transcripts stay).
     # Launch options (all but -a: the session keeps its agent) go after the recorded ones (see merge).
     # The relaunch records them, so the next resume keeps them.
@@ -338,7 +338,7 @@ case ${1:-} in
     # resume: the same --scope, a mount of the same path (the given mode wins), the --role, -i or
     # --gh-user replaced. --no-broker given leaves out the recorded --role, --scope and --gh-user,
     # and one of those given leaves out a recorded --no-broker. -c adds to the session's
-    # connectors: if it was launched without -c, to the profile's [pod] connectors, which a -c
+    # connectors: if it was launched without -c, to the identity's [pod] connectors, which a -c
     # alone would replace.
     merge() {
       local i o v msg nobroker='' broker='' conn='' hadc='' pgiven='' pold=''
@@ -391,7 +391,7 @@ case ${1:-} in
         echo "apod: -p replaces the session's recorded preset(s) $pold, so the given preset(s) alone apply, as in a fresh launch" >&2
       fi
       if [ -n "$conn" ] && [ -z "$hadc" ]; then
-        v=$(python3 "$apoddir/apod-broker" profile --profile "${opts[0]}" --quiet < /dev/null 2>/dev/null \
+        v=$(python3 "$apoddir/apod-broker" identity --identity "${opts[0]}" --quiet < /dev/null 2>/dev/null \
           | jq -r '.pod.connectors | join(",")') || v=
         [ -z "$v" ] || ropts+=(-c "$v")
       fi
@@ -426,7 +426,7 @@ case ${1:-} in
       running+=$sid$'\n'
     done < <(podman ps --filter label=apod.session --format json |
       jq -r '.[].Labels | [.["apod.session"] // "", .["apod.worklog"] // ""] | @tsv')
-    # An opencode session, from opencode's database in the profile's home: prints "<last change,
+    # An opencode session, from opencode's database in the identity's home: prints "<last change,
     # seconds>\t<last change, MM-DD HH:MM>\t<its title, else its first prompt>" if it has a conversation; exits 1 if it has
     # none, 3 if the database can't be read.
     oc_session() {
@@ -475,7 +475,7 @@ EOF
     sids=(); lines=(); labels=(); panes=(); profs=(); changed=(); latest= lprof= why=
     declare -A seen=() homes=() unread=()
     skip() { [ -z "$first" ] || why=$1; }  # for the latest launch, why it isn't listed
-    while IFS=$'\t' read -r p h; do homes[$p]=$h; done < <(P '.all_profiles | to_entries[] | [.key, .value.home] | @tsv')
+    while IFS=$'\t' read -r p h; do homes[$p]=$h; done < <(P '.all_identities | to_entries[] | [.key, .value.home] | @tsv')
     for line in ${launches[@]+"${launches[@]}"}; do
       mapfile -t opts < <(jq -r '.opts[]' <<< "$line")
       agent=$(jq -r '.agent // "claude"' <<< "$line")
@@ -483,7 +483,7 @@ EOF
       first=
       if [ -z "$latest" ]; then
         first=1; lprof=${opts[0]:-}
-        latest="$agent, $(jq -r '.ts | strflocaltime("%m-%d %H:%M")' <<< "$line"), profile $lprof"
+        latest="$agent, $(jq -r '.ts | strflocaltime("%m-%d %H:%M")' <<< "$line"), identity $lprof"
       fi
       if [ -z "$sid" ]; then skip "it recorded no session"; continue; fi
       [ -z "${seen[$sid]+x}" ] || continue
@@ -493,7 +493,7 @@ EOF
         skip "it was marked done"; continue
       fi
       home=; [ -z "${opts[0]:-}" ] || home=${homes[${opts[0]}]:-}
-      if [ -z "$home" ]; then skip "its profile is gone"; continue; fi
+      if [ -z "$home" ]; then skip "its identity is gone"; continue; fi
       case $agent in
         claude)
           tr=$(compgen -G "$home/.claude/projects/*/$sid.jsonl" | head -n1 || true)
@@ -578,8 +578,8 @@ EOF
     fi
     if [ -z "$n" ]; then
       for i in "${!labels[@]}"; do printf '%2d) %s\n' "$((i + 1))" "${labels[$i]}" >&2; done
-      # The default is said with its profile when it isn't the latest launch's.
-      dflt=1; [ "${profs[0]}" = "$lprof" ] || dflt="1, profile ${profs[0]}"
+      # The default is said with its identity when it isn't the latest launch's.
+      dflt=1; [ "${profs[0]}" = "$lprof" ] || dflt="1, identity ${profs[0]}"
       read -rp "Resume which? [$dflt] " n < /dev/tty; n=${n:-1}
       # No leading 0: bash reads 08 as octal, and $((n - 1)) would fail.
       [[ $n =~ ^[1-9][0-9]*$ ]] && [ "$n" -le ${#sids[@]} ] || { echo "apod: no such choice" >&2; exit 2; }
@@ -595,8 +595,8 @@ EOF
       *)        exec "$0" "${ropts[@]}" "$dir" -- --resume "$sid" ;;
     esac ;;
   new)
-    # A wizard for a new profile: the GitHub account, git identity, signing, ssh, Radicle,
-    # notifications, role, scope, mounts and image. It shows the profile.toml it would write, and
+    # A wizard for a new identity: the GitHub account, git identity, signing, ssh, Radicle,
+    # notifications, role, scope, mounts and image. It shows the identity.toml it would write, and
     # writes nothing until you say yes.
     need_python
     cb=; cdim=; cy=; cr=
@@ -628,9 +628,9 @@ EOF
         ask mp "$3"; mp=${mp/#\~/$HOME}
         if [ -z "$mp" ]; then printf -v "$1" '%s' ""; return; fi
         if [ ! -e "$mp" ]; then warn "No such path: $mp"; continue; fi
-        mp=$(realpath -m "$mp")  # absolute: profile.toml is read from other folders
+        mp=$(realpath -m "$mp")  # absolute: identity.toml is read from other folders
         # The loader's mount guard: apod's own files can't be mounted (exit 2: refused; else it broke).
-        rc=0; err=$(python3 "$apoddir/apod-broker" profile --"$2" "$mp" --quiet 2>&1 >/dev/null) || rc=$?
+        rc=0; err=$(python3 "$apoddir/apod-broker" identity --"$2" "$mp" --quiet 2>&1 >/dev/null) || rc=$?
         if [ "$rc" = 0 ]; then printf -v "$1" '%s' "$mp"; return; fi
         [ "$rc" = 2 ] || { echo "apod: couldn't check the mount: $err" >&2; exit 2; }
         warn "${err#apod: }"
@@ -647,39 +647,39 @@ EOF
 
     name=${2:-}
     while :; do
-      [ -n "$name" ] || ask name "Profile name:"
-      # The names a profile can't have, and where it would be: paths.py.
+      [ -n "$name" ] || ask name "Identity name:"
+      # The names an identity can't have, and where it would be: paths.py.
       if ! err=$(python3 "$apoddir/apod-broker" paths --check-name "$name" 2>&1); then warn "${err#apod: }"
       else
-        load_paths --profile "$name"
-        if [ "$(P .profile.exists)" = true ]; then
-          warn "$(P '.profile.dir // .profile.file') already exists: edit it instead (docs/reference.md#profiletoml)."; [ -z "${2:-}" ] || exit 2
+        load_paths --identity "$name"
+        if [ "$(P .identity.exists)" = true ]; then
+          warn "$(P '.identity.dir // .identity.file') already exists: edit it instead (docs/reference.md#identitytoml)."; [ -z "${2:-}" ] || exit 2
         else break; fi
       fi
       name=
     done
-    pfile=$(P .profile.file); phome=$(P .profile.home)
+    pfile=$(P .identity.file); phome=$(P .identity.home)
 
     section "Role"
     note "What the agent may do without asking; anything else waits for your approval. The steps"
-    note "below offer to add what it lacks for what you set up, for this profile only (allow = [...])."
+    note "below offer to add what it lacks for what you set up, for this identity only (allow = [...])."
     declare -A roleallow=(); roles=()
     while IFS=$'\t' read -r r desc acts; do
       roles+=("$r"); roleallow[$r]=$acts; printf '  %s%-12s%s %s\n' "$cb" "$r" "$cr" "$desc" >&2
     done < <(python3 "$apoddir/apod-broker" roles --plain 2>/dev/null)
     role=""
     while :; do ask role "Role:" dev; [[ " ${roles[*]} " == *" $role "* ]] && break; warn "No role $role."; done
-    extra=()  # the profile's additions to the role
-    role_has() {  # role_has ACTION: the role, or what this profile adds, allows it
+    extra=()  # the identity's additions to the role
+    role_has() {  # role_has ACTION: the role, or what this identity adds, allows it
       local p pats; IFS=, read -ra pats <<< "${roleallow[$role]:-}"
       # shellcheck disable=SC2053 # the role's entries are patterns
       for p in "${pats[@]}" "${extra[@]}"; do [[ $1 == $p ]] && return 0; done
       return 1
     }
-    offer() {  # offer WHAT ACTION...: when the role lacks the first action, add them for this profile?
+    offer() {  # offer WHAT ACTION...: when the role lacks the first action, add them for this identity?
       local what=$1; shift
       role_has "$1" && return 0
-      if confirm "Role $role doesn't $what without asking. Allow it for this profile ($*)?" y; then extra+=("$@")
+      if confirm "Role $role doesn't $what without asking. Allow it for this identity ($*)?" y; then extra+=("$@")
       else note "Then each one waits for your approval."; fi
     }
 
@@ -702,7 +702,7 @@ EOF
     hname=$(git config --global user.name || true); hemail=$(git config --global user.email || true)
     gname=""; gemail=""
     if [ -n "$hemail" ]; then note "Commits are by your host's git identity, $hname <$hemail>, unless you choose another."
-    else note "Your host's git config has no user.email: the profile needs an identity of its own."; fi
+    else note "Your host's git config has no user.email: the identity needs an identity of its own."; fi
     bot=
     if [ -n "$ghuser" ] && command -v gh >/dev/null; then
       id=$(gh api "users/$ghuser" --jq .id 2>/dev/null || true)
@@ -792,11 +792,11 @@ EOF
       warn "No spaces."
     done
 
-    # profile.toml: the top-level keys first (a key after a [table] line belongs to that table).
+    # identity.toml: the top-level keys first (a key after a [table] line belongs to that table).
     toml=
     if [ -n "$broker" ]; then
       toml+="role = $(tq "$role")"$'\n'
-      [ ${#extra[@]} -eq 0 ] || toml+="allow = $(tlist "${extra[@]}")   # on top of the role, for this profile"$'\n'
+      [ ${#extra[@]} -eq 0 ] || toml+="allow = $(tlist "${extra[@]}")   # on top of the role, for this identity"$'\n'
       for h in "${hosts[@]}"; do scope+=("ssh:$h"); done  # the ssh hosts are scope entries too
       [ ${#scope[@]} -eq 0 ] || toml+="scope = $(tlist "${scope[@]}")"$'\n'
     else
@@ -822,7 +822,7 @@ EOF
       [ -z "$clip" ] || toml+=$'\n[clipboard]\nenabled = true\n'
     fi
 
-    section "The profile"
+    section "The identity"
     note "$phome/    the pod's home (Claude's login, settings, history)"
     note "$pfile:"; printf '%s' "$toml" | sed 's/^/    /' >&2
     [ -z "$newsign" ] || note "and a new signing key, $(tilde "$signkey") (ssh-keygen asks for its passphrase)"
@@ -835,7 +835,7 @@ EOF
     fi
     mkdir -p "$phome" "$(dirname "$pfile")"
     printf '%s' "$toml" > "$pfile"
-    section "Created $(P '.profile.dir // .profile.file'). Next:"
+    section "Created $(P '.identity.dir // .identity.file'). Next:"
     [ -z "$ghnew" ] || echo "  gh auth login --hostname github.com   # as $ghuser; then gh auth switch back to yours" >&2
     if [ -n "$signkey" ] && [ -n "$ghuser" ]; then
       echo "  # Verified signatures on GitHub: add $(tilde "$signkey").pub as a signing key of the committing account" >&2
@@ -844,17 +844,17 @@ EOF
     echo "  cd ~/src/some-repo && apod $name" >&2
     [ -z "$broker" ] || echo "  apod broker                            # in another terminal: approve what the scope's levels don't allow" >&2
     exit ;;
-  profiles)
-    # token: the GitHub token the profile launches with (its own podman secret gh-<profile>, or
-    # another profile's through [token] profile); "unused" when the broker replaces it.
+  identities)
+    # token: the GitHub token the identity launches with (its own podman secret gh-<identity>, or
+    # another identity's through [token] identity); "unused" when the broker replaces it.
     load_paths; used=()
     while IFS=$'\t' read -r p phome; do
       t=-; g=no; b=-
-      # (stdin: the list of profiles; nothing in the loop may read it)
-      if ! pj=$(python3 "$apoddir/apod-broker" profile --profile "$p" --quiet 2>&1 < /dev/null); then
+      # (stdin: the list of identities; nothing in the loop may read it)
+      if ! pj=$(python3 "$apoddir/apod-broker" identity --identity "$p" --quiet 2>&1 < /dev/null); then
         printf '%-24s %s\n' "$p" "invalid: ${pj#apod: }"; continue
       fi
-      src=$(jq -r --arg p "$p" '.token.profile // $p' <<< "$pj")
+      src=$(jq -r --arg p "$p" '.token.identity // $p' <<< "$pj")
       if podman secret exists "gh-$src" < /dev/null; then t=$([ "$src" = "$p" ] && echo set || echo "gh-$src"); fi
       [ -f "$phome/.config/google-docs-mcp/token.json" ] && g=yes
       if [ "$(jq -r .broker <<< "$pj")" = true ]; then
@@ -862,31 +862,31 @@ EOF
         [ "$t" = - ] || t="unused"
       elif [ "$t" != - ]; then used+=("gh-$src"); fi
       printf '%-24s token: %-12s google: %-4s broker: %s\n' "$p" "$t" "$g" "$b"
-    done < <(P '.all_profiles[] | [.name, .home] | @tsv')
+    done < <(P '.all_identities[] | [.name, .home] | @tsv')
     unused=()
     while read -r sec; do
       [[ " ${used[*]} " == *" $sec "* ]] || unused+=("$sec")
     done < <(podman secret ls --format '{{.Name}}' 2>/dev/null | grep '^gh-' | sort)
     if [ ${#unused[@]} -gt 0 ]; then
-      echo "GitHub tokens no profile launches with: ${unused[*]} (remove: apod token PROFILE --rm, or podman secret rm NAME)"
+      echo "GitHub tokens no identity launches with: ${unused[*]} (remove: apod token IDENTITY --rm, or podman secret rm NAME)"
     fi
     exit ;;
 esac
 
 [ $# -ge 1 ] || usage
-profile=$1; shift
+identity=$1; shift
 agent=claude
 image=
 proj=
 climounts=()  # "mode path" entries from --ro/--rw, for this run only
 connectors=() # claude.ai connector groups enabled for this run (-c)
-role=      # broker role for this run (--role: its default levels), else the profile's
+role=      # broker role for this run (--role: its default levels), else the identity's
 nobroker=  # --no-broker: no broker for this run, even with a broker.toml
 ghuser=    # --gh-user: the host gh account the broker acts as for this run, over [gh] user
 scopes=()     # extra broker scope for this run (--scope)
 sname=        # -n/--name: session name (claude --name; opencode: a session with this title)
-presets=()    # presets for this run (-p), merged (a collision is an error, but for the image: the last wins) over the profile's [pod] and scope
-recopts=("$profile")  # profile and options of this launch, for the history and apod resume
+presets=()    # presets for this run (-p), merged (a collision is an error, but for the image: the last wins) over the identity's [pod] and scope
+recopts=("$identity")  # identity and options of this launch, for the history and apod resume
 while [ $# -gt 0 ]; do
   case $1 in
     -a)         [ $# -ge 2 ] || usage; agent=$2; recopts+=("$1" "$2"); shift 2 ;;
@@ -909,29 +909,29 @@ while [ $# -gt 0 ]; do
 done
 proj=$(realpath "${proj:-$PWD}")
 
-# Where the profile is (a name apod can't take is refused there), its home, its work log...
-load_paths --profile "$profile" --pid $$
-phome=$(P .profile.home)
-if [ "$(P .profile.exists)" != true ]; then
-  known=$(P '.all_profiles | keys | join(" ")') lr=$(P .legacy_root)
-  if [ "$(P .legacy)" = false ] && [ -d "$lr/$profile" ]; then  # (legacy) left beside the new layout
-    echo "apod: no profile named $profile${known:+ (profiles: $known)}; $lr/$profile is a profile of the legacy layout, which isn't used once one of the new layout's folders is there (apod broker paths): apod migrate --layout $profile moves it" >&2
+# Where the identity is (a name apod can't take is refused there), its home, its work log...
+load_paths --identity "$identity" --pid $$
+phome=$(P .identity.home)
+if [ "$(P .identity.exists)" != true ]; then
+  known=$(P '.all_identities | keys | join(" ")') lr=$(P .legacy_root)
+  if [ "$(P .legacy)" = false ] && [ -d "$lr/$identity" ]; then  # (legacy) left beside the new layout
+    echo "apod: no identity named $identity${known:+ (identities: $known)}; $lr/$identity is an identity of the legacy layout, which isn't used once one of the new layout's folders is there (apod broker paths): apod migrate --layout $identity moves it" >&2
     exit 2
   fi
-  echo "apod: no profile named $profile${known:+ (profiles: $known)}; to create it, see README, Quick start" >&2
+  echo "apod: no identity named $identity${known:+ (identities: $known)}; to create it, see README, Quick start" >&2
   exit 2
 fi
-# The profile's settings, from its profile.toml (or its old files), checked, with the presets'
-# over its own (-p): JSON from apod-broker profile. pget runs a jq filter on it; plist one
+# The identity's settings, from its identity.toml (or its old files), checked, with the presets'
+# over its own (-p): JSON from apod-broker identity. pget runs a jq filter on it; plist one
 # that prints NUL-terminated records.
-ldargs=(--profile "$profile" --project "$proj" --quiet)  # --ro/--rw: refused if they'd expose apod's own files
+ldargs=(--identity "$identity" --project "$proj" --quiet)  # --ro/--rw: refused if they'd expose apod's own files
 for e in "${climounts[@]}"; do ldargs+=(--"${e%% *}" "${e#* }"); done
 for e in "${presets[@]}"; do ldargs+=(--preset "$e"); done
-pjson=$(python3 "$apoddir/apod-broker" profile "${ldargs[@]}") || exit 2
+pjson=$(python3 "$apoddir/apod-broker" identity "${ldargs[@]}") || exit 2
 pget() { jq -r "$@" <<< "$pjson"; }
 plist() { jq -j "$1" <<< "$pjson"; }
-# Image: -i, else the preset's that sets one (two that differ: the last listed wins, with a warning), else the profile's [pod] image, else $APOD_IMAGE,
-# else apod. The loader has applied the presets: .pod is the profile's with theirs over it.
+# Image: -i, else the preset's that sets one (two that differ: the last listed wins, with a warning), else the identity's [pod] image, else $APOD_IMAGE,
+# else apod. The loader has applied the presets: .pod is the identity's with theirs over it.
 [ -n "$image" ] || image=$(pget '.pod.image // empty')
 image=${image:-${APOD_IMAGE:-apod}}
 # Network: podman's default (pasta) unless [pod] network says otherwise, e.g. "host" to share the
@@ -944,10 +944,10 @@ while IFS=$'\t' read -r vname vpath; do
   volumes+=(-v "$vname:$vpath"); volpaths+=("$vpath")
 done < <(pget '.pod.volumes | to_entries[] | [.key, .value] | @tsv')
 
-# Broker: when the profile uses it (broker = true, the default of a profile.toml; an old profile
+# Broker: when the identity uses it (broker = true, the default of an identity.toml; an old identity
 # with a broker.toml), or --role, --scope or --gh-user is given, or a preset sets a scope;
-# --no-broker turns it off. The presets' scope adds to the profile's, as --scope does: the broker
-# reads the profile's file, not the presets, so theirs go to it with the launch's (--scope-in,
+# --no-broker turns it off. The presets' scope adds to the identity's, as --scope does: the broker
+# reads the identity's file, not the presets, so theirs go to it with the launch's (--scope-in,
 # which names the preset's file).
 usebroker=
 [ "$role" = none ] && { role=; nobroker=1; }  # the old way to say --no-broker
@@ -961,35 +961,35 @@ if [ -n "$nobroker" ]; then
 else
   if [ -n "$role" ] || [ ${#scopes[@]} -gt 0 ] || [ ${#pscopes[@]} -gt 0 ] || [ -n "$ghuser" ] || [ "$(pget .broker)" = true ]; then usebroker=1; fi
 fi
-# What the loader says (old profile files, a profile.toml beside them). With the broker, its
+# What the loader says (old identity files, an identity.toml beside them). With the broker, its
 # session says it with its own warnings; here without.
 if [ -z "$usebroker" ]; then
   while IFS= read -r w; do echo "apod: $w" >&2; done < <(pget '.warnings[]')
 fi
 ghsecret=()
 if [ -z "$usebroker" ]; then
-  # GitHub token: the podman secret gh-<profile>, or another profile's if [token] profile names one.
+  # GitHub token: the podman secret gh-<identity>, or another identity's if [token] identity names one.
   # shellcheck disable=SC2016 # $p is jq's (--arg p)
-  ghprofile=$(pget --arg p "$profile" '.token.profile // $p')
-  ghsecret=(--secret "gh-$ghprofile,type=env,target=GH_TOKEN")
-  if ! podman secret exists "gh-$ghprofile"; then
-    echo "apod: profile $ghprofile has no GitHub token, so gh and HTTPS pushes are unauthenticated. Use the broker (profile.toml, or --role dev) or add a token: apod token $ghprofile" >&2
+  ghidentity=$(pget --arg p "$identity" '.token.identity // $p')
+  ghsecret=(--secret "gh-$ghidentity,type=env,target=GH_TOKEN")
+  if ! podman secret exists "gh-$ghidentity"; then
+    echo "apod: identity $ghidentity has no GitHub token, so gh and HTTPS pushes are unauthenticated. Use the broker (identity.toml, or --role dev) or add a token: apod token $ghidentity" >&2
     ghsecret=()
   else
-    echo "apod: profile $profile uses a GitHub token; the broker is recommended instead (broker = true in its profile.toml, see README)" >&2
+    echo "apod: identity $identity uses a GitHub token; the broker is recommended instead (broker = true in its identity.toml, see README)" >&2
   fi
 fi
 mkdir -p "$phome/.claude"
 # SSH: [ssh-agent] key names a private key (ideally passphrase-protected, kept outside the
-# profile's home). It's served for this run by a dedicated ssh-agent on the host; the pod gets the
+# identity's home). It's served for this run by a dedicated ssh-agent on the host; the pod gets the
 # agent socket, never the key file.
 sshkey=$(pget '.ssh_agent.key // empty')
-[ -z "$sshkey" ] || [ -f "$sshkey" ] || { echo "apod: the ssh-agent key of profile $profile is a missing file: $sshkey" >&2; exit 2; }
+[ -z "$sshkey" ] || [ -f "$sshkey" ] || { echo "apod: the ssh-agent key of identity $identity is a missing file: $sshkey" >&2; exit 2; }
 
 case $agent in
   claude)   cmd=(claude --permission-mode bypassPermissions) ;;
   # --auto: no permission prompts (as bypassPermissions for Claude). --standalone: a private
-  # server, not opencode's background service, which pods sharing a profile home would share.
+  # server, not opencode's background service, which pods sharing an identity home would share.
   opencode) cmd=(opencode --auto --standalone) ;;
   bash)     cmd=(bash -l) ;;
   *) usage ;;
@@ -1028,7 +1028,7 @@ if [ -n "$sname" ]; then
 fi
 
 # claude.ai connectors come with the Claude account, not the pod: off unless enabled with -c or
-# the profile's [pod] connectors. -c replaces the profile's groups for the run; "none" turns off
+# the identity's [pod] connectors. -c replaces the identity's groups for the run; "none" turns off
 # the groups before it: "-c none" all of them, and "-c gdoc -c none -c todoist" leaves todoist
 # (apod resume adds a -c to the session's).
 if [ ${#connectors[@]} -eq 0 ]; then
@@ -1094,9 +1094,9 @@ esac
 if [[ " ${clocal[*]} " == *" google-docs-mcp "* ]]; then
   [ -f "$gdocs_mcp/dist/index.js" ] || { echo "apod: google-docs-mcp isn't built: $gdocs_mcp/dist/index.js is missing" >&2; exit 2; }
   [ -f "$phome/.config/google-docs-mcp/token.json" ] || {
-    echo "apod: profile $profile isn't signed in to Google. Run: apod google-auth $profile" >&2; exit 2; }
+    echo "apod: identity $identity isn't signed in to Google. Run: apod google-auth $identity" >&2; exit 2; }
   climounts+=("ro $gdocs_mcp")
-  gcred=$(P .profile.google_credentials)
+  gcred=$(P .identity.google_credentials)
   [ -f "$gcred" ] && filemounts+=(-v "$gcred:$gdocs_mcp/credentials.json:ro,z")
   cmd+=(--mcp-config "$(jq -cn --arg js "$gdocs_mcp/dist/index.js" --arg scopes "$gdocs_scopes" \
     '{mcpServers: {"google-docs-mcp": {command: "node", args: [$js],
@@ -1173,7 +1173,7 @@ if ! { mkdir -p "$wdir" && touch "$wdir/worklog.md"; }; then
   echo "apod: couldn't create the work log in $(P .worklog)" >&2; exit 2
 fi
 
-# Extra mounts: the profile's [pod] ro and rw, then --ro/--rw, which override the profile's mode
+# Extra mounts: the identity's [pod] ro and rw, then --ro/--rw, which override the identity's mode
 # for the same path. Each path is mounted once.
 declare -A mmode=(); morder=()
 want_mount() {  # <ro|rw> <path>; fails if the path doesn't exist
@@ -1298,11 +1298,11 @@ fi
 # Share global agent instructions and skills read-only.
 [ -f "$HOME/.claude/CLAUDE.md" ] && mounts+=(-v "$HOME/.claude/CLAUDE.md:/home/agent/.claude/CLAUDE.md:ro,z")
 [ -d "$HOME/.claude/skills" ] && mounts+=(-v "$HOME/.claude/skills:/home/agent/.claude/skills:ro,z")
-# Claude's registry of running sessions is one file per process id, and pods of a profile share a
+# Claude's registry of running sessions is one file per process id, and pods of an identity share a
 # home and the same low pids: each pod keeps its own, so /rename and the like don't hit another's.
 [ "$agent" = claude ] && mounts+=(--tmpfs "/home/agent/.claude/sessions:rw,mode=1777,size=1m")
 
-# Broker session: the broker reads the profile (profile.toml), and the project's remotes
+# Broker session: the broker reads the identity (identity.toml), and the project's remotes
 # (GitHub and Radicle remotes join the scope), and answers with what the pod needs: mounts,
 # environment, git config, keys to load into its agent, and a note for the agent.
 bsid=; binfo=; bproviders=; agentpid=
@@ -1319,10 +1319,10 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 if [ -n "$usebroker" ]; then
-  # The broker reads the profile from where this run found it (the broker may run with another
+  # The broker reads the identity from where this run found it (the broker may run with another
   # environment).
-  regargs=(--id "$(uuidgen | tr -d - | cut -c1-12)" --profile "$profile" --project "$proj")
-  if [ "$(P .profile.dir)" != null ]; then regargs+=(--profile-dir "$(P .profile.dir)"); else regargs+=(--profile-file "$(P .profile.file)"); fi
+  regargs=(--id "$(uuidgen | tr -d - | cut -c1-12)" --identity "$identity" --project "$proj")
+  if [ "$(P .identity.dir)" != null ]; then regargs+=(--identity-dir "$(P .identity.dir)"); else regargs+=(--identity-file "$(P .identity.file)"); fi
   [ -z "$role" ] || regargs+=(--role "$role")
   [ -z "$ghuser" ] || regargs+=(--gh-user "$ghuser")
   [ -z "$network" ] || regargs+=(--network "$network")
@@ -1374,9 +1374,9 @@ if [ -n "$usebroker" ]; then
   if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then cb=$'\e[1m'; cdim=$'\e[2m'; cy=$'\e[1;33m'; cr=$'\e[0m'; fi
   nkeys=$(jq '.need_keys | length' <<< "$binfo"); ki=0; kdone=$'\n'
   keyttl=; kloaded=
-  # Who asks for the keys: the profile, and the presets of the launch (whose scope may be what
+  # Who asks for the keys: the identity, and the presets of the launch (whose scope may be what
   # needs them).
-  kwho="profile $profile"; [ ${#presets[@]} -eq 0 ] || kwho+=" with preset$([ ${#presets[@]} -gt 1 ] && echo s) $(IFS=,; echo "${presets[*]}")"
+  kwho="identity $identity"; [ ${#presets[@]} -eq 0 ] || kwho+=" with preset$([ ${#presets[@]} -gt 1 ] && echo s) $(IFS=,; echo "${presets[*]}")"
   if [ "$nkeys" -gt 0 ]; then
     # Each key's TTL comes from the broker (its type's ttl); this one, for a broker started
     # before it said.
@@ -1429,7 +1429,7 @@ if [ -n "$usebroker" ]; then
   done < <(jq -r '.need_keys[] | [.path, (.confirm | tostring), ((.purpose // []) | join(", ")), ((.types // []) | join(", ")),
                                   (.ttl // ""), (.ttl_from // "")] | join("\u001f")' <<< "$binfo")
   [ -z "$keylock" ] || exec {keylock}>&-
-  # Requests of the profile's other pods that waited on these keys ("Needs you") are fixed.
+  # Requests of the identity's other pods that waited on these keys ("Needs you") are fixed.
   [ -z "$kloaded" ] || python3 "$apoddir/apod-broker" keys-loaded || true
   mounts+=(-v "$(jq -r .dir <<< "$binfo"):$(jq -r .pod_dir <<< "$binfo"):z"
     -v "$apoddir/broker/pod-shim:/usr/local/bin/apod-git-forward:ro,z")
@@ -1446,13 +1446,13 @@ if [ -n "$usebroker" ]; then
     startcmds+="$(printf '%q ' "${argv[@]}")|| echo \"apod: ${argv[0]} did not start\" >&2"$'\n'
   done < <(jq -c '(.start // [])[]' <<< "$binfo")
   if [[ $bproviders == *" ssh "* ]] && [ -n "$sshkey" ]; then
-    echo "apod: profile.toml has [ssh], so its [ssh-agent] key is ignored" >&2; sshkey=
+    echo "apod: identity.toml has [ssh], so its [ssh-agent] key is ignored" >&2; sshkey=
   fi
 fi
 
 # Tell the agent where it is and what it can see (Claude: appended to its system prompt).
 pnote=; [ ${#presets[@]} -eq 0 ] || pnote=", preset$([ ${#presets[@]} -gt 1 ] && echo s) $(IFS=,; echo "${presets[*]}")"
-context="You are running inside an apod container (podman), profile \"$profile\"$pnote. Only these host paths are mounted:
+context="You are running inside an apod container (podman), identity \"$identity\"$pnote. Only these host paths are mounted:
 - $proj (read-write, the project)"
 for p in "${rwmounts[@]}"; do
   if [ "$p" = "$gitcommon" ]; then context+=$'\n'"- $p (read-write, the git directory of the repository the project is a linked worktree of)"
@@ -1467,8 +1467,8 @@ elif [ -n "$wtnote" ]; then
 fi
 if [ -n "$binfo" ]; then
   gh_note=$(jq -r .context <<< "$binfo")
-elif [ ${#ghsecret[@]} -gt 0 ]; then gh_note="gh and git push over HTTPS use this profile's GitHub token."
-else gh_note="This profile has no GitHub token: gh and HTTPS pushes are unauthenticated."; fi
+elif [ ${#ghsecret[@]} -gt 0 ]; then gh_note="gh and git push over HTTPS use this identity's GitHub token."
+else gh_note="This identity has no GitHub token: gh and HTTPS pushes are unauthenticated."; fi
 context+=$'\n'"Nothing else from the host is available. There are no permission prompts: the container is the isolation boundary."
 context+=$'\n'"$gh_note"
 if [ ${#volpaths[@]} -gt 0 ]; then
@@ -1478,10 +1478,10 @@ if [ "$network" = host ]; then
   context+=$'\n'"Network: this pod shares the host's network (including Tailscale and services on the host's localhost)."
 fi
 if [ -n "$sshkey" ]; then
-  context+=$'\n'"SSH: an ssh-agent on the host holds this profile's key (SSH_AUTH_SOCK); the key file itself isn't in the pod. Host aliases are in ~/.ssh/config."
+  context+=$'\n'"SSH: an ssh-agent on the host holds this identity's key (SSH_AUTH_SOCK); the key file itself isn't in the pod. Host aliases are in ~/.ssh/config."
 fi
 if [ ${#clocal[@]} -gt 0 ]; then
-  context+=$'\n'"Local MCP servers enabled for this run: ${clocal[*]} (google-docs-mcp: Google Docs/Sheets/Slides/Drive as the profile's Google account). Servers from a project's .mcp.json that point at host paths won't start here."
+  context+=$'\n'"Local MCP servers enabled for this run: ${clocal[*]} (google-docs-mcp: Google Docs/Sheets/Slides/Drive as the identity's Google account). Servers from a project's .mcp.json that point at host paths won't start here."
 fi
 if [ ${#ccloud[@]} -gt 0 ]; then
   context+=$'\n'"claude.ai connectors enabled for this run: ${ccloud[*]}. Others are blocked."
@@ -1494,7 +1494,7 @@ if [ "$agent" = claude ]; then cmd+=(--append-system-prompt "$context"); fi
 tty=(-i); [ -t 0 ] && tty+=(-t)
 
 # Rewrite GitHub SSH remotes, including github-* host aliases from ~/.ssh/config, to HTTPS
-# so pushes authenticate with the profile's token. Both git@host: and bare host: forms.
+# so pushes authenticate with the identity's token. Both git@host: and bare host: forms.
 rewrites=(git@github.com: github.com: ssh://git@github.com/)
 if [ -f "$HOME/.ssh/config" ]; then
   while read -r alias; do rewrites+=("git@$alias:" "$alias:" "ssh://git@$alias/"); done < <(
@@ -1512,7 +1512,7 @@ if [ -n "$binfo" ]; then
     jq -j '.git_config[] | "\(.[0])\u0000\(.[1])\u0000"' <<< "$binfo")
   while IFS=$'\t' read -r k v; do benv+=(-e "$k=$v"); done < <(jq -r '.env | to_entries[] | [.key, .value] | @tsv' <<< "$binfo")
 fi
-# The git identity: the profile's [git], else your host's global git config (not the project's
+# The git identity: the identity's [git], else your host's global git config (not the project's
 # .git/config, which pods can edit). The committer defaults to the author, and user.name and
 # user.email are set to match, over any .gitconfig in the pod's home or the project.
 gname=$(pget '.git.name // empty'); gemail=$(pget '.git.email // empty')
@@ -1525,7 +1525,7 @@ idenv=()
 [ -n "$gname" ] || gname=$(git config --global --get user.name 2>/dev/null || true)
 [ -n "$gemail" ] || gemail=$(git config --global --get user.email 2>/dev/null || true)
 if [ -z "$gname" ] || [ -z "$gemail" ]; then
-  echo "apod: no git identity for $profile: set user.name and user.email in your ~/.gitconfig, or [git] name and email in $(P .profile.file)" >&2
+  echo "apod: no git identity for $identity: set user.name and user.email in your ~/.gitconfig, or [git] name and email in $(P .identity.file)" >&2
   exit 2
 fi
 [ -n "$cname" ] || idenv+=(-e "GIT_COMMITTER_NAME=$gname")
@@ -1537,7 +1537,7 @@ gitkv+=(gc.worktreePruneExpire never)
 # With the worktrees' records read-only, git gc's reflog expire fails on the others' reflogs: it
 # skips that step when both of these are never. The host's git gc still expires them.
 [ -z "$wtro" ] || gitkv+=(gc.reflogExpire never gc.reflogExpireUnreachable never)
-# The profile's [pod.env]: -e options, so that a value is what the file says (no env file whose
+# The identity's [pod.env]: -e options, so that a value is what the file says (no env file whose
 # quotes podman might keep).
 penv=()
 while IFS= read -r -d '' kv; do penv+=(-e "$kv"); done < <(plist '.pod.env | to_entries[] | "\(.key)=\(.value)\u0000"')
@@ -1584,25 +1584,25 @@ fi
 # (test daemons, ssh-agents, git) stay as zombies, until a long session hits the pod's pids limit
 # (2048) and nothing more can start.
 run=(podman run --rm --init "${tty[@]}" --userns=keep-id
-  --name "apod-$profile-$(basename "$proj")-$$"
-  --hostname "apod-$profile"
+  --name "apod-$identity-$(basename "$proj")-$$"
+  --hostname "apod-$identity"
   "${ghsecret[@]}"
   "${penv[@]}"
   -e HOME=/home/agent
-  -e APOD_PROFILE="$profile"
+  -e APOD_IDENTITY="$identity"
   -e CLAUDE_CODE_DISABLE_AGENT_VIEW=1
   "${gitenv[@]}" "${idenv[@]}" "${benv[@]}"
   "${mounts[@]}" "${podopts[@]}" -w "$proj")
 [ -z "$network" ] || run+=(--network "$network")
-run+=("${volumes[@]}" --label apod.profile="$profile" --label apod.project="$proj" --label apod.session="$session" --label apod.worklog="$wdir")
+run+=("${volumes[@]}" --label apod.identity="$identity" --label apod.project="$proj" --label apod.session="$session" --label apod.worklog="$wdir")
 [ ${#presets[@]} -eq 0 ] || run+=(--label apod.preset="$(IFS=,; echo "${presets[*]}")")
 
 # Remember this launch (apod history, apod resume); again with each session Claude goes on to.
 hist=$(P .history); mkdir -p "$(dirname "$hist")"
 record_launch() {  # record_launch SESSION
-  printf '%s\0' "${recopts[@]}" | jq -cRs --argjson ts "$(date +%s)" --arg profile "$profile" \
+  printf '%s\0' "${recopts[@]}" | jq -cRs --argjson ts "$(date +%s)" --arg identity "$identity" \
     --arg agent "$agent" --arg project "$proj" --arg session "$1" --arg worklog "$worklog" --arg pane "$(pane_id)" \
-    '{ts: $ts, profile: $profile, agent: $agent, project: $project,
+    '{ts: $ts, identity: $identity, agent: $agent, project: $project,
       session: (if $session == "" then null else $session end), worklog: $worklog, pane: (if $pane == "" then null else $pane end),
       opts: (split("\u0000") | .[:-1])}' \
     >> "$hist" || echo "apod: couldn't record this launch in the history" >&2
@@ -1716,20 +1716,20 @@ fi
 # Dedicated ssh-agent for this run: asks for the key's passphrase here, drops the key after
 # the key TTL (default 4h), confirms each use if [ssh-agent] confirm is true, and is
 # killed when the pod exits. Its socket is in apod's runtime folder (made private here), and the
-# pod gets that socket alone (the legacy layout: <profile>/agent/). SELinux: see sockopts above;
+# pod gets that socket alone (the legacy layout: <identity>/agent/). SELinux: see sockopts above;
 # with the module, the agent runs at level s0 so that the pod may connect to it. runcon starts sh,
 # which execs ssh-agent: the policy refuses runcon's own exec of ssh-agent (Permission denied),
 # and this way the agent is what the broker's is, unconfined_t at s0, which the module lets pods reach.
 IFS=$'\t' read -r keyttl kfrom < <(python3 "$apoddir/apod-broker" paths --key-ttl-from --type ssh-agent \
   --ttl "$(pget '.ssh_agent.ttl // empty')" --from "$(pget '.file // empty') [ssh-agent] ttl") && [ -n "$keyttl" ] || exit 2
 python3 "$apoddir/apod-broker" paths --ensure-runtime || exit 2
-adir=$(P .profile.ssh_agent_dir); mkdir -p "$adir"; chmod 700 "$adir"
-sock=$(P .profile.ssh_agent_sock)
+adir=$(P .identity.ssh_agent_dir); mkdir -p "$adir"; chmod 700 "$adir"
+sock=$(P .identity.ssh_agent_sock)
 agentcmd=(ssh-agent); [ -n "$seltype" ] && agentcmd=(runcon -l s0 sh -c 'exec ssh-agent "$@"' ssh-agent)
 eval "$("${agentcmd[@]}" -a "$sock")" >/dev/null
 agentpid=$SSH_AGENT_PID
 addopts=(-t "$keyttl"); [ "$(pget .ssh_agent.confirm)" = true ] && addopts+=(-c)
-echo "apod: [ssh-agent] key ${sshkey/#$HOME/\~} (ssh in the pod, this run's own agent), for profile $profile: unlocked for $keyttl (${kfrom/#$HOME/\~})" >&2
+echo "apod: [ssh-agent] key ${sshkey/#$HOME/\~} (ssh in the pod, this run's own agent), for identity $identity: unlocked for $keyttl (${kfrom/#$HOME/\~})" >&2
 SSH_AUTH_SOCK=$sock ssh-add -q "${addopts[@]}" "$sshkey"
-amount=$(P .profile.ssh_agent_mount); amount+=:$amount; [ -n "$seltype" ] && amount+=:z
+amount=$(P .identity.ssh_agent_mount); amount+=:$amount; [ -n "$seltype" ] && amount+=:z
 run_pod "${run[@]}" -v "$amount" -e SSH_AUTH_SOCK="$sock" "${sockopts[@]}" "${cmdline[@]}"
