@@ -133,7 +133,7 @@ def tui_sections(view, st, marked=()):
     if st is None:
         return [(None, rows)]
     names = {x["id"]: x.get("name") for x in st["sessions"]}
-    who = lambda e: (names.get(e["session"]) or e.get("name") or e["identity"])[:24]
+    who = lambda e: (names.get(e["session"]) or e.get("name") or e.get("identity") or e.get("profile") or "")[:24]
     if view == "requests":
         needs = st.get("needs") or []
         ids = {e["id"] for e in needs}
@@ -278,7 +278,7 @@ def tui_buttons(view, item, mouse=True, marked=()):
     decide them all, whichever row is selected."""
     b = []
     if view == "requests" and marked:
-        n, identities = len(marked), sorted({e["identity"] for e in marked})
+        n, identities = len(marked), sorted({e.get("identity") or e.get("profile") or "" for e in marked})
         b = [("a", f"Allow {n} once"), ("s", f"{n} for session"),
              ("p", f"{n} for identity {identities[0]}" if len(identities) == 1 else f"{n} for their identities"),
              ("d", f"Deny {n}")]

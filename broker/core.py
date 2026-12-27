@@ -473,7 +473,9 @@ def load_grants():
         g = json.loads(GRANTS.read_text())
     except (OSError, ValueError):
         g = {}
-    g = {"identities": g.get("identities") if isinstance(g.get("identities"), dict) else {}}
+    old = g.get("profiles")  # from before profiles became identities
+    g = {"identities": g.get("identities") if isinstance(g.get("identities"), dict)
+         else old if isinstance(old, dict) else {}}
     for p in g["identities"].values():
         p.setdefault("allow", [])
         p.setdefault("scope", [])
@@ -549,6 +551,8 @@ class Session:
               "git_identity", "created", "extra")
 
     def __init__(self, d):
+        if "profile" in d:  # saved before profiles became identities: "profile" was the name, "identity" the git author
+            d = dict(d, identity=d["profile"], git_identity=d.get("git_identity") or d.get("identity"))
         for k in self.FIELDS:
             setattr(self, k, d.get(k))
         self.role = self.role or ""
@@ -2017,7 +2021,10 @@ def serve():
             shutil.rmtree(d, ignore_errors=True)
     for f in SDIR.glob("*.json"):
         try:
-            sess = Session(json.loads(f.read_text()))
+            raw = json.loads(f.read_text())
+            sess = Session(raw)
+            if "profile" in raw:  # saved by an apod from before the rename: rewrite it in the new form
+                sess.save()
         except (OSError, ValueError):
             f.unlink(missing_ok=True)
             shutil.rmtree(RDIR / f.stem, ignore_errors=True)

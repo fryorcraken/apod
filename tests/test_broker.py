@@ -898,6 +898,22 @@ class BrokerTest(unittest.TestCase):
         r = self.register("", ["ssh:devbox"], new=True, toml=f'[ssh]\nkey = "{key}"\nttl = "soon"\n', fails=True)
         self.assertIn("[ssh] ttl is 'soon'", str(r))
 
+    def test_state_from_before_the_rename_still_loads(self):
+        """A saved session ("profile": the name, "identity": the git author), grants.json ("profiles") and a
+        history line ("profile") written before profiles became identities are read as they are now."""
+        for k, v in self.layout_env.items():
+            os.environ.setdefault(k, v)
+        import core
+        from unittest import mock
+        sess = core.Session({"id": "old1", "profile": "work", "identity": {"name": "A", "email": "a@example.com"}})
+        self.assertEqual((sess.identity, sess.git_identity), ("work", {"name": "A", "email": "a@example.com"}))
+        new = core.Session(sess.data())  # what it saves is the new form, and reads back the same
+        self.assertEqual((new.identity, new.git_identity), (sess.identity, sess.git_identity))
+        old_grants = {"profiles": {"work": {"allow": ["gh:pr merge"], "scope": []}}}
+        with mock.patch.object(core, "GRANTS", self.tmp / "oldgrants.json"):
+            core.GRANTS.write_text(json.dumps(old_grants))
+            self.assertEqual(core.load_grants()["identities"]["work"]["allow"], ["gh:pr merge"])
+
     def test_a_key_loaded_again_clears_needs_you(self):
         """A request that failed because its key wasn't loaded leaves "Needs you" once the
         broker's agent holds the session's keys of that type again."""

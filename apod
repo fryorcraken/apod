@@ -161,12 +161,13 @@ case ${1:-} in
     # Folders and identities launched, most recent first (from history.jsonl, one line per launch).
     load_paths; hist=$(P .history)
     [ -f "$hist" ] || { echo "apod: no launches recorded yet" >&2; exit 0; }
-    jq -rs 'group_by([.project, .identity]) | map(max_by(.ts) + {n: length}) | sort_by(.ts) | reverse | .[]
+    jq -rs 'map(. + {identity: (.identity // .profile)}) | group_by([.project, .identity]) | map(max_by(.ts) + {n: length}) | sort_by(.ts) | reverse | .[]
       | [(.ts | strflocaltime("%Y-%m-%d %H:%M")), .identity, "\(.n)x", .project] | @tsv' "$hist" | column -t -s $'\t'
     exit ;;
   ps)
     # The identity column says the presets too, as the launch did: "work -p logos".
-    podman ps --filter label=apod.identity --format json | jq -r '.[] | [.Labels["apod.identity"]
+    # (a pod started before profiles became identities has the label apod.profile)
+    podman ps --filter label=apod.project --format json | jq -r '.[] | select(.Labels["apod.identity"] // .Labels["apod.profile"]) | [(.Labels["apod.identity"] // .Labels["apod.profile"])
         + (.Labels["apod.preset"] // "" | if . == "" then "" else " -p \(.)" end),
       (.Labels["apod.session"] // "" | .[:8]), .Status, .Labels["apod.project"]] | @tsv' | column -t -s $'\t'
     exit ;;
@@ -398,7 +399,7 @@ case ${1:-} in
     if [ -f "$donef" ]; then
       while read -r t s _; do [[ $t =~ ^[0-9]+$ ]] && [ -n "$s" ] && marked[$s]=$t; done < "$donef"
     fi
-    launches=(); mapfile -t launches < <(jq -c --arg d "$dir" 'select(.project == $d)' "$hist" | tac)
+    launches=(); mapfile -t launches < <(jq -c --arg d "$dir" 'select(.project == $d) | . + {identity: (.identity // .profile)}' "$hist" | tac)
     if [ "$mode" = claude ]; then
       for line in ${launches[@]+"${launches[@]}"}; do
         [ "$(jq -r '.agent // "claude"' <<< "$line")" = claude ] || continue
