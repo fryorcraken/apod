@@ -1832,6 +1832,22 @@ class ResumeTest(Launcher, unittest.TestCase):
         self.assertEqual(self.broker_note()[1], ["gh:acme/other", "gh:acme/widget"])
         self.assertEqual(self.last_opts(), ["bot", "--scope", "gh:acme/other"])
 
+    def test_a_recorded_option_or_preset_that_is_gone_is_left_out(self):
+        """Best effort: an option an older apod recorded and this one doesn't know, and a preset that
+        no longer exists, are left out with a warning; the rest of the session's options stay."""
+        (self.tmp / "config/presets").mkdir(parents=True, exist_ok=True)
+        keep = self.tmp / "config/presets/job.toml"
+        keep.write_text("")
+        self.addCleanup(keep.unlink)
+        self.launched("--scope", "gh:acme/gadget")
+        h = self.P.history.read_text().replace('"--scope"', '"--persona", "x", "-p", "gone,job", "--scope"')
+        self.P.history.write_text(h)
+        argv, err = self.resume("--latest", str(self.proj))
+        self.assertIn("apod: ignoring a recorded option this apod doesn't know: --persona x", err)
+        self.assertIn("apod: preset gone no longer exists: leaving it out", err)
+        self.assertEqual(argv[argv.index("--resume") + 1], self.SID)
+        self.assertEqual(self.last_opts(), ["bot", "-p", "job", "--scope", "gh:acme/gadget"])
+
 
 class ProgramResumeTest(Launcher, unittest.TestCase):
     """OSC 7577 (the Program Resume Protocol): in a terminal that gives a token, a Claude launch

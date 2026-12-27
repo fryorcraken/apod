@@ -378,6 +378,32 @@ case ${1:-} in
         esac
         ropts+=("$o" "$v")
       done
+      # Best effort: a recorded option this apod doesn't know (one from an older apod) or a recorded preset
+      # that no longer exists is left out, with a warning, rather than stop the resume.
+      local -a kept=("${ropts[0]}") have=(); local -A known=() pset=()
+      for o in -a -p --preset -i --image -c --connectors -m --ro --rw --role --gh-user --scope; do known[$o]=1; done
+      while read -r o; do [ -z "$o" ] || pset[$o]=1; done < <(python3 "$apoddir/apod-broker" paths --json 2>/dev/null | jq -r '.all_presets | keys[]')
+      for ((i = 1; i < ${#ropts[@]}; i++)); do
+        o=${ropts[i]}
+        if [ "$o" = --no-broker ]; then kept+=("$o"); continue; fi
+        v=${ropts[i + 1]:-}
+        if [ -z "${known[$o]:-}" ]; then
+          echo "apod: ignoring a recorded option this apod doesn't know: $o${v:+ $v}" >&2
+          [[ $v == -* ]] || i=$((i + 1))
+          continue
+        fi
+        i=$((i + 1))
+        case $o in
+          -p|--preset)
+            have=(); IFS=, read -ra prs <<< "$v"
+            for p in "${prs[@]}"; do
+              if [ -n "${pset[$p]:-}" ]; then have+=("$p"); else echo "apod: preset $p no longer exists: leaving it out" >&2; fi
+            done
+            [ ${#have[@]} -eq 0 ] || kept+=("$o" "$(IFS=,; echo "${have[*]}")") ;;
+          *) kept+=("$o" "$v") ;;
+        esac
+      done
+      ropts=("${kept[@]}")
       if [ -n "$pold" ]; then
         echo "apod: -p replaces the session's recorded preset(s) $pold, so the given preset(s) alone apply, as in a fresh launch" >&2
       fi
