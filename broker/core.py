@@ -2543,6 +2543,9 @@ def main(argv, script):
             if not args or "--role" in args:
                 sys.exit(f"usage: apod broker {cmd} ID" + (" [--session|--identity] (approvals are saved "
                                                             "for the identity now, not the role)" if cmd == "allow" else ""))
+            if bad := [a for a in args[1:] if a not in ("--session", "--identity")]:
+                sys.exit(f"apod broker {cmd}: unknown option {bad[0]} (usage: apod broker {cmd} ID"
+                         + (" [--session|--identity]" if cmd == "allow" else "") + ")")
             how = ("deny" if cmd == "deny" else "identity" if "--identity" in args else
                    "session" if "--session" in args else "once")
             ev = client("/decide", {"id": int(args[0]), "how": how})

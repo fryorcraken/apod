@@ -4,7 +4,7 @@
 
 _apod_identities() {
   # identities/*.toml in apod's config folder
-  local -an identities
+  local -a identities
   identities=(${(f)"$(apod --list-identities 2>/dev/null)"})
   _describe -t identities 'identity' identities
 }

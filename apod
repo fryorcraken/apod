@@ -693,7 +693,7 @@ EOF
     hname=$(git config --global user.name || true); hemail=$(git config --global user.email || true)
     gname=""; gemail=""
     if [ -n "$hemail" ]; then note "Commits are by your host's git identity, $hname <$hemail>, unless you choose another."
-    else note "Your host's git config has no user.email: the identity needs an identity of its own."; fi
+    else note "Your host's git config has no user.email: the identity needs a git identity of its own."; fi
     bot=
     if [ -n "$ghuser" ] && command -v gh >/dev/null; then
       id=$(gh api "users/$ghuser" --jq .id 2>/dev/null || true)

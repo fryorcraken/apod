@@ -1511,7 +1511,7 @@ scope_kind("gh", provider="gh", parse=_repo_value, remote=github_repo,
            help="gh:OWNER/REPO, gh:OWNER (every repository of OWNER); gh alone: the project's origin and its forks; "
                 "gh:@public: every public repository, at read (in every pod unless [gh] public = false)")
 scope_kind("gh-owner", provider="gh", parse=_gh_value,
-           levels=[("read", "list its repositories, read its identity",
+           levels=[("read", "list its repositories, read its profile",
                     _gh(["repo list", "graphql query organization", "graphql query user",
                          "graphql query repositoryOwner"])),
                    ("create", "create repositories in it, fork into it", _gh(["repo create", "repo fork"]))],
