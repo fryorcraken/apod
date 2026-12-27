@@ -382,7 +382,10 @@ case ${1:-} in
       # that no longer exists is left out, with a warning, rather than stop the resume.
       local -a kept=("${ropts[0]}") have=(); local -A known=() pset=()
       for o in -a -p --preset -i --image -c --connectors -m --ro --rw --role --gh-user --scope; do known[$o]=1; done
-      while read -r o; do [ -z "$o" ] || pset[$o]=1; done < <(python3 "$apoddir/apod-broker" paths --json 2>/dev/null | jq -r '.all_presets | keys[]')
+      # (if the presets can't be listed, none is left out: a launch then says what's wrong)
+      local plist='' haveset=1
+      plist=$(python3 "$apoddir/apod-broker" paths --json 2>/dev/null < /dev/null | jq -r '.all_presets | keys[]' 2>/dev/null) || haveset=
+      while read -r o; do [ -z "$o" ] || pset[$o]=1; done <<< "$plist"
       for ((i = 1; i < ${#ropts[@]}; i++)); do
         o=${ropts[i]}
         if [ "$o" = --no-broker ]; then kept+=("$o"); continue; fi
@@ -397,7 +400,7 @@ case ${1:-} in
           -p|--preset)
             have=(); IFS=, read -ra prs <<< "$v"
             for p in "${prs[@]}"; do
-              if [ -n "${pset[$p]:-}" ]; then have+=("$p"); else echo "apod: preset $p no longer exists: leaving it out" >&2; fi
+              if [ -n "${pset[$p]:-}" ] || [ -z "$haveset" ]; then have+=("$p"); else echo "apod: preset $p no longer exists: leaving it out" >&2; fi
             done
             [ ${#have[@]} -eq 0 ] || kept+=("$o" "$(IFS=,; echo "${have[*]}")") ;;
           *) kept+=("$o" "$v") ;;

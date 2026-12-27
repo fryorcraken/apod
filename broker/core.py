@@ -2096,16 +2096,28 @@ def client(path, body, timeout=120):
     return out
 
 
+def broker_state():
+    """The running broker's /state, refused if the broker is from another version of apod (it names
+    sessions and events differently: print_event and `apod broker sessions` would fail on them)."""
+    st = client("/state", {})
+    check_protocol(st)
+    return st
+
+
+def check_protocol(st):
+    if st.get("protocol") != PROTOCOL:
+        sys.exit("apod-broker: the running broker is from another version of apod (sessions and approvals "
+                 "are named differently): run `apod broker restart`, or `apod broker stop` first. Pods "
+                 "already running keep their sessions across a restart.")
+
+
 def ensure(script):
     try:
         st = client("/state", {}, timeout=5)
     except (OSError, BrokerError, ValueError):
         pass
     else:
-        if st.get("protocol") != PROTOCOL:
-            sys.exit("apod-broker: the running broker is from another version of apod (sessions and approvals "
-                     "are named differently): run `apod broker restart`, or `apod broker stop` first. Pods "
-                     "already running keep their sessions across a restart.")
+        check_protocol(st)
         return
     BDIR.mkdir(parents=True, exist_ok=True)
     try:
@@ -2567,7 +2579,7 @@ def main(argv, script):
             ev = client("/dismiss", {"id": int(args[0])})
             print(f"apod broker: dismissed: {ev['request']}")
         elif cmd == "pending":
-            st = client("/state", {})
+            st = broker_state()
             for e in st.get("needs", []):
                 print_event(e)
             for e in st["pending"]:
@@ -2578,7 +2590,7 @@ def main(argv, script):
             n = int(args[args.index("-n") + 1]) if "-n" in args else 30
             shown, first = {}, True
             while True:
-                st = client("/state", {})
+                st = broker_state()
                 for e in st["events"][-n:] if first else st["events"]:
                     # Again once what happened upstream is known.
                     if shown.get(e["id"]) != (e["decision"], bool(e.get("upstream"))):
@@ -2590,7 +2602,7 @@ def main(argv, script):
                 first = False
                 time.sleep(1)
         elif cmd == "sessions":
-            for s in client("/state", {})["sessions"]:
+            for s in broker_state()["sessions"]:
                 granted = s["grants"]["actions"] + s["grants"]["unscoped"]
                 print(f"{s['id']}  {s['identity']:<14} {s['role'] or '-':<11} {s['project']}\n"
                       f"    scope: {', '.join(s['scope_list']) or '-'}"
