@@ -914,6 +914,19 @@ class BrokerTest(unittest.TestCase):
             core.GRANTS.write_text(json.dumps(old_grants))
             self.assertEqual(core.load_grants()["identities"]["work"]["allow"], ["gh:pr merge"])
 
+    def test_a_broker_of_another_version_is_told_to_restart(self):
+        """ensure() doesn't register with a running broker that doesn't speak this protocol (an older apod's)."""
+        for k, v in self.layout_env.items():
+            os.environ.setdefault(k, v)
+        import core
+        from unittest import mock
+        with mock.patch.object(core, "client", return_value={"sessions": []}):  # no "protocol": an old broker
+            with self.assertRaises(SystemExit) as cm:
+                core.ensure(Path("apod-broker"))
+        self.assertIn("apod broker restart", str(cm.exception))
+        with mock.patch.object(core, "client", return_value={"protocol": core.PROTOCOL}):
+            core.ensure(Path("apod-broker"))  # a current one is left alone
+
     def test_a_key_loaded_again_clears_needs_you(self):
         """A request that failed because its key wasn't loaded leaves "Needs you" once the
         broker's agent holds the session's keys of that type again."""

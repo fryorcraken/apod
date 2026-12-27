@@ -1736,10 +1736,16 @@ def unregister(sid):
                 p.close(sid)
 
 
+# What apod and a running broker agree on: the names in registrations, sessions and events. A broker
+# started by an apod that disagrees is told to restart (ensure). 2: "identity" for "profile".
+PROTOCOL = 2
+
+
 def state():
     recheck_key_needs()
     with LOCK:
-        return {"sessions": [dict(s.data(), scope_list=s.scope_list(levels=True), name=s.title(), accounts=s.accounts())
+        return {"protocol": PROTOCOL,
+                "sessions": [dict(s.data(), scope_list=s.scope_list(levels=True), name=s.title(), accounts=s.accounts())
                              for s in SESSIONS.values()],
                 "pending": [p.ev for p in PENDING.values()],
                 "needs": sorted(NEEDS.values(), key=lambda e: e["ts"]),
@@ -2092,10 +2098,15 @@ def client(path, body, timeout=120):
 
 def ensure(script):
     try:
-        client("/state", {}, timeout=5)
-        return
+        st = client("/state", {}, timeout=5)
     except (OSError, BrokerError, ValueError):
         pass
+    else:
+        if st.get("protocol") != PROTOCOL:
+            sys.exit("apod-broker: the running broker is from another version of apod (sessions and approvals "
+                     "are named differently): run `apod broker restart`, or `apod broker stop` first. Pods "
+                     "already running keep their sessions across a restart.")
+        return
     BDIR.mkdir(parents=True, exist_ok=True)
     try:
         PATHS.ensure_runtime()  # here too, to say what's wrong with it
