@@ -29,6 +29,78 @@ read_session() {
   REPLY="${sid,,} $st"
 }
 
+# no_control TEXT: TEXT, which a pod wrote, into REPLY with a space for each control character: the
+# terminal would act on them. As bytes, whatever the locale: in C, [[:cntrl:]] misses U+0080 to
+# U+009F (in UTF-8, C2 80 to C2 9F), which some terminals take for ESC sequences.
+no_control() {
+  local LC_ALL=C
+  REPLY=${1//[[:cntrl:]]/ }
+  REPLY=${REPLY//$'\xc2'[$'\x80'-$'\x9f']/ }
+}
+
+# An opencode session, from opencode's database in the identity's home: prints "<last change,
+# seconds>\t<last change, MM-DD HH:MM>\t<its title, else its first prompt>" if it has a conversation; exits 1 if it has
+# none, 3 if the database can't be read.
+oc_session() {
+  python3 -I - "$1" "$2" <<'EOF'
+import json, re, sys, time
+from pathlib import Path
+db, sid = sys.argv[1:]
+if not Path(db).is_file():
+    sys.exit(1)
+try:
+    import sqlite3
+    c = sqlite3.connect(Path(db).as_uri() + "?mode=ro", uri=True)
+    row = c.execute("SELECT title, time_updated FROM session_v2 WHERE id = ?", (sid,)).fetchone()
+    msgs = c.execute("SELECT type, data FROM session_message WHERE session_id = ? ORDER BY seq", (sid,)).fetchall()
+except Exception:
+    sys.exit(3)
+if not row or not msgs:
+    sys.exit(1)
+if not isinstance(row[1], (int, float)):  # no time of last change: a row apod can't read
+    sys.exit(3)
+title = row[0].strip() if isinstance(row[0], str) else ""
+# opencode's titles until it names one (it may leave none): "New session - <ISO time>", or
+# "Child session - ..."; a title of the user's that begins with those words is kept.
+if re.fullmatch(r"(New|Child) session( - \d{4}-\d{2}-\d{2}T[\d:.]+Z)?", title):
+    title = ""
+for kind, data in msgs if not title else ():
+    try:
+        text = json.loads(data).get("text") if kind == "user" else None
+    except (ValueError, AttributeError):
+        text = None
+    lines = [l for l in (text if isinstance(text, str) else "").splitlines() if l.strip()]
+    if lines:
+        title = lines[0]
+        break
+try:
+    secs = int(row[1]) // 1000
+    when = time.strftime("%m-%d %H:%M", time.localtime(secs))
+except (OverflowError, OSError, ValueError):  # a time out of range: a row apod can't read
+    sys.exit(3)
+print(f"{secs}\t{when}\t{' '.join(title.split())}")
+EOF
+}
+# session_name HOME SESSION: a session's name, from its conversation in the identity's home: Claude's
+# /rename title, else the one Claude gave it; opencode's title, else its first prompt. Empty if it
+# has none yet. The pod writes these: no control characters, which the terminal would act on.
+session_name() {
+  local t= f
+  if [[ $2 =~ $uuid_re ]]; then
+    f=$(compgen -G "$1/.claude/projects/*/$2.jsonl" | head -n1) || true
+    if [ -n "$f" ] && [ -f "$f" ]; then
+      t=$(grep -E '"(custom|ai)-title"' "$f" | jq -Rnr 'reduce (inputs | fromjson? | objects) as $r ({};
+        if $r.type == "custom-title" then .c = $r.customTitle elif $r.type == "ai-title" then .a = $r.aiTitle else . end)
+        | [.c, .a | strings | select(. != "")][0] // ""' 2>/dev/null) || true
+    fi
+  elif [[ $2 == ses_* ]]; then
+    t=$(oc_session "$1/.local/share/opencode/opencode.db" "$2" 2>/dev/null) || t=
+    t=${t#*$'\t'}; t=${t#*$'\t'}
+  fi
+  no_control "$t"
+  printf '%s' "${REPLY:0:60}"
+}
+
 usage() {
   echo "usage: apod <identity> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]" >&2
   echo "       apod new [identity] | resume [--list|--latest|--claude] [launch options] [dir] | resume --done [dir] | history | ps | vnc [--port [N]] [pod] | identities | presets | images [list|rebuild [--dry-run]] [--system|--user] [IMAGE...] [-- podman build args...] | token <identity> [--rm] | google-auth <identity>" >&2
@@ -175,8 +247,9 @@ case ${1:-} in
     # A pod's display (the display extension): a VNC viewer on the broker's socket for it, in
     # apod's runtime folder (display/<broker session>.sock), never on the pod's own. Which pod: the
     # argument, a folder (its project) or the start of its session (apod ps); without one, the pod
-    # in this folder, or the only one with a display. Fields apart by \x1f, not tabs: read collapses
-    # a run of whitespace IFS, and a pod may have no session (-a bash).
+    # in this folder, or the only one with a display. Several: those are listed, newest first, to
+    # pick from (on a terminal; Enter takes the newest). Fields apart by \x1f, not tabs: read
+    # collapses a run of whitespace IFS, and a pod may have no session (-a bash).
     # --port [N], or no viewer to run: a bridge from 127.0.0.1:N (default $APOD_VNC_PORT, else
     # 5901, or the next free one) to that socket, for viewers that take host:port, with its URL.
     load_paths; ddir=$(P .runtime)/display; want='' port='' bridge=''
@@ -198,24 +271,58 @@ case ${1:-} in
       echo "apod: vnc: APOD_VNC_PORT takes a port from 1024 to 65535, not $APOD_VNC_PORT" >&2; exit 2
     fi
     rows=() hits=()
-    while IFS=$'\x1f' read -r b s p; do
-      [ -n "$b" ] && [ -S "$ddir/$b.sock" ] && rows+=("$b"$'\x1f'"$s"$'\x1f'"$p")
+    while IFS=$'\x1f' read -r b s p n up id wl; do
+      [ -n "$b" ] && [ -S "$ddir/$b.sock" ] && rows+=("$b"$'\x1f'"$s"$'\x1f'"$p"$'\x1f'"$n"$'\x1f'"$up"$'\x1f'"$id"$'\x1f'"$wl")
     done < <(podman ps --filter label=apod.broker --format json |
-      jq -r '.[].Labels | [.["apod.broker"] // "", .["apod.session"] // "", .["apod.project"] // ""] | join("\u001f")')
+      jq -r 'sort_by(.Created // 0) | reverse | .[] | [(.Labels | .["apod.broker"] // "", .["apod.session"] // "", .["apod.project"] // ""),
+        (.Names // [""])[0], .Status // "",
+        (.Labels | .["apod.identity"] // "", .["apod.worklog"] // "")] | join("\u001f")')
     [ "${#rows[@]}" -gt 0 ] || { echo "apod: vnc: no running pod has a display ([display] enabled = true)" >&2; exit 1; }
     here=$(realpath -m -- "${want:-.}")
     for r in "${rows[@]}"; do
-      IFS=$'\x1f' read -r b s p <<< "$r"
+      IFS=$'\x1f' read -r b s p _ <<< "$r"
       if [ "$p" = "$here" ] || { [ -n "$want" ] && [ -n "$s" ] && [[ $s == "$want"* ]]; }; then hits+=("$r"); fi
     done
     [ "${#hits[@]}" -gt 0 ] || [ -n "$want" ] || [ "${#rows[@]}" -ne 1 ] || hits=("${rows[@]}")
     if [ "${#hits[@]}" -ne 1 ]; then
-      if [ "${#hits[@]}" -eq 0 ] && [ -n "$want" ]; then echo "apod: vnc: no pod with a display matches $want" >&2
-      else echo "apod: vnc: which pod? apod vnc FOLDER, or the start of its session:" >&2; fi
-      for r in "${rows[@]}"; do IFS=$'\x1f' read -r b s p <<< "$r"; printf '  %-8s  %s\n' "${s:0:8}" "$p" >&2; done
-      exit 2
+      if [ "${#hits[@]}" -gt 0 ]; then echo "apod: vnc: ${#hits[@]} running pods match ${want:-this folder}:" >&2
+      else
+        if [ -n "$want" ]; then echo "apod: vnc: no pod with a display matches $want; those with one:" >&2
+        else echo "apod: vnc: no pod with a display in this folder; those with one:" >&2; fi
+        hits=("${rows[@]}")
+      fi
+      # Each session's name; the folders if there are several, or if theirs isn't this one (or the
+      # one given).
+      declare -A homes=()
+      while IFS=$'\t' read -r n p; do homes[$n]=$p; done < <(P '.all_identities[] | [.name, .home] | @tsv')
+      i=0 folders=$(for r in "${hits[@]}"; do IFS=$'\x1f' read -r b s p _ <<< "$r"; echo "$p"; done | sort -u | wc -l)
+      for r in "${hits[@]}"; do
+        IFS=$'\x1f' read -r b s p n up id wl <<< "$r"
+        # The session its Claude last said it is in, if it did (as apod resume does), names it.
+        sid=$s; [ -z "$wl" ] || { read_session "$wl/.apod-session" && sid=${REPLY% *}; }
+        name=; [ -z "$id" ] || [ -z "${homes[$id]:-}" ] || name=$(session_name "${homes[$id]}" "$sid")
+        [ "$folders" -gt 1 ] || [ "$p" != "$here" ] || p=
+        # The pod's name ends in the pid of the apod (or the podman it became) that launched it:
+        # its terminal, or, when it's gone, a pod that may be left over.
+        pid=${n##*-} on=
+        if [[ $pid =~ ^[0-9]+$ ]]; then
+          # (2>/dev/null first: it is bash that says the file is missing.)
+          if [[ $(tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline") == *apod* ]]; then
+            on=$(ps -o tty= -p "$pid" 2>/dev/null) || on=
+            on=${on// /}
+          else on="launcher gone; to stop it: podman stop $n"; fi
+        fi
+        i=$((i + 1)); printf '  %2d) %-8s  %s%s%s%s\n' "$i" "${s:0:8}" "${name:-(no name yet)}" "${p:+  $p}" "${up:+  ($up)}" "${on:+  [$on]}" >&2
+      done
+      if ! { [ -t 0 ] && [ -t 2 ]; }; then
+        echo "apod: vnc: which pod? apod vnc FOLDER, or the start of its session" >&2; exit 2
+      fi
+      read -r -p "Which pod? [1] " pick || { echo >&2; exit 2; }
+      pick=${pick:-1}
+      if ! [[ $pick =~ ^[1-9][0-9]{0,3}$ ]] || [ "$pick" -gt "$i" ]; then echo "apod: vnc: not a number from 1 to $i: $pick" >&2; exit 2; fi
+      hits=("${hits[pick - 1]}")
     fi
-    IFS=$'\x1f' read -r b s p <<< "${hits[0]}"
+    IFS=$'\x1f' read -r b s p _ <<< "${hits[0]}"
     sock=$ddir/$b.sock
     if [ -z "$bridge" ]; then
       command -v "$viewer" >/dev/null && exec "$viewer" "$sock"
@@ -446,49 +553,6 @@ case ${1:-} in
       running+=$sid$'\n'
     done < <(podman ps --filter label=apod.session --format json |
       jq -r '.[].Labels | [.["apod.session"] // "", .["apod.worklog"] // ""] | @tsv')
-    # An opencode session, from opencode's database in the identity's home: prints "<last change,
-    # seconds>\t<last change, MM-DD HH:MM>\t<its title, else its first prompt>" if it has a conversation; exits 1 if it has
-    # none, 3 if the database can't be read.
-    oc_session() {
-      python3 -I - "$1" "$2" <<'EOF'
-import json, re, sys, time
-from pathlib import Path
-db, sid = sys.argv[1:]
-if not Path(db).is_file():
-    sys.exit(1)
-try:
-    import sqlite3
-    c = sqlite3.connect(Path(db).as_uri() + "?mode=ro", uri=True)
-    row = c.execute("SELECT title, time_updated FROM session_v2 WHERE id = ?", (sid,)).fetchone()
-    msgs = c.execute("SELECT type, data FROM session_message WHERE session_id = ? ORDER BY seq", (sid,)).fetchall()
-except Exception:
-    sys.exit(3)
-if not row or not msgs:
-    sys.exit(1)
-if not isinstance(row[1], (int, float)):  # no time of last change: a row apod can't read
-    sys.exit(3)
-title = row[0].strip() if isinstance(row[0], str) else ""
-# opencode's titles until it names one (it may leave none): "New session - <ISO time>", or
-# "Child session - ..."; a title of the user's that begins with those words is kept.
-if re.fullmatch(r"(New|Child) session( - \d{4}-\d{2}-\d{2}T[\d:.]+Z)?", title):
-    title = ""
-for kind, data in msgs if not title else ():
-    try:
-        text = json.loads(data).get("text") if kind == "user" else None
-    except (ValueError, AttributeError):
-        text = None
-    lines = [l for l in (text if isinstance(text, str) else "").splitlines() if l.strip()]
-    if lines:
-        title = lines[0]
-        break
-try:
-    secs = int(row[1]) // 1000
-    when = time.strftime("%m-%d %H:%M", time.localtime(secs))
-except (OverflowError, OSError, ValueError):  # a time out of range: a row apod can't read
-    sys.exit(3)
-print(f"{secs}\t{when}\t{' '.join(title.split())}")
-EOF
-    }
     # The sessions launched here, newest launch first: those with an id that aren't running, nor
     # marked done since, and have a saved conversation; changed: when each last changed (seconds).
     # latest: the newest launch here; why: why it isn't listed, if it isn't.
@@ -542,6 +606,7 @@ EOF
         *) skip "apod can't resume $agent"; continue ;;
       esac
       sids+=("$sid"); lines+=("$line"); panes+=("$(jq -r '.pane // empty' <<< "$line")"); profs+=("${opts[0]}"); changed+=("$secs")
+      no_control "$title"; title=$REPLY  # the pod writes it
       labels+=("$when  ${opts[0]}  $(printf '%-8s' "$agent")  ${title:0:70}")
     done
     for db in "${!unread[@]}"; do echo "apod: couldn't read opencode's sessions in $db: they aren't listed" >&2; done
@@ -1687,7 +1752,6 @@ podpid=
 run_pod() {
   local st=0
   if [ -n "$resume_on" ]; then
-    rm -f "$wdir/.apod-session" 2>/dev/null || true  # a session of an earlier run in this work log
     [ -z "$sstate" ] || resume_report "$session" "$sstate"
     resume_watch & watchpid=$!
   fi
@@ -1721,6 +1785,9 @@ exec "$@"'
 else
   cmdline=("$image" bash -lc "$unstop"'gh auth setup-git >/dev/null 2>&1 || true; exec "$@"' _ "${cmd[@]}" "$@")
 fi
+# The session of an earlier run in this work log: gone even if this run won't write its own (no
+# resume_on), or apod vnc and apod resume would take it for this pod's.
+rm -f "$wdir/.apod-session" 2>/dev/null || true
 if [ -z "$sshkey" ]; then
   # (Not exec'd with resume_on: apod stays, to follow the session and clear the report.)
   [ -n "$bsid" ] || [ -n "$resume_on" ] || exec "${run[@]}" "${cmdline[@]}"

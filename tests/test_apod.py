@@ -1228,6 +1228,7 @@ class VncTest(Launcher, unittest.TestCase):
 
     @classmethod
     def make_identities(cls):
+        cls.toml_identity("vncid", "broker = false\n")
         cls.ddir = cls.P.runtime / "display"
         cls.ddir.mkdir(parents=True)
         cls.socks = []
@@ -1273,7 +1274,64 @@ class VncTest(Launcher, unittest.TestCase):
         d = ("b2", "", str(self.m / "ro1"))
         self.assertEqual(self.vnc(pods=[a, d], cwd=self.m / "ro1")[1], str(self.ddir / "b2.sock"))
         r, _ = self.vnc(pods=[a, d], expect=2)
-        self.assertIn(f"            {self.m / 'ro1'}", r.stderr)  # an empty session column, the folder in its own
+        self.assertRegex(r.stderr, rf"\) {{11}}\(no name yet\)  {re.escape(str(self.m / 'ro1'))}")  # an empty session column
+
+    def test_several_in_a_folder(self):
+        """Only the pods that match are listed, newest first, with their terminal or that their
+        launcher is gone; on a terminal, a number picks one, and Enter the newest."""
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        live = subprocess.Popen(["bash", "-c", "read -r _", "apod"], stdin=subprocess.PIPE)
+        self.addCleanup(live.wait)
+        self.addCleanup(live.stdin.close)
+        here, other = str(self.proj), str(self.m / "ro1")
+        s1, s2 = "aaaa1111-0000-4000-8000-000000000001", "bbbb2222-0000-4000-8000-000000000002"
+        home = Path(json.loads(subprocess.run(
+            ["python3", str(HERE / "apod-broker"), "paths", "--json"], env=self.env, capture_output=True,
+            text=True, check=True).stdout)["all_identities"]["vncid"]["home"])
+        d = home / ".claude/projects/-p"
+        d.mkdir(parents=True)
+        ai = '{"type":"ai-title","aiTitle":"%s"}\n'
+        (d / f"{s1}.jsonl").write_text(ai % "Old one" + '{"type":"custom-title","customTitle":"My \\u001b]0;name"}\n' + ai % "Later")
+        (d / f"{s2}.jsonl").write_text(ai % "First" + ai % "Fix the login" + '{"type":"ai-ti')
+        ps = json.dumps([
+            {"Names": [name], "Status": up, "Created": created,
+             "Labels": {"apod.broker": b, "apod.session": s, "apod.project": p, "apod.identity": "vncid"}}
+            for name, up, created, b, s, p in (
+                (f"apod-x-proj-{dead.pid}", "Up 3 days", 1, "b1", s1, here),
+                (f"apod-x-proj-{live.pid}", "Up 2 hours", 2, "b2", s2, here),
+                ("apod-x-ro1-1", "Up 1 hour", 3, "b1", "cccc3333", other))])
+        env = {**self.env, "STUB_PS": ps, "APOD_VNC_VIEWER": "fake-viewer"}
+        r = subprocess.run([APOD, "vnc", "."], env=env, cwd=self.proj, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertNotIn("cccc3333", r.stderr)
+        self.assertLess(r.stderr.index("bbbb2222"), r.stderr.index("aaaa1111"))
+        self.assertIn(f"(Up 3 days)  [launcher gone; to stop it: podman stop apod-x-proj-{dead.pid}]", r.stderr)
+        self.assertEqual(r.stderr.count("launcher gone"), 1)
+        self.assertNotIn("/proc/", r.stderr)  # nor bash's own word on the launcher that is gone
+        self.assertIn("aaaa1111  My  ]0;name  (Up", r.stderr)  # /rename's before Claude's, no escape
+        self.assertIn("bbbb2222  Fix the login  (Up", r.stderr)  # Claude's last; one folder: not said
+        # From another folder, or by a session: the folder they share is said.
+        for args, cwd in (((), self.m / "rw1"), (("dddd",), self.proj.parent)):
+            r = subprocess.run([APOD, "vnc", *args], env={**env, "STUB_PS": json.dumps(json.loads(ps)[:2])}, cwd=cwd,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn(f"Fix the login  {here}  (Up", r.stderr)
+        viewer = self.tmp / "viewer"
+        for typed, expect, sock in ((b"\n", 0, "b2"), (b"2\n", 0, "b1"), (b"3\n", 2, None), (b"0\n", 2, None)):
+            with self.subTest(typed=typed):
+                viewer.unlink(missing_ok=True)
+                m, t = os.openpty()
+                try:
+                    os.write(m, typed)
+                    r = subprocess.run([APOD, "vnc"], env=env, cwd=self.proj, stdin=t, stdout=t, stderr=t, timeout=20)
+                finally:
+                    os.close(t)
+                    os.close(m)
+                self.assertEqual(r.returncode, expect)
+                self.assertEqual(viewer.read_text().strip() if viewer.exists() else None,
+                                 str(self.ddir / f"{sock}.sock") if sock else None)
 
 
 class VncBridgeTest(Launcher, unittest.TestCase):
@@ -1448,6 +1506,23 @@ class ResumeTest(Launcher, unittest.TestCase):
 
     def has_broker(self, argv):
         return any(a.endswith(":/run/apod-broker") for a in argv)
+
+    def test_no_control_characters_in_a_title(self):
+        """The pod writes the titles: none may send the terminal an escape sequence."""
+        self.launched(prompts=("\x1b]0;owned\x07 fix \x9b31mthe caf\u00e9",))
+        for locale in ("C", "C.UTF-8"):
+            with self.subTest(locale=locale):
+                _, err = self.resume("--latest", str(self.proj), extra_env={"LC_ALL": locale})
+                self.assertIn("]0;owned  fix  31mthe caf\u00e9", err)
+                self.assertNotRegex(err, "[\x1b\x07\x80-\x9f]")
+
+    def test_a_launch_drops_an_earlier_runs_session_file(self):
+        """Without OSC 7577 too: the pod won't write its own, and the old one would stand for it."""
+        f = self.P.worklog / self.SID / ".apod-session"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("00000000-0000-4000-8000-0000000000b2 saved\n")
+        self.launch("bot")
+        self.assertFalse(f.exists())
 
     def test_not_a_session_a_running_pod_is_in(self):
         """A running pod's session isn't offered: the one its hook last said Claude is in (after

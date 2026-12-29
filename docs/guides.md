@@ -820,6 +820,12 @@ apod vnc ~/src/app  # the pod in that folder
 apod vnc 3f2a       # the pod whose session starts so (apod ps)
 ```
 
+When several pods match (two sessions in one folder), or none in this folder, it lists them, newest
+first, and asks which: a number, or Enter for the newest. Each shows its session's name (your
+`/rename`, else the title the agent gave it), its folder if they differ or it isn't this one, how long
+it has been up and the terminal it was launched from, or `launcher gone` when the apod that started
+it no longer runs: a pod that may be left over, with the `podman stop` that ends it.
+
 It runs `vncviewer` on the broker's socket for that pod; `APOD_VNC_VIEWER` names another viewer,
 one that takes a unix socket's path. You can open and close the viewer as often as you like: the
 display, and what's on it, stays as long as the pod.

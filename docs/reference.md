@@ -21,7 +21,7 @@ apod resume [--list|--latest|--claude] [options] [dir]   resume a stopped Claude
 apod resume --done [dir]                                 mark sessions started in dir done: resume doesn't offer them again
 apod history                                             folders and identities launched, most recent first
 apod ps                                                  running pods: identity, session, status, folder
-apod vnc [--port [N]] [folder | session]                 a VNC viewer on a pod's display (the display extension): this folder's pod, or the only one; --port, or no viewer: a bridge on 127.0.0.1 and its vnc:// URL
+apod vnc [--port [N]] [folder | session]                 a VNC viewer on a pod's display (the display extension): this folder's pod, or the only one, else it asks which; --port, or no viewer: a bridge on 127.0.0.1 and its vnc:// URL
 apod identities                                            identities: broker role, GitHub token, Google login
 apod presets                                             presets: what each sets, and its description
 apod images [list] [--system|--user] [IMAGE]              the images: `apod`, and images/Containerfile.NAME of the config folder
