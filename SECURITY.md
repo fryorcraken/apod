@@ -222,6 +222,10 @@ The broker turns each request into actions and targets, and checks them before a
   a config and home of its own, and no editor, browser or prompts. The shim sends the contents of
   the files a command names; the broker writes them into that directory. Arguments that name host
   paths are refused.
+- **Secret values stay in the pod.** `gh secret set` seals them there with GitHub's public key
+  for where they go; the broker gets the ciphertext, which only GitHub can open, and refuses a
+  `gh secret set` that isn't sealed. The log and the approval prompt show the secrets' names,
+  not their values.
 - **Radicle pushes land in a staging repository the broker owns,** with hooks disabled, and the
   broker pushes on from there. Nothing from the pod's repository (hooks, config) runs on the host.
 - **Fetches** are served from the host's Radicle storage, limited to the repository asked for, or

@@ -6,7 +6,11 @@ the command line into actions ("gh:pr create", "gh:api GET /repos/{repo}/pulls",
 gh:@public, in every pod's scope unless [gh] public = false: a public repository that no other
 gh: entry covers is at read, for gh, gh api, gh-api and git fetches alike. Its visibility is
 looked up as the account sees it (cached five minutes); internal and private ones, and one the
-lookup fails for, aren't covered."""
+lookup fails for, aren't covered.
+
+gh secret set arrives sealed: the shim encrypts the values in the pod with the public key of where
+they go (crypto_box_seal, as gh does) and sends the names and ciphertext; the broker PUTs them
+through gh api once the request is allowed, and refuses one that isn't sealed."""
 import base64
 import fnmatch
 import itertools
@@ -606,7 +610,7 @@ def write_file(work, files, key, n):
     return str(p)
 
 
-def classify_gh(sess, argv, ctx, files, stdin, work):
+def classify_gh(sess, argv, ctx, files, stdin, work, sealed=None):
     req = Request("gh", shlex.join(["gh", *argv]))
     head = argv[:argv.index("--")] if "--" in argv else argv
     # Help only when the command line is nothing but words and -h/--help: gh would take a -h that
@@ -643,7 +647,11 @@ def classify_gh(sess, argv, ctx, files, stdin, work):
     if base:
         base = base.lower()
     req.repo = base
-    if group in REPO_GROUPS:
+    # An organization's secrets and variables, and the user's own secrets, belong to an owner.
+    owner_level = group in ("secret", "variable") and (opt(flags, "org") or (group == "secret" and has(flags, "user")))
+    if owner_level:
+        req.targets.append(("gh-owner", (opt(flags, "org") or login).lower()))
+    elif group in REPO_GROUPS:
         if not base:
             raise BrokerError("no repository: run gh in a clone with a GitHub remote, or pass -R OWNER/REPO")
         req.targets.append(("gh", base))
@@ -722,11 +730,138 @@ def classify_gh(sess, argv, ctx, files, stdin, work):
         return classify_api(sess, req, flags, pos, ctx, files, stdin, work, n)
     elif group in ("gist", "status", "agent-task", "preview"):
         req.targets.append(("unscoped", cmd))
+    if cmd == "variable set" and opt(flags, "org"):
+        # As for a secret: checked at the organization and at each repository it's made visible to.
+        org = opt(flags, "org")
+        repos = [norm_repo(r if "/" in r else f"{org}/{r}")
+                 for v in optall(flags, "repos") if v for r in (x.strip() for x in v.split(",")) if r]
+        if repos:
+            req.bind("variable set", list(req.targets) + [("gh", r) for r in repos])
+        elif (opt(flags, "visibility") or "private").lower() != "selected":
+            # all or private (gh's default): every such repository of the organization.
+            req.bind("variable set", list(req.targets) + [("gh", f"{org.lower()}/*")])
+    if cmd == "secret set":
+        classify_secret_set(req, flags, pos, base, sealed)
+    elif sealed is not None:
+        raise BrokerError("sealed values are only for gh secret set")
     req.targets += url_targets(pos + [v for n, v in flags if v and n not in TEXT_FLAGS])
     req.targets = list(dict.fromkeys(req.targets))
     req.argv = rebuild(path, flags, pos)
     check_host_paths(req.argv, work)
     return req
+
+
+SECRET_APPS = {"actions": "Actions", "agents": "Agents", "codespaces": "Codespaces", "dependabot": "Dependabot"}
+SECRET_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def classify_secret_set(req, flags, pos, base, sealed):
+    """gh secret set, its values sealed in the pod by the shim (the broker never sees them): the
+    PUTs to make once it's allowed, in req.sealed. Each repository an organization or user secret
+    is made available to is a target too."""
+    if sealed is None:
+        raise BrokerError("gh secret set needs the value sealed in the pod, which apod's gh does: "
+                          "this request didn't come from it (or the pod's gh is out of date)")
+    # gh never runs here, so a flag the host's gh doesn't know (an older gh: --no-repos-selected)
+    # wouldn't fail as it would there, only be dropped: refuse it.
+    unknown = [n for n, _ in flags if n.startswith("-")]
+    if unknown:
+        raise BrokerError(f"gh secret set: the host's gh doesn't know {', '.join(unknown)}")
+    for f in ("body", "env-file", "no-store"):
+        if opt(flags, f) is not None:
+            raise BrokerError(f"gh secret set --{f} is handled by the pod's gh, not sent to the broker")
+    values, key_id = (sealed.get("values"), sealed.get("key_id")) if isinstance(sealed, dict) else (None, None)
+    if not (pos and isinstance(values, dict) and set(pos) == set(values) and isinstance(key_id, str)
+            and all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9+/]+=*", v) for v in values.values())):
+        raise BrokerError("gh secret set: the sealed values don't match the secret names")
+    for name in pos:
+        if not SECRET_NAME.match(name):
+            raise BrokerError(f"not a secret name: {name} (letters, digits and _, not starting with a digit)")
+    org, env, user = opt(flags, "org"), opt(flags, "env"), has(flags, "user")
+    app = (opt(flags, "app") or ("codespaces" if user else "actions")).lower()
+    if app not in SECRET_APPS:
+        raise BrokerError(f"gh secret set --app: {app} isn't one of {', '.join(SECRET_APPS)}")
+    if sum(map(bool, (org, env, user))) > 1:
+        raise BrokerError("gh secret set: --org, --env and --user are each a different place")
+    repos = [r.strip() for v in optall(flags, "repos") if v for r in v.split(",") if r.strip()]
+    vis, none = (opt(flags, "visibility") or "").lower(), has(flags, "no-repos-selected")
+    extra, where = {}, base
+    if user:
+        if app != "codespaces":
+            raise BrokerError("a user secret is for codespaces only")
+        if vis or none:
+            raise BrokerError("--visibility and --no-repos-selected are for an organization secret")
+        at = "user/codespaces/secrets"
+        repos = [norm_repo(r) for r in repos]
+        where = "your user"
+    elif org:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", org):
+            raise BrokerError(f"not an organization: {org}")
+        at, where = f"orgs/{org.lower()}/{app}/secrets", org.lower()
+        repos = [norm_repo(r if "/" in r else f"{org}/{r}") for r in repos]
+        if repos or none:
+            if vis not in ("", "selected"):
+                raise BrokerError("--repos and --no-repos-selected need --visibility selected")
+            vis = "selected"
+        elif vis == "selected":  # as gh: which repositories, or none, must be said
+            raise BrokerError("--visibility selected needs --repos or --no-repos-selected")
+        if (vis or "private") not in ("all", "private", "selected"):
+            raise BrokerError(f"--visibility: {vis} isn't one of all, private, selected")
+        extra["visibility"] = vis or "private"
+        if extra["visibility"] != "selected":  # all or private: every such repository of the organization
+            req.bind("secret set", list(req.targets) + [("gh", f"{org.lower()}/*")])
+    else:
+        if repos or vis or none:
+            raise BrokerError("--repos, --visibility and --no-repos-selected are for an organization or user secret")
+        if env:
+            if app != "actions":
+                raise BrokerError("an environment secret is for actions only")
+            at, where = f"repos/{base}/environments/{urllib.parse.quote(env, safe='')}/secrets", f"{base} environment {env}"
+        else:
+            at = f"repos/{base}/{app}/secrets"
+    # The PUT paths are built here, not by gh: the current repository comes from the pod as it
+    # is (a gh:OWNER pattern covers acme/w/../../orgs/x), so each must be a plain OWNER/REPO.
+    for r in ([base] if not (org or user) else []) + repos:
+        if not (r and _PLAIN_REPO.fullmatch(r) and not {".", ".."} & set(r.split("/"))):
+            raise BrokerError(f"not a repository: {r} (expected OWNER/REPO)")
+    if repos:  # checked where it's set and at each repository it's for
+        req.bind("secret set", list(req.targets) + [("gh", r) for r in repos])
+    req.sealed = {"puts": [(name, f"{at}/{name}", {"encrypted_value": values[name], "key_id": key_id, **extra})
+                           for name in pos],
+                  # Repositories only when named (or --no-repos-selected): an empty list would take
+                  # an existing secret away from the repositories it's for.
+                  "repos": repos, "selected": bool(repos) or (vis == "selected" and none),
+                  "what": f"{SECRET_APPS[app]} secret", "where": where, "app": app}
+    req.display += "  (values sealed in the pod)"
+
+
+def set_secrets(sess, req, out):
+    """Store the sealed secrets: one PUT each, the repositories they're for looked up by id."""
+    plan, ids = req.sealed, []
+    for r in plan["repos"]:
+        got = (gh_query(sess, ["api", f"repos/{r}", "--jq", ".id"]) or "").strip()
+        if not got.isdigit():
+            out.msg(f"can't find the repository {r}")
+            return 1
+        ids.append(int(got))
+    env, code = gh_env(token_for(gh_user(sess))), 0
+    for name, path, body in plan["puts"]:
+        if plan["selected"]:
+            # Dependabot's API takes the ids as strings (as gh sends them), the others as numbers.
+            body = dict(body, selected_repository_ids=[str(i) for i in ids] if plan.get("app") == "dependabot" else ids)
+        try:
+            r = subprocess.run([gh_bin(), "api", "-X", "PUT", path, "--input", "-"], input=json.dumps(body).encode(),
+                               capture_output=True, env=env, cwd=BDIR / "home", timeout=60)
+        except subprocess.TimeoutExpired:
+            out.msg(f"setting {name} timed out")
+            code = 1
+            continue
+        if r.returncode:
+            out.data("err", r.stderr or f"setting {name} failed\n".encode())
+            code = r.returncode
+        else:
+            out.data("err", f"✓ Set {plan['what']} {name} for {plan['where']}\n".encode())
+    return code
 
 
 def check_host_paths(argv, work):
@@ -1202,6 +1337,7 @@ def handle_gh(h, sess, method):
         files = {k: base64.b64decode(v) for k, v in (r.get("files") or {}).items()}
         stdin = base64.b64decode(r["stdin"]) if r.get("stdin") is not None else None
         tty = int(r.get("tty") or 0)
+        sealed = r.get("sealed")
     except (ValueError, TypeError, KeyError):
         h.send_error(400)
         return
@@ -1214,7 +1350,7 @@ def handle_gh(h, sess, method):
     with tempfile.TemporaryDirectory(dir=BDIR / "tmp") as work:
         work = Path(work)
         try:
-            req = classify_gh(sess, argv, ctx, files, stdin, work)
+            req = classify_gh(sess, argv, ctx, files, stdin, work, sealed)
         except BrokerError as e:
             out.msg(str(e))
             out.send({"t": "exit", "code": 1})
@@ -1232,7 +1368,7 @@ def handle_gh(h, sess, method):
             return
         out.err = b""
         try:
-            code = run_gh(sess, req, tty, out, work)
+            code = set_secrets(sess, req, out) if getattr(req, "sealed", None) else run_gh(sess, req, tty, out, work)
             said = out.err.decode(errors="replace")
             up = None if code == 0 else github_refusal(sess, said) or {"by": "gh", "detail": said or f"exit {code}"}
         except BrokerError as e:

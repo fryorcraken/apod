@@ -60,6 +60,10 @@ SHIM = HERE / "broker/pod-shim"
 RID = "z3gqcJUoA1n9HaHKufZs5FCSGazv5"
 NID = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"
 REAL_GH = shutil.which("gh")
+# crypto_box_seal of "hello, sealed world" to the key pair whose secret key is bytes 0..31, with the
+# ephemeral secret key bytes 32..63 (from tweetnacl, its nonce from BLAKE2b as libsodium makes it).
+SEALED_VECTOR = ("358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254a961d3a7723b2fc6b46b193c"
+                 "85ed8133ed3abcf2bff60c1db02ba515a621436c4cf5f0")
 
 FAKE_GH = textwrap.dedent(f"""\
     #!/usr/bin/env python3
@@ -76,6 +80,15 @@ FAKE_GH = textwrap.dedent(f"""\
         print("\\r\\n" + json.dumps({{"login": who}})); sys.exit()
     if a[:2] == ["api", "user"]:
         print("octo"); sys.exit()
+    if a[:1] == ["api"] and a[1].endswith("/secrets/public-key"):  # the test's key pair (secret-key.json)
+        print(open("@UPSTREAM@/../secret-key.json").read()); sys.exit()
+    if a[:3] == ["api", "-X", "PUT"] and "/secrets/" in a[3]:  # a sealed secret stored: recorded
+        with open("@UPSTREAM@/../secret-puts", "a") as f:
+            f.write(json.dumps({{"path": a[3], "args": a[4:], "body": json.loads(sys.stdin.read()),
+                                "token": os.environ.get("GH_TOKEN")}}) + "\\n")
+        sys.exit()
+    if a[:1] == ["api"] and a[-2:] == ["--jq", ".id"]:  # a repository's id
+        print(1000 + len(a[1])); sys.exit()
     if any("needs-scope" in x for x in a):  # as gh says it of a token without read:project
         print("error: your authentication token is missing required scopes [read:project]\\n"
               "To request it, run:  gh auth refresh -s read:project", file=sys.stderr); sys.exit(1)
@@ -1147,6 +1160,135 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("not allowed by any level of what it acts on: gh:secret list", r.stderr)
         r = self.gh("extension", "list", expect=1)
         self.assertIn("never allowed", r.stderr)
+
+    def load_shim(self):
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+        loader = SourceFileLoader("pod_shim", str(SHIM))
+        m = module_from_spec(spec_from_loader("pod_shim", loader))
+        loader.exec_module(m)
+        return m
+
+    def unseal(self, m, sk, sealed):
+        """crypto_box_seal_open, with the shim's primitives: the plaintext, or None if the tag is wrong."""
+        sealed = base64.b64decode(sealed)
+        pk, epk = m.x25519(sk, (9).to_bytes(32, "little")), sealed[:32]
+        nonce = hashlib.blake2b(epk + pk, digest_size=24).digest()
+        key = m._salsa(m.x25519(sk, epk), bytes(16), hsalsa=True)
+        tag, ct = sealed[32:48], sealed[48:]
+        sub = m._salsa(key, nonce[:16], hsalsa=True)
+        stream = b"".join(m._salsa(sub, nonce[16:] + i.to_bytes(8, "little")) for i in range((len(ct) + 95) // 64))
+        if m._poly1305(ct, stream[:32]) != tag:
+            return None
+        return bytes(a ^ b for a, b in zip(ct, stream[32:]))
+
+    def test_sealing_matches_libsodium(self):
+        """The shim's X25519 (RFC 7748's vector) and crypto_box_seal (a vector from tweetnacl, with
+        a fixed ephemeral key)."""
+        m = self.load_shim()
+        self.assertEqual(m.x25519(bytes.fromhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4"),
+                                  bytes.fromhex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")).hex(),
+                         "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+        pk = m.x25519(bytes(range(32)), (9).to_bytes(32, "little"))
+        m.secrets.token_bytes = lambda n: bytes(range(32, 64))
+        self.assertEqual(m.seal(b"hello, sealed world", pk).hex(), SEALED_VECTOR)
+        self.assertEqual(self.unseal(m, bytes(range(32)), base64.b64encode(m.seal(b"x" * 300, pk))), b"x" * 300)
+
+    def test_env_file_read_as_godotenv(self):
+        """gh secret set -f reads the file as gh does: godotenv v1.5.1, gh's version (the expected
+        values are what it gives; the shim's port was also compared with it on generated files).
+        Its quirks too: the last " #" starts a comment, a backslash before a quote escapes it,
+        $NAME is only a name read before it, and an unquoted value's invalid UTF-8 is U+FFFD."""
+        m = self.load_shim()
+        text = (b'A=1\nB=${A}_x\nC="a\\tb"\nD=x # y # z\nE="C:\\\\" # "\nF="q\\"r"\nG=\'s $A\'\nH="m\nline  "\n'
+                b'I=$HOME\nJ="\\$A"\nK="x" # c\nL=caf\xe9\nM="caf\xe9"\n')
+        self.assertEqual(m.parse_dotenv(text), {
+            "A": b"1", "B": b"1_x", "C": b"atb", "D": b"x # y", "E": b'C:\\" # ', "F": b'q"r', "G": b"s $A",
+            "H": b"m\nline  ", "I": b"", "J": b"$A", "K": b"x", "L": "café".replace("é", "\ufffd").encode(),
+            "M": b"caf\xe9"})
+        for bad in (b'A="open\nB=2', b"A\nB=2", b"A-B=1"):
+            with self.assertRaises(SystemExit):
+                m.parse_dotenv(bad)
+
+    def test_secret_set_sealed_in_the_pod(self):
+        """gh secret set: the shim reads the value (piped, --body, an env file), seals it with the
+        public key it reads through the broker, and the broker PUTs only the ciphertext."""
+        m = self.load_shim()
+        sk = hashlib.sha256(b"test key").digest()
+        keyfile, puts = self.tmp / "secret-key.json", self.tmp / "secret-puts"
+        keyfile.write_text(json.dumps({"key_id": "568250167242549743",
+                                       "key": base64.b64encode(m.x25519(sk, (9).to_bytes(32, "little"))).decode()}))
+        self.addCleanup(puts.unlink, missing_ok=True)
+        sess = self.register("dev", ["gh:acme/widget", "gh-owner:acme"],
+                             toml='allow = ["gh:secret set", "gh:api GET /orgs/*/secrets/public-key"]\n')
+
+        def put():
+            got = [json.loads(x) for x in puts.read_text().splitlines()]
+            puts.unlink()
+            return got
+
+        r = self.gh("secret", "set", "API_TOKEN", sess=sess, input="piped s3cret\n")
+        self.assertIn("✓ Set Actions secret API_TOKEN for acme/widget", r.stderr)
+        [p] = put()
+        self.assertEqual((p["path"], p["args"], p["token"]),
+                         ("repos/acme/widget/actions/secrets/API_TOKEN", ["--input", "-"], "tok-agentbot"))
+        self.assertEqual(p["body"]["key_id"], "568250167242549743")
+        self.assertEqual(self.unseal(m, sk, p["body"]["encrypted_value"]), b"piped s3cret")
+        # The value never reaches the broker: not in its log, which says it was sealed.
+        log = self.P.log.read_text()
+        self.assertNotIn("s3cret", log)
+        self.assertIn("gh secret set API_TOKEN  (values sealed in the pod)", log)
+
+        self.gh("secret", "set", "-bfrom-body", "DEP", "--app=dependabot", "-R", "acme/widget", sess=sess)
+        [p] = put()
+        self.assertEqual(p["path"], "repos/acme/widget/dependabot/secrets/DEP")
+        self.assertEqual(self.unseal(m, sk, p["body"]["encrypted_value"]), b"from-body")
+
+        (self.work / "s.env").write_text('# comment\nexport ONE=1\nTWO="two\\nzq-lines" # note\nTHREE=\'a # b\'\nFOUR=plain # note\n')
+        self.addCleanup((self.work / "s.env").unlink)
+        self.gh("secret", "set", "-f", "s.env", "--env", "prod", sess=sess)
+        got = {p["path"]: self.unseal(m, sk, p["body"]["encrypted_value"]) for p in put()}
+        self.assertEqual(got, {"repos/acme/widget/environments/prod/secrets/ONE": b"1",
+                               "repos/acme/widget/environments/prod/secrets/TWO": b"two\nzq-lines",
+                               "repos/acme/widget/environments/prod/secrets/THREE": b"a # b",
+                               "repos/acme/widget/environments/prod/secrets/FOUR": b"plain"})
+        self.assertNotIn("zq-lines", self.P.log.read_text())
+
+        # An organization secret for some of its repositories: set at the owner, for each repository.
+        self.gh("secret", "set", "ORG_ONE", "--org", "acme", "--repos", "widget", "-b", "v", sess=sess)
+        [p] = put()
+        self.assertEqual(p["path"], "orgs/acme/actions/secrets/ORG_ONE")
+        self.assertEqual((p["body"]["visibility"], p["body"]["selected_repository_ids"]), ("selected", [1017]))
+        r = self.gh("secret", "set", "ORG_TWO", "--org", "acme", "--repos", "elsewhere", "-b", "v", sess=sess, expect=1)
+        self.assertIn("out of this session's scope: gh:acme/elsewhere", r.stderr)
+        # For all (or private) of its repositories: checked at every repository of the organization.
+        r = self.gh("secret", "set", "ORG_ALL", "--org", "acme", "--visibility", "all", "-b", "v", sess=sess, expect=1)
+        self.assertIn("out of this session's scope: gh:acme/*", r.stderr)
+        self.assertFalse(puts.exists())
+
+        # --no-store prints the sealed value; nothing is stored.
+        r = self.gh("secret", "set", "X", "--no-store", "-b", "shown", sess=sess)
+        self.assertEqual(self.unseal(m, sk, r.stdout.strip()), b"shown")
+        self.assertFalse(puts.exists())
+
+    def test_secret_set_refused_unsealed(self):
+        """A secret set that didn't come through the shim's sealing (the value in the clear) is refused."""
+        sess = self.register("dev", ["gh:acme/widget"], toml='allow = ["gh:secret set"]\n')
+        code = (f"import importlib.machinery as l, importlib.util as u, sys\n"
+                f"ld = l.SourceFileLoader('s', {str(SHIM)!r}); m = u.module_from_spec(u.spec_from_loader('s', ld))\n"
+                f"ld.exec_module(m); sys.exit(m.call(['secret', 'set', 'X', '--body', 'cl3ar-val']))\n")
+        r = subprocess.run([sys.executable, "-c", code], cwd=self.work, capture_output=True, text=True,
+                           env=dict(self.env, APOD_BROKER_SOCK=str(Path(sess["dir"]) / "broker.sock")))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("needs the value sealed in the pod", r.stderr)
+        self.assertNotIn("cl3ar-val", self.P.log.read_text())
+
+    def test_variable_set_reads_stdin(self):
+        sess = self.register("dev", ["gh:acme/widget"], toml='allow = ["gh:variable set"]\n')
+        out = self.ran("variable", "set", "V", sess=sess, input="piped value\n")
+        self.assertEqual((out["argv"], out["stdin"]), (["variable", "set", "V"], "piped value"))
+        out = self.ran("variable", "set", "V", "-b", "x", sess=sess, input="ignored")
+        self.assertEqual(out["stdin"], "")
 
     def test_approve_once_and_for_session(self):
         sess = self.register("dev", ["gh:acme/widget"])  # its own: approving raises the repository's level

@@ -9,6 +9,8 @@
   apod-ssh-connect   ssh's ProxyCommand: the broker connects to the host, if it's in scope
 """
 import base64
+import getpass
+import hashlib
 import http.client
 import json
 import os
@@ -18,6 +20,8 @@ import socket
 import subprocess
 import sys
 import threading
+import unicodedata
+import urllib.parse
 
 SOCK = os.environ.get("APOD_BROKER_SOCK", "/run/apod-broker/broker.sock")
 GH_REMOTE = re.compile(r"^(?:https?://(?:[^@/]+@)?github\.com/|(?:ssh://)?(?:git@)?(?:github\.com|github-[^:/]+)[:/])"
@@ -100,11 +104,16 @@ def files_for(argv):
     return files
 
 
-def call(argv, capture=False):
-    body = {"argv": argv, "ctx": context(), "files": files_for(argv),
-            "tty": (os.get_terminal_size(1).columns if sys.stdout.isatty() else 0) if not capture else 0}
-    if any(a == "-" or a.endswith("@-") for a in argv):
-        body["stdin"] = base64.b64encode(sys.stdin.buffer.read()).decode()
+def call(argv, capture=False, stdin=None, extra=None, files=True):
+    """Run gh through the broker. stdin: what gh reads (by default the pod's, when an argument is
+    "-"); extra: more fields for the broker (sealed secrets); files: whether to send the files the
+    arguments name (not for a sealed secret set: a file named like a secret may hold its value)."""
+    body = {"argv": argv, "ctx": context(), "files": files_for(argv) if files else {},
+            "tty": (os.get_terminal_size(1).columns if sys.stdout.isatty() else 0) if not capture else 0, **(extra or {})}
+    if stdin is None and any(a == "-" or a.endswith("@-") for a in argv):
+        stdin = sys.stdin.buffer.read()
+    if stdin is not None:
+        body["stdin"] = base64.b64encode(stdin).decode()
     try:
         c = UnixHTTP()
         c.request("POST", "/gh", json.dumps(body), {"Content-Type": "application/json"})
@@ -211,7 +220,374 @@ def gh(argv):
         return repo_clone(argv[argv.index("clone") + 1:])
     if words[:2] in (["pr", "checkout"], ["co"]) and "--help" not in argv:
         return pr_checkout(argv[argv.index(words[1] if words[0] == "pr" else "co") + 1:])
+    # gh secret -R OWNER/REPO set ...: gh takes set's flags before set too (gh secret -b VALUE set
+    # NAME, --env prod); their values are no words. Missing one would send the value to the broker
+    # unsealed.
+    group = [a for i, a in enumerate(argv) if not a.startswith("-") and (i == 0 or not takes_value(argv[i - 1]))]
+    if group[:2] == ["secret", "set"]:
+        # Help alone: a value given with it (gh secret set X -b VALUE --help) would reach the
+        # broker unsealed.
+        return call(["secret", "set", "--help"]) if {"-h", "--help"} & set(argv) else secret_set(argv)
+    if group[:2] == ["variable", "set"] and not {"-h", "--help"} & set(argv):
+        return variable_set(argv)
     return call(argv)
+
+
+# ---------------------------------------------------------------------------------------------
+# gh secret set: the value is sealed here, with the public key of where it goes, as gh does it
+# (libsodium's crypto_box_seal), so the broker only ever sees ciphertext. Standard library only.
+
+_P = 2 ** 255 - 19
+_M32 = 0xffffffff
+_SIGMA = (0x61707865, 0x3320646e, 0x79622d32, 0x6b206574)  # "expand 32-byte k"
+
+
+def x25519(k, u):
+    """RFC 7748 scalar multiplication."""
+    k = bytearray(k)
+    k[0] &= 248
+    k[31] = (k[31] & 127) | 64
+    k = int.from_bytes(k, "little")
+    x1 = int.from_bytes(u, "little") & ((1 << 255) - 1)
+    x2, z2, x3, z3, swap = 1, 0, x1, 1, 0
+    for t in reversed(range(255)):
+        bit = (k >> t) & 1
+        if swap ^ bit:
+            x2, x3, z2, z3 = x3, x2, z3, z2
+        swap = bit
+        a, b, c, d = x2 + z2, x2 - z2, x3 + z3, x3 - z3
+        aa, bb, da, cb = a * a % _P, b * b % _P, d * a % _P, c * b % _P
+        e = aa - bb
+        x3, z3 = (da + cb) ** 2 % _P, x1 * (da - cb) ** 2 % _P
+        x2, z2 = aa * bb % _P, e * (aa + 121665 * e) % _P
+    if swap:
+        x2, z2 = x3, z3
+    return (x2 * pow(z2, _P - 2, _P) % _P).to_bytes(32, "little")
+
+
+def _salsa(key, inp, hsalsa=False):
+    """The Salsa20 core on a 32-byte key and 16 bytes of input (nonce and counter): a 64-byte
+    block, or HSalsa20's 32 bytes."""
+    k, n = [int.from_bytes(key[i:i + 4], "little") for i in range(0, 32, 4)], \
+        [int.from_bytes(inp[i:i + 4], "little") for i in range(0, 16, 4)]
+    s = [_SIGMA[0], *k[:4], _SIGMA[1], *n, _SIGMA[2], *k[4:], _SIGMA[3]]
+    x = list(s)
+    for _ in range(10):
+        for a, b, c, d in ((0, 4, 8, 12), (5, 9, 13, 1), (10, 14, 2, 6), (15, 3, 7, 11),
+                           (0, 1, 2, 3), (5, 6, 7, 4), (10, 11, 8, 9), (15, 12, 13, 14)):
+            for dst, p, q, r in ((b, a, d, 7), (c, b, a, 9), (d, c, b, 13), (a, d, c, 18)):
+                v = (x[p] + x[q]) & _M32
+                x[dst] ^= ((v << r) | (v >> (32 - r))) & _M32
+    if hsalsa:
+        return b"".join(x[i].to_bytes(4, "little") for i in (0, 5, 10, 15, 6, 7, 8, 9))
+    return b"".join(((x[i] + s[i]) & _M32).to_bytes(4, "little") for i in range(16))
+
+
+def _poly1305(msg, key):
+    r = int.from_bytes(key[:16], "little") & 0x0ffffffc0ffffffc0ffffffc0fffffff
+    acc, p = 0, (1 << 130) - 5
+    for i in range(0, len(msg), 16):
+        acc = (acc + int.from_bytes(msg[i:i + 16] + b"\x01", "little")) * r % p
+    return ((acc + int.from_bytes(key[16:], "little")) & ((1 << 128) - 1)).to_bytes(16, "little")
+
+
+def secretbox(msg, nonce, key):
+    """XSalsa20-Poly1305 (crypto_secretbox): the tag, then the ciphertext."""
+    sub = _salsa(key, nonce[:16], hsalsa=True)
+    stream = b"".join(_salsa(sub, nonce[16:24] + i.to_bytes(8, "little")) for i in range((len(msg) + 32 + 63) // 64))
+    ct = bytes(a ^ b for a, b in zip(msg, stream[32:]))
+    return _poly1305(ct, stream[:32]) + ct
+
+
+def seal(msg, pk):
+    """crypto_box_seal: an ephemeral key pair, the nonce from both public keys."""
+    esk = secrets.token_bytes(32)
+    epk = x25519(esk, (9).to_bytes(32, "little"))
+    nonce = hashlib.blake2b(epk + pk, digest_size=24).digest()
+    shared = x25519(esk, pk)
+    if shared == bytes(32):  # a low-order key (libsodium refuses it too): anyone could open the box
+        sys.exit("gh (apod): GitHub's public key for the secret isn't a usable key")
+    return epk + secretbox(msg, nonce, _salsa(shared, bytes(16), hsalsa=True))
+
+
+# gh reads --env-file with godotenv v1.5.1 (its go.mod): what follows is its parser.go, function
+# by function, on bytes as Go has them. Its quirks are kept on purpose (a name may be empty, text
+# after a closing quote starts the next statement): the point is to read a file as gh would.
+def _go_runes(b):
+    """[(byte offset, rune, width)] as Go ranges over a string: an invalid byte is U+FFFD, width 1."""
+    out, i = [], 0
+    while i < len(b):
+        c = b[i]
+        n = 1 if c < 0x80 else 2 if 0xc2 <= c <= 0xdf else 3 if 0xe0 <= c <= 0xef else 4 if 0xf0 <= c <= 0xf4 else 0
+        try:
+            r = b[i:i + n].decode("utf-8") if n else None
+        except UnicodeDecodeError:
+            r = None
+        if r is None or len(r) != 1:
+            out.append((i, "\ufffd", 1))
+            i += 1
+        else:
+            out.append((i, r, n))
+            i += n
+    return out
+
+
+def _go_is_space(r):  # godotenv's isSpace: no line breaks
+    return r in "\t\v\f\r \x85\xa0"
+
+
+def _go_unicode_space(r):  # Go's unicode.IsSpace
+    return r in "\t\n\v\f\r \x85\xa0" or (r > "\xff" and unicodedata.category(r) == "Zs")
+
+
+def _go_index(b, pred):
+    return next((i for i, r, _ in _go_runes(b) if pred(r)), -1)
+
+
+def _go_trim_left(b, pred):
+    i = _go_index(b, lambda r: not pred(r))
+    return b"" if i == -1 else b[i:]
+
+
+def _go_trim_right(b, pred):
+    keep = [i + w for i, r, w in _go_runes(b) if not pred(r)]
+    return b[:keep[-1]] if keep else b""
+
+
+_DOTENV_ESCAPE = re.compile(rb"\\.")
+_DOTENV_VAR = re.compile(rb"(\\)?(\$)(\()?\{?([A-Z0-9_]+)?\}?")
+_DOTENV_UNESCAPE = re.compile(rb"\\([^$])")
+
+
+def _dotenv_escapes(v):
+    v = _DOTENV_ESCAPE.sub(lambda m: {b"\\n": b"\n", b"\\r": b"\r"}.get(m.group(0), m.group(0)), v)
+    return _DOTENV_UNESCAPE.sub(rb"\1", v)
+
+
+def _dotenv_expand(v, seen):
+    def var(m):
+        if m.group(1) == b"\\":
+            return m.group(0)[1:]
+        if m.group(4):
+            return seen.get(m.group(4), b"")
+        return m.group(0)
+    return _DOTENV_VAR.sub(var, v)
+
+
+def parse_dotenv(src):
+    """An env file's bytes -> {name: value bytes}, as gh's godotenv reads them; exits on what
+    godotenv refuses (without printing the file's text: it holds secrets)."""
+    out, src = {}, src.replace(b"\r\n", b"\n")
+    while True:
+        # getStatementStart: skip spaces, and comment lines.
+        while True:
+            pos = _go_index(src, lambda r: not _go_unicode_space(r))
+            if pos == -1:
+                return {k.decode("utf-8", "surrogateescape"): v for k, v in out.items()}
+            src = src[pos:]
+            if src[:1] != b"#":
+                break
+            pos = src.find(b"\n")
+            if pos == -1:
+                return {k.decode("utf-8", "surrogateescape"): v for k, v in out.items()}
+            src = src[pos:]
+        # locateKeyName
+        src = _go_trim_left(src, _go_is_space)
+        if src.startswith(b"export"):
+            rest = src[len(b"export"):]
+            if _go_index(rest, _go_is_space) == 0:
+                src = _go_trim_left(rest, _go_is_space)
+        key, offset = b"", 0
+        for i, c in enumerate(src):  # byte by byte, each byte as a rune, as godotenv does
+            r = chr(c)
+            if _go_is_space(r):
+                continue
+            if r in "=:":
+                key, offset = src[:i], i + 1
+                break
+            if r != "_" and not (unicodedata.category(r)[0] == "L" or unicodedata.category(r) in ("Nd", "Nl", "No")
+                                 or r == "."):
+                sys.exit("gh (apod): can't read the env file: an unexpected character in a variable name")
+        if not src:
+            sys.exit("gh (apod): can't read the env file: zero length string")
+        key = _go_trim_right(key, _go_unicode_space)
+        src = _go_trim_left(src[offset:], _go_is_space)
+        # extractVarValue
+        if src[:1] not in (b'"', b"'"):
+            eol = next((i for i, c in enumerate(src) if c in b"\n\r"), -1)
+            if eol == -1:
+                eol = len(src)
+                if eol == 0:
+                    out[key] = b""
+                    continue
+            line = "".join(r for _, r, _ in _go_runes(src[:eol])).encode("utf-8", "surrogatepass")
+            runes = list(line.decode("utf-8", "surrogatepass"))
+            end = len(runes)
+            if end:  # from the last # with a space before it
+                for i in range(end - 1, -1, -1):
+                    if runes[i] == "#" and i > 0 and _go_is_space(runes[i - 1]):
+                        end = i
+                        break
+            value = "".join(runes[:end]).strip("\t\v\f\r \x85\xa0").encode("utf-8", "surrogatepass")
+            out[key] = _dotenv_expand(value, out) if runes else b""
+            src = src[eol:]
+            continue
+        quote = src[0]
+        for i in range(1, len(src)):
+            if src[i] != quote or src[i - 1] == ord("\\"):
+                continue
+            value = src[:i].rstrip(bytes([quote])).lstrip(bytes([quote]))
+            if quote == ord('"'):
+                value = _dotenv_expand(_dotenv_escapes(value), out)
+            out[key] = value
+            src = src[i + 1:]
+            break
+        else:
+            sys.exit("gh (apod): can't read the env file: a quoted value isn't closed")
+
+
+# gh secret set's flags (gh secret set --help): those with a value, and the switches.
+SECRET_OPTS = {"a": "app", "b": "body", "e": "env", "f": "env-file", "o": "org", "r": "repos", "v": "visibility",
+               "R": "repo"}
+SECRET_SWITCHES = {"u": "user", "no-store": "no-store", "no-repos-selected": "no-repos-selected"}
+
+
+def parse_set(argv, words=("secret", "set")):
+    """gh secret/variable set's command line, as pflag reads it: [(flag, value)], positionals."""
+    args = list(argv)
+    for w in words:
+        args.remove(w)
+    flags, pos, i = [], [], 0
+    long_opts, long_sw = set(SECRET_OPTS.values()), set(SECRET_SWITCHES.values())
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            pos += args[i:]
+            break
+        if a.startswith("--"):
+            k, eq, v = a[2:].partition("=")
+            if k in long_sw:
+                flags.append((k, v if eq else "true"))
+            elif k in long_opts:
+                if not eq:
+                    if i >= len(args):
+                        sys.exit(f"gh (apod): flag needs an argument: --{k}")
+                    v, i = args[i], i + 1
+                flags.append((k, v))
+            else:
+                sys.exit(f"gh (apod): unknown flag: --{k}")
+        elif a.startswith("-") and a != "-":
+            j = 1
+            while j < len(a):
+                c = a[j]
+                if c in SECRET_SWITCHES:
+                    flags.append((SECRET_SWITCHES[c], "true"))
+                    j += 1
+                elif c in SECRET_OPTS:
+                    v = a[j + 1:]
+                    if v.startswith("="):
+                        v = v[1:]
+                    elif not v:
+                        if i >= len(args):
+                            sys.exit(f"gh (apod): flag needs an argument: -{c}")
+                        v, i = args[i], i + 1
+                    flags.append((SECRET_OPTS[c], v))
+                    break
+                else:
+                    sys.exit(f"gh (apod): unknown shorthand flag: '{c}' in {a}")
+        else:
+            pos.append(a)
+    return flags, pos
+
+
+def takes_value(a):
+    """Whether gh secret/variable set takes the next argument as this one's value (-b, --env,
+    -ub)."""
+    if a.startswith("--"):
+        return "=" not in a and a[2:] in SECRET_OPTS.values()
+    if a.startswith("-"):
+        for j, c in enumerate(a[1:], 1):
+            if c in SECRET_OPTS:
+                return j == len(a) - 1
+            if c not in SECRET_SWITCHES:
+                return False
+    return False
+
+
+def last(flags, name):
+    vals = [v for k, v in flags if k == name]
+    return vals[-1] if vals else None
+
+
+def read_value(what):
+    """The value gh would read when --body doesn't give it: a prompt on a terminal (hidden for a
+    secret), else standard input, without its trailing newlines."""
+    if sys.stdin.isatty():
+        try:
+            v = getpass.getpass(f"? Paste your {what}: ") if what == "secret" else input(f"? Paste your {what}: ")
+        except (EOFError, KeyboardInterrupt):
+            sys.exit(1)
+        return v.encode()
+    return sys.stdin.buffer.read().rstrip(b"\r\n")
+
+
+def secret_set(argv):
+    flags, pos = parse_set(argv)
+    switch = lambda k: (last(flags, k) or "false") not in ("false", "0")
+    envfile, body = last(flags, "env-file"), last(flags, "body")
+    if envfile:
+        if pos or body:
+            sys.exit("gh (apod): gh secret set takes a name and value, or --env-file, not both")
+        try:
+            data = sys.stdin.buffer.read() if envfile == "-" else open(envfile, "rb").read()
+        except OSError as e:
+            sys.exit(f"gh (apod): can't read {envfile}: {e.strerror}")
+        values = parse_dotenv(data)
+        if not values:
+            sys.exit(f"gh (apod): no secrets in {envfile}")
+    elif len(pos) != 1:
+        sys.exit("usage: gh secret set <secret-name> [flags]")
+    else:
+        values = {pos[0]: os.fsencode(body) if body else read_value("secret")}
+    # The public key of where the secrets go, read through the broker (for a repository: gh's read level).
+    org, env, user = last(flags, "org"), last(flags, "env"), switch("user")
+    app = (last(flags, "app") or ("codespaces" if user else "actions")).lower()
+    repo = last(flags, "repo")
+    if repo:
+        repo = remote_repo(repo) or "/".join(repo.rstrip("/").split("/")[-2:])
+    repo = repo or "{owner}/{repo}"
+    q = lambda s: urllib.parse.quote(s, safe="")
+    keypath = ("user/codespaces/secrets/public-key" if user else
+               f"orgs/{q(org)}/{q(app)}/secrets/public-key" if org else
+               f"repos/{repo}/environments/{q(env)}/secrets/public-key" if env else
+               f"repos/{repo}/{q(app)}/secrets/public-key")
+    code, out = call(["api", keypath], capture=True)
+    if code:
+        return code
+    try:
+        key = json.loads(out)
+        pk, key_id = base64.b64decode(key["key"]), str(key["key_id"])
+        assert len(pk) == 32
+    except (ValueError, KeyError, TypeError, AssertionError):
+        sys.exit("gh (apod): GitHub's public key for the secret didn't make sense")
+    sealed = {k: base64.b64encode(seal(v, pk)).decode() for k, v in values.items()}
+    if switch("no-store"):
+        for v in sealed.values():
+            print(v)
+        return 0
+    rest = [f"--{k}={v}" for k, v in flags if k not in ("body", "env-file", "no-store")]
+    return call(["secret", "set", *values, *rest], extra={"sealed": {"key_id": key_id, "values": sealed}},
+                files=False)
+
+
+def variable_set(argv):
+    """gh variable set: as gh, but the value read here (gh on the host has no terminal, nor the
+    pod's standard input)."""
+    flags, pos = parse_set(argv, ("variable", "set"))
+    if last(flags, "body") or last(flags, "env-file") or len(pos) != 1:
+        return call(argv)
+    return call(argv, stdin=read_value("variable"))
 
 
 # ---------------------------------------------------------------------------------------------

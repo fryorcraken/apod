@@ -1737,8 +1737,9 @@ def unregister(sid):
 
 
 # What apod and a running broker agree on: the names in registrations, sessions and events. A broker
-# started by an apod that disagrees is told to restart (ensure). 2: "identity" for "profile".
-PROTOCOL = 2
+# started by an apod that disagrees is told to restart (ensure). 2: "identity" for "profile". 3: gh
+# secret set sealed in the pod (a broker before it would drop the sealed values and store an empty one).
+PROTOCOL = 3
 
 
 def state():
@@ -2106,8 +2107,8 @@ def broker_state():
 
 def check_protocol(st):
     if st.get("protocol") != PROTOCOL:
-        sys.exit("apod-broker: the running broker is from another version of apod (sessions and approvals "
-                 "are named differently): run `apod broker restart`, or `apod broker stop` first. Pods "
+        sys.exit("apod-broker: the running broker is from another version of apod (it names sessions and "
+                 "approvals, or reads requests, differently): run `apod broker restart`, or `apod broker stop` first. Pods "
                  "already running keep their sessions across a restart.")
 
 

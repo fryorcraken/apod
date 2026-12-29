@@ -245,6 +245,18 @@ repository and branch and the contents of files a command names (`--body-file`, 
 `gh pr checkout` run locally through git; `gh pr create --fill` isn't available (pass `--title`
 and `--body`).
 
+**Secrets.** `gh secret set` seals the value in the pod, as gh does, with the public key of where
+it goes (read through the broker: at `read` for a repository's or environment's key; an
+organization's or the user's waits for approval, or `allow` it, such as
+`"gh:api GET /orgs/*/secrets/public-key"`), and sends the broker only the names and the
+ciphertext: the value is in neither the broker's log nor the approval prompt. The value comes
+from `--body`, piped standard input, `--env-file`, or a hidden prompt; `--no-store` prints the
+sealed value. `gh secret set` itself is in no level: `allow` it (`"gh:secret set"`) or approve
+it. An organization secret is checked at the organization (`gh-owner:ORG`) and at each
+repository `--repos` names, or at all of them (`gh:ORG`) for `--visibility all` or `private`; a
+user secret at your account. `gh variable set` reads piped
+standard input too (or prompts), and sends the value as is: variables aren't secret.
+
 **When GitHub refuses what the scope allowed** (the account's token lacks the `workflow` scope a
 push of `.github/workflows/` needs, the account can't write there, a protected branch), the
 broker tells the agent why and whether it can fix it, and shows what only you can fix under

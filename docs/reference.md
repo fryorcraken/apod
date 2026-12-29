@@ -351,7 +351,12 @@ extension binds it to); the other targets need only be in scope ([guide](guides.
   `config`, `extension`, `alias`, `ssh-key`, `gpg-key`, `codespace`, `browse`, `repo deploy-key
   add`, and GraphQL subscriptions; `repo set-default`, `run download`, `release download` and
   `gist clone` (they need the pod's files); `pr checkout` and `repo clone` run in the pod
-  instead, through git. Links in titles and bodies aren't targets.
+  instead, through git. `secret` and `variable` commands with `--org` target the organization
+  (`gh-owner:ORG`), `secret` with `--user` the account; `secret set` and `variable set` also
+  target the repositories `--repos` names, or every repository of the organization (`gh:ORG`) for
+  `--visibility all` or `private`. `secret set` reaches the broker sealed (the pod's gh encrypts
+  the values with the public key it reads through `gh api`, an action of its own): one that
+  isn't is refused. Links in titles and bodies aren't targets.
 - **gh-api** (`gh:` actions, as for `gh api`): a request to `https://api.github.com` by method
   and path, or GraphQL by top-level field; shown as `METHOD https://api.github.com/... (direct)`.
   It never waits for approval: what the scope's levels don't allow is refused at once.
