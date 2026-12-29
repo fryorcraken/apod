@@ -4186,4 +4186,6 @@ class IdentityLoaderTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(HERE / "tests"))
+    from test_elevate import ElevateTest, ElevateUnitTest  # noqa: F401 (CI runs this file)
     unittest.main(verbosity=2)

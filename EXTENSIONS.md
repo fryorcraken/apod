@@ -340,7 +340,7 @@ The pod side needs no changes to `apod`: at registration a provider says what to
   - A file with a shipped extension's name (`ssh.py`) replaces it.
   - An empty file with that name turns it off.
   - A name can't be one of Python's own modules (`json.py`) or the broker's (`api`, `core`,
-    `gitwire`, `tui`).
+    `elevate`, `gitwire`, `herdr`, `sshhost`, `tui`).
 
 The shipped names load first (your file, where you replace one), then the rest, each in name
 order. Extensions import each other by name: `github` does `from gh import gh_query`, so a

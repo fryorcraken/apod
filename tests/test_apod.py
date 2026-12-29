@@ -1968,6 +1968,59 @@ class ResumeTest(Launcher, unittest.TestCase):
         self.assertEqual(self.last_opts(), ["bot", "-p", "job", "--scope", "gh:acme/gadget"])
 
 
+class ElevateLaunchTest(ResumeTest):
+    """--elevate: what the broker gets, and what's recorded for a resume: never a time."""
+    test_names = ("test_elevate_isnt_approved_again_by_a_resume", "test_elevate_needs_the_broker")
+
+    @classmethod
+    def make_identities(cls):
+        cls.toml_identity("bot", f'[gh]\nuser = "agentbot"\n[ssh]\nkey = "{cls.tmp}/key"\n')
+        pub = " ".join((cls.tmp / "key.pub").read_text().split()[:2])  # stands in for a host key
+        (cls.tmp / "known_hosts").write_text(f"q.example {pub}\n")
+        (cls.tmp / "ssh_config").write_text(f"Host q\n  HostName q.example\nHost *\n  UserKnownHostsFile {cls.tmp}/known_hosts\n")
+        cls.env["APOD_SSH_CONFIG"] = str(cls.tmp / "ssh_config")
+        cls.P.config_file.write_text('[elevate]\ntargets = ["ssh:root@q"]\n')
+
+    def windows(self):
+        """The windows approved at launch, which the broker has while the pod runs (the stub's is over
+        at once): from its log."""
+        recs = [json.loads(x) for x in self.P.log.read_text().splitlines()] if self.P.log.exists() else []
+        return [r["request"] for r in recs if r.get("decision") == "approved at launch"]
+
+    def test_elevate_isnt_approved_again_by_a_resume(self):
+        self.launched("--elevate", "ssh:root@q=20m")
+        self.assertIn("Approved at launch: ssh:root@q for 20m", self.log.read_text())
+        self.assertEqual(self.windows(), ["window on ssh:root@q, 20m"])
+        self.assertEqual(self.last_opts(), ["bot", "--elevate", "ssh:root@q"])
+        # One recorded with a time all the same (an edited history) loses it.
+        self.P.history.write_text(self.P.history.read_text().replace('"ssh:root@q"', '"ssh:root@q=4h"'))
+        argv, _ = self.resume("--latest", str(self.proj))
+        self.assertTrue(any(a.endswith(":/usr/local/bin/apod-elevate:ro") for a in argv), argv)
+        self.assertNotIn("Approved at launch", self.log.read_text())
+        self.assertEqual(len(self.windows()), 1)
+        self.assertEqual(self.last_opts(), ["bot", "--elevate", "ssh:root@q"])
+        # Given on the resume, it's a new approval.
+        self.resume("--latest", "--elevate", "ssh:root@q=5m", str(self.proj))
+        self.assertEqual(self.windows()[1:], ["window on ssh:root@q, 5m"])
+        self.assertEqual(self.last_opts(), ["bot", "--elevate", "ssh:root@q"])
+
+    def test_elevate_needs_the_broker(self):
+        _, err = self.launch("bot", "--no-broker", "--elevate", "ssh:root@q", expect=2)
+        self.assertIn("--elevate and --gh-user need the broker", err)
+        argv, err = self.launch("bot", "--elevate", "ssh:root@q=5h", expect=2)
+        self.assertEqual(argv, [])
+        self.assertIn("--elevate ssh:root@q=5h: 5h is over the longest a window can be, 4h", err)
+
+
+def load_tests(loader, tests, pattern):
+    """All of them, but ResumeTest's own tests once (ElevateLaunchTest only borrows its helpers)."""
+    out = unittest.TestSuite()
+    for t in (t for s in tests for t in s):
+        if type(t) is not ElevateLaunchTest or t._testMethodName in t.test_names:
+            out.addTest(t)
+    return out
+
+
 class ProgramResumeTest(Launcher, unittest.TestCase):
     """OSC 7577 (the Program Resume Protocol): in a terminal that gives a token, a Claude launch
     reports how to resume its session, signed with the token, which nothing apod starts gets; and
@@ -2650,6 +2703,7 @@ class ZshCompletionTest(unittest.TestCase):
         (cls.tmp / "bin/apod").write_text(
             "#!/bin/sh\ncase $1 in\n"
             "--list-scopes) printf 'gh\\tread triage write maintain\\tgh:OWNER/REPO\\nssh\\t-\\tssh:HOST\\n' ;;\n"
+            "--list-elevate) echo ssh:root@q ;;\n"
             "--list-presets) echo job ;;\n--list-connectors) echo todoist ;;\n--list-identities) echo bot ;;\nesac\n")
         (cls.tmp / "bin/apod").chmod(0o755)
         (cls.tmp / "driver.zsh").write_text(ZSH_DRIVER)
@@ -2675,6 +2729,10 @@ class ZshCompletionTest(unittest.TestCase):
                                  rf"^{cmd} gh:acme/widget:(read|triage|write|maintain) $")
                 self.assertEqual(self.complete(f"{cmd} ss", "\t"), f"{cmd} ssh:")
                 self.assertEqual(self.complete(f"{cmd} gh:acme/wid", "\t"), f"{cmd} gh:acme/widget")
+
+    def test_elevate(self):
+        for cmd in ("apod bot --elevate", "apod resume --elevate"):  # no space after it: =TIME may follow
+            self.assertEqual(self.complete(f"{cmd} ss", "\t"), f"{cmd} ssh:root@q")
 
 
 if __name__ == "__main__":

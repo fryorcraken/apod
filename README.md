@@ -194,7 +194,9 @@ Everything the broker does for a pod is an extension, each with its own guide:
   `[rad] autodetect = true` ([Radicle](docs/guides.md#radicle)).
 - **git-sign:** commit and tag signatures with a key the broker holds
   ([Signing commits](docs/guides.md#signing-commits)).
-- **ssh:** logins to the hosts in scope with the broker's agent ([ssh](docs/guides.md#ssh)).
+- **ssh:** logins to the hosts in scope with the broker's agent ([ssh](docs/guides.md#ssh)); root,
+  where you say so, for one approved command or a limited time only
+  ([privileged hosts](docs/guides.md#privileged-hosts-root-for-one-command-or-for-a-while)).
 - **notify:** desktop notifications from the pod ([Notifications](docs/guides.md#notifications)).
 - **gh-api:** `api.github.com` from the pod through the broker, for tools that call GitHub's API
   themselves, like Claude Code's PR status; off until `[gh-api] enabled = true`

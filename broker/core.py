@@ -153,7 +153,7 @@ class Provider:
 
 
 # roles.toml keys, core's targets, and the tables of an identity.toml or config.toml that aren't an extension's
-RESERVED_NAMES = {"allow", "deny", "default_level", "description", "unscoped", "keys", *identities.OWN_TABLES,
+RESERVED_NAMES = {"allow", "deny", "default_level", "description", "unscoped", "keys", "elevate", *identities.OWN_TABLES,
                   *settings.TABLES}
 
 
@@ -352,7 +352,7 @@ def extension_files():
         for f in sorted(d.glob("*.py")) if d.is_dir() else []:
             # Extensions are imported by name, so one can't take the name of a module the broker
             # or Python uses (json.py would replace json for everything).
-            if f.stem in sys.stdlib_module_names or f.stem in ("api", "core", "desktopnotify", "gitwire", "herdr", "tui") or not f.stem.isidentifier():
+            if f.stem in sys.stdlib_module_names or f.stem in ("api", "core", "desktopnotify", "elevate", "gitwire", "herdr", "sshhost", "tui") or not f.stem.isidentifier():
                 print(f"apod-broker: extension {f} not loaded: {f.stem} is the name of a Python or broker module",
                       file=sys.stderr, flush=True)
                 continue
@@ -767,6 +767,8 @@ class Session:
                      f"the host, then fails. Before such a step, tell the user what you need and why; if it fails, "
                      f"ask them to approve it (or widen the scope) and retry once they say it is allowed. "
                      f"gh auth status shows the current permissions, including approvals made since launch.")
+        if "ssh" in (self.cfg.get("_providers") or []):
+            lines += [t for t in [elevate().describe(self)] if t]
         return "\n".join(lines)
 
     def accounts(self):
@@ -856,6 +858,13 @@ def log_event(ev):
 class Pending:
     def __init__(self, ev):
         self.ev, self.done, self.decision = ev, threading.Event(), None
+        self.seconds = None  # how long, for a decision "window" (elevate.py)
+
+
+def elevate():
+    """elevate.py: privileged ssh targets. (It imports this module, so not at the top.)"""
+    import elevate as m
+    return m
 
 
 HARD_DENY = []  # extended by providers: never allowed, whatever the role or grants say
@@ -966,9 +975,25 @@ def authorize(sess, req, ev, waiting=None, ask=True):
     if verdict == "allow":
         ev["decision"] = "allowed"
         return True
-    if verdict == "deny" or ASK_TIMEOUT <= 0 or not ask:
+    if verdict == "deny" or not ask:
         ev["decision"] = "denied" if verdict == "deny" else "rejected"
         return False
+    p = wait_for_user(sess, ev, waiting)
+    if p is None:
+        return False
+    if p.decision == "deny":
+        ev["decision"] = "denied by you"
+        return False
+    ev["decision"] = f"approved ({p.decision})"
+    return True
+
+
+def wait_for_user(sess, ev, waiting=None):
+    """Show a request to the user and wait for the answer: the Pending with its decision, or None
+    (with the event's decision set) when there's none in time."""
+    if ASK_TIMEOUT <= 0:
+        ev["decision"] = "rejected"
+        return None
     p = Pending(ev)
     with LOCK:
         PENDING[ev["id"]] = p
@@ -986,12 +1011,8 @@ def authorize(sess, req, ev, waiting=None, ask=True):
         PENDING.pop(ev["id"], None)
     if not got:
         ev["decision"] = "timed out"
-        return False
-    if p.decision == "deny":
-        ev["decision"] = "denied by you"
-        return False
-    ev["decision"] = f"approved ({p.decision})"
-    return True
+        return None
+    return p
 
 
 def check(sess, req, waiting=None, extra=None, ask=True):
@@ -1161,11 +1182,11 @@ def agent_refusal(text, by):
     return None
 
 
-def event_for(sess, req, within=600, again=True):
+def event_for(sess, req, within=600, again=True, decision="allowed", reason=""):
     """The event of a request the broker let through without checking it again, to hang an
     outcome on: for a later round of one operation (a fetch's negotiation, again=True), the
     newest allowed one of this session with the same display; else (a push's ref advertisement
-    in scope, again=False) a new one, allowed and logged."""
+    in scope, again=False) a new one, allowed (or another decision, with its reason) and logged."""
     with LOCK:
         events = list(EVENTS) if again else []
     for e in reversed(events):
@@ -1173,30 +1194,44 @@ def event_for(sess, req, within=600, again=True):
                 and e["decision"].startswith(("allowed", "approved")):
             return e
     ev = new_event(sess, req)
-    ev["decision"] = "allowed"
+    ev.update(decision=decision, reason=reason)
     log_event(ev)
     return ev
 
 
-def decide(eid, how):
+def decide(eid, how, time=None):
     """Approve (once, for the session, or for the identity) or deny a request. Approving for the
     session raises the levels of the request's targets (adding each target's own entry, never
     the pattern's) and adds the actions no level holds to the session's allow; for the identity,
     the same, also saved in grants.json for the identity's later launches. Approving a past
-    request that way lets a retry through."""
-    if how not in ("once", "session", "identity", "deny"):
+    request that way lets a retry through. A request about a privileged target (elevate.py) is
+    approved once or for a "window" (of TIME, "30m"; None: as long as it asked) only."""
+    if how not in ("once", "session", "identity", "deny", "window"):
         raise BrokerError(f"unknown decision {how}")
     with LOCK:
         p = PENDING.get(eid)
         ev = p.ev if p else next((e for e in EVENTS if e["id"] == eid), None)
         if ev is None:
             raise BrokerError(f"no request {eid}")
+        if ev.get("elevate"):
+            if not p:
+                raise BrokerError(f"request {eid} is no longer waiting, and what's privileged can't be allowed "
+                                  f"afterwards: the agent has to ask again")
+            p.seconds = elevate().check_decision(ev, how, time)
+            p.decision = how
+            p.done.set()
+            return ev
+        if how == "window":
+            raise BrokerError(f"request {eid} isn't about a privileged target: --for doesn't apply")
         if not p and how in ("once", "deny"):
             raise BrokerError(f"request {eid} is no longer waiting; use --session or --identity to allow a retry")
         sess = SESSIONS.get(ev["session"])
         raised = ev.get("raise", [[t[0], t[1], lowest(t[0])] for t in ev.get("out", [])])
         if how in ("session", "identity"):
             if how == "identity":
+                for kind, v, _ in raised:
+                    if kind in SCOPES:
+                        elevate().refuse_saved(*SCOPES[kind].grant(v))
                 g = load_grants()
                 saved = g["identities"].setdefault(ev["identity"], {"allow": [], "scope": []})
                 saved["allow"] += [a for a in ev["missing"] if a not in saved["allow"]]
@@ -1533,6 +1568,9 @@ def load_config(spec, warnings=None, prof=None):
                             f"or at launch); it holds only settings shared by every identity")
     renamed_tables(glob, GLOBAL_CONFIG, warnings)
     cfg = renamed_tables(dict(prof["tables"]), identity_file(prof), warnings)
+    if cfg.pop("elevate", None) is not None and warnings is not None:
+        warnings.append(f"{identity_file(prof)}: [elevate] is ignored there: privileged targets are set for every "
+                        f"identity, in {GLOBAL_CONFIG}")
     if "keys" in cfg and warnings is not None:
         warnings.append(f"{identity_file(prof)}: [keys] is ignored there: set a key's lifetime in its own table "
                         f"([ssh], [git-sign], [rad]: ttl = \"30m\"), or for every key in {GLOBAL_CONFIG}'s [keys]")
@@ -1606,6 +1644,7 @@ def register(r):
     # is left out, with a warning, so as not to block every launch of the identity. An entry of a
     # kind no extension provides is left out, with a warning.
     project = {}  # prefix -> the level of a project entry written (None: the default)
+    privileged = elevate().settings()  # config.toml's [elevate]: wrong, it stops the launch
     saved = load_grants()["identities"].get(sess.identity, {}).get("scope", [])
     files = r.get("scope_files") or []  # aligned with scope: a preset's file, "" for --scope
     launch = [(e, files[i] if i < len(files) else "") for i, e in enumerate(r.get("scope", []))]
@@ -1622,10 +1661,16 @@ def register(r):
                                     f"(apod broker grants rm {shlex.quote(sess.identity)} {shlex.quote(e)} removes it)")
                     continue
                 raise BrokerError(f"{where}: {ex}" if where else str(ex)) from None
+            if where is None and prefix == "ssh" and v and (m := elevate().covered(v, privileged)):
+                warnings.append(f"ignoring saved entry in {GRANTS} (approved for identity {sess.identity}): {e}: {m} is a "
+                                f"privileged target, approved each time or for a limited time only "
+                                f"(apod broker grants rm {shlex.quote(sess.identity)} {shlex.quote(e)} removes it)")
+                continue
             if v == "":
                 project[prefix] = lv or project.get(prefix)
             else:
                 sess.set_entry(prefix, v, lv)
+    advance = elevate().launch(sess, r.get("elevate") or [], privileged)
     for k in list(SCOPES.values()):
         pcfg = cfg.get(k.provider) or {}
         if not k.project or not isinstance(pcfg, dict) or pcfg.get("enabled") is False or \
@@ -1686,6 +1731,9 @@ def register(r):
             o = others.get(k["path"])
             if o and paths.ttl_seconds(o["ttl"]) < paths.ttl_seconds(k["ttl"]):
                 k["ttl"], k["ttl_from"] = o["ttl"], o.get("ttl_from", "")
+    if r.get("elevate") and "ssh" not in out["providers"]:
+        raise BrokerError(f"--elevate needs the broker's ssh extension, which is off for this pod: "
+                          f"{off.get('ssh', 'not loaded')} (an [ssh] key in the identity or config.toml)")
     check_pod_setup(out)
     sess.cfg["_providers"] = out["providers"]
     sess.cfg["_off"] = off
@@ -1701,6 +1749,7 @@ def register(r):
         SESSIONS[sid] = sess
         listen_session(sess)
         sess.save()
+        elevate().launched(sess, advance)
     head = "The host's apod broker acts for this pod.\n" + sess.describe()
     return {"id": sid, "dir": str(sess.dir), "pod_dir": POD_DIR, "ask_timeout": ASK_TIMEOUT,
             "agent": str(AGENT), **out, "context": "\n".join([head] + out["context"]), **sess.summary(),
@@ -1735,6 +1784,7 @@ def check_pod_setup(out):
 
 def unregister(sid):
     clear_needs(sid)
+    elevate().end_session(sid)
     with LOCK:
         SESSIONS.pop(sid, None)
         for srv in SERVERS.pop(sid, []):
@@ -1750,7 +1800,8 @@ def unregister(sid):
 # What apod and a running broker agree on: the names in registrations, sessions and events. A broker
 # started by an apod that disagrees is told to restart (ensure). 2: "identity" for "profile". 3: gh
 # secret set sealed in the pod (a broker before it would drop the sealed values and store an empty one).
-PROTOCOL = 3
+# 4: privileged ssh targets, which an older broker would treat as any other host.
+PROTOCOL = 4
 
 
 def state():
@@ -1762,6 +1813,7 @@ def state():
                 "pending": [p.ev for p in PENDING.values()],
                 "needs": sorted(NEEDS.values(), key=lambda e: e["ts"]),
                 "events": list(EVENTS)[-200:],
+                "windows": elevate().report(),
                 "grants": load_grants()["identities"],
                 "ask_timeout": ASK_TIMEOUT}
 
@@ -1889,7 +1941,9 @@ def admin_call(path, body):
         unregister(body["id"])
         return {"ok": True}
     if path == "/decide":
-        return decide(int(body["id"]), body["how"])
+        return decide(int(body["id"]), body["how"], body.get("time"))
+    if path == "/windows/revoke":
+        return {"target": elevate().revoke(int(body["id"]))}
     if path == "/dismiss":
         return dismiss(int(body["id"]))
     if path == "/grants/remove":
@@ -1908,6 +1962,8 @@ def admin_call(path, body):
             sess = SESSIONS[body["session"]]
             kind, v = body.get("kind"), body["value"]
             sess.remove_entry(kind, v)
+            if kind == "ssh":
+                elevate().scope_removed(sess.id, v)
             for k in ("actions", "unscoped"):
                 if v in sess.grants[k]:
                     sess.grants[k].remove(v)
@@ -1937,6 +1993,7 @@ def admin_call(path, body):
     if path == "/stop":
         def stop():
             time.sleep(0.2)
+            elevate().shutdown()
             p = AGENT_PROC.get("p")
             if p:
                 p.terminate()
@@ -2067,12 +2124,14 @@ def serve():
     threading.Thread(target=prune_loop, daemon=True).start()
 
     def term(*_):
+        elevate().shutdown()
         p = AGENT_PROC.get("p")
         if p:
             p.terminate()
         os._exit(0)
 
     def orphaned():
+        elevate().shutdown()
         p = AGENT_PROC.get("p")
         if p:
             p.kill()  # not terminate: ssh-agent would remove its socket, which may be a new broker's now
@@ -2264,6 +2323,13 @@ def cleared():
 
 def fmt_time(ts):
     return time.strftime("%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def fmt_window(w):
+    """An open window (elevate.report), in a few words."""
+    fmt = elevate().fmt_secs
+    return f"ssh:{w['target']}  " + (f"{fmt(w['left'])} left of {fmt(w['seconds'])}, {w['open']} open" if w["started"]
+                                     else f"{fmt(w['seconds'])}, approved at launch, not started")
 
 
 def print_event(e):
@@ -2488,7 +2554,8 @@ def roles_plain():
 
 USAGE = """usage: apod broker [ui]                      approve requests in a terminal UI
        apod broker log [-f] [-n N] | pending | sessions | roles [NAME] | scopes [KIND] | extensions [NAME]
-       apod broker allow ID [--session|--identity] | deny ID | dismiss ID
+       apod broker allow ID [--session|--identity|--for TIME] | deny ID | dismiss ID
+       apod broker windows | revoke ID
        apod broker grants [rm IDENTITY ENTRY] | keys | restart | stop"""
 
 
@@ -2503,7 +2570,8 @@ def main(argv, script):
             # --scope-in: a preset's entry, and its file, which an error names. Both go in scope,
             # so that a broker started before scope_files still gets the presets' entries.
             # --repo: a repository mounted read-write, and its origin's URL (empty: none).
-            r = {"scope": [], "scope_files": [], "remotes": [], "repos": []}
+            # --elevate: a privileged target, ssh:USER@HOST[=TIME] (elevate.py).
+            r = {"scope": [], "scope_files": [], "remotes": [], "repos": [], "elevate": []}
             it = iter(args)
             for a in it:
                 k = a.lstrip("-").replace("-", "_")
@@ -2515,6 +2583,8 @@ def main(argv, script):
                     r["scope"].append(next(it))
                 elif k == "remote":
                     r["remotes"].append(next(it))
+                elif k == "elevate":
+                    r["elevate"].append(next(it))
                 elif k == "repo":
                     r["repos"].append([next(it), next(it)])
                 else:
@@ -2584,13 +2654,34 @@ def main(argv, script):
             if not args or "--role" in args:
                 sys.exit(f"usage: apod broker {cmd} ID" + (" [--session|--identity] (approvals are saved "
                                                             "for the identity now, not the role)" if cmd == "allow" else ""))
+            window = None
+            if cmd == "allow" and "--for" in args[1:]:
+                i = args.index("--for")
+                window = args[i + 1]
+                args = args[:i] + args[i + 2:]
+                if len(args) > 1:
+                    sys.exit("apod broker allow: --for goes alone: a privileged target is allowed for a limited time only")
             if bad := [a for a in args[1:] if a not in ("--session", "--identity")]:
                 sys.exit(f"apod broker {cmd}: unknown option {bad[0]} (usage: apod broker {cmd} ID"
-                         + (" [--session|--identity]" if cmd == "allow" else "") + ")")
-            how = ("deny" if cmd == "deny" else "identity" if "--identity" in args else
+                         + (" [--session|--identity|--for TIME]" if cmd == "allow" else "") + ")")
+            how = ("window" if window is not None else "deny" if cmd == "deny" else "identity" if "--identity" in args else
                    "session" if "--session" in args else "once")
-            ev = client("/decide", {"id": int(args[0]), "how": how})
-            print(f"apod broker: {'denied' if how == 'deny' else 'allowed (' + how + ')'}: {ev['request']}")
+            ev = client("/decide", {"id": int(args[0]), "how": how, "time": window})
+            print(f"apod broker: {'denied' if how == 'deny' else 'allowed (' + (window or how) + ')'}: {ev['request']}")
+        elif cmd == "elevate-targets":  # for completion: config.toml's [elevate] targets
+            print("".join(f"{m}\n" for m in elevate().settings().marks), end="")
+        elif cmd == "windows":
+            st = broker_state()
+            who = {s["id"]: s for s in st["sessions"]}
+            for w in st["windows"]:
+                s = who.get(w["session"], {})
+                print(f"{w['id']:>5}  {fmt_window(w):<60}  {s.get('identity', '')}  {s.get('project', '')}")
+            if not st["windows"]:
+                print("apod broker: no window open on a privileged target", file=sys.stderr)
+        elif cmd == "revoke":
+            if len(args) != 1:
+                sys.exit("usage: apod broker revoke ID (a window: apod broker windows lists them)")
+            print(f"apod broker: revoked: ssh:{client('/windows/revoke', {'id': int(args[0])})['target']}")
         elif cmd == "dismiss":
             if len(args) != 1:
                 sys.exit("usage: apod broker dismiss ID (a request under \"Needs you\")")

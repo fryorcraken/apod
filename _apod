@@ -80,6 +80,13 @@ _apod_scope() {
   fi
 }
 
+# --elevate: the targets config.toml's [elevate] lists
+_apod_elevate() {
+  local -a targets
+  targets=(${(f)"$(apod --list-elevate 2>/dev/null)"})
+  (( ${#targets} )) && compadd -S '' -- $targets
+}
+
 _apod_images() {
   local -a images
   images=(${(f)"$(podman images --format '{{.Repository}}' 2>/dev/null | sed 's|^localhost/||' | sort -u)"})
@@ -107,6 +114,7 @@ launchopts=(
   '--no-broker[no broker for this run, even for an identity that uses it]'
   '--gh-user[use the broker, acting on GitHub as this host gh account]:account:'
   '*--scope[use the broker, adding to its scope: KIND:VALUE:LEVEL (VALUE and LEVEL optional): gh:OWNER/REPO:read, gh:OWNER, gh-owner:OWNER, gh-project:OWNER/N, gh-search:OWNER, rad:RID, ssh:HOST, git-local:PATH]:scope:_apod_scope'
+  '*--elevate[a privileged ssh target of config.toml this run may ask for; with =TIME, approved once for that long from its first login]:ssh\:USER@HOST or ssh\:USER@HOST=30m:_apod_elevate'
 )
 
 _apod_buildable() {
@@ -140,8 +148,8 @@ case ${words[2]} in
     if (( CURRENT == 3 )); then
       local -a sub
       sub=('ui:terminal UI to approve requests (also plain apod broker)' 'log:recent requests (-f to follow, -n N)'
-           'pending:requests waiting for approval' 'allow:approve a request (--session, --identity)'
-           'deny:deny a waiting request' 'dismiss:take a request off "Needs you"' 'sessions:sessions with their role and scope'
+           'pending:requests waiting for approval' 'allow:approve a request (--session, --identity, --for TIME)'
+           'deny:deny a waiting request' 'dismiss:take a request off "Needs you"' 'windows:privileged ssh targets approved for a limited time' 'revoke:end one of those (its ID)' 'sessions:sessions with their role and scope'
            'roles:each role'"'"'s default levels; with NAME, what they allow' 'scopes:scope kinds and their levels; with KIND, what each allows' 'extensions:the extensions; with NAME, its guide and levels' 'grants:approvals saved for identities (rm IDENTITY ENTRY)'
            'keys:load keys the sessions use into the broker agent (after a restart)'
            'restart:restart the broker (sessions are kept)' 'stop:stop the broker')
@@ -153,7 +161,11 @@ case ${words[2]} in
     elif [[ ${words[3]} == roles ]] && (( CURRENT == 4 )); then
       _apod_roles
     elif [[ ${words[3]} == allow ]]; then
-      _arguments '3:request id:' '4:scope:(--session --identity)'
+      _arguments '3:request id:' '4:scope:(--session --identity --for)' '5:time (30m):'
+    elif [[ ${words[3]} == revoke ]] && (( CURRENT == 4 )); then
+      local -a wins
+      wins=(${(f)"$(apod broker windows 2>/dev/null | awk '{id = $1; $1 = ""; sub(/^ +/, ""); print id ":" $0}')"})
+      _describe -t windows 'window' wins
     fi
     return ;;
 esac

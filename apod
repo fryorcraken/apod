@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# apod <identity> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]
+# apod <identity> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--elevate TARGET[=TIME]]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]
 # Run a coding agent in a podman container as a given GitHub identity.
 # Per identity: a persistent $HOME and an identity file (where: broker/paths.py, through apod-broker
 # paths): git identity, keys, extra mounts, image, environment... and either the broker (no credentials
@@ -102,9 +102,9 @@ session_name() {
 }
 
 usage() {
-  echo "usage: apod <identity> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]" >&2
+  echo "usage: apod <identity> [-a claude|opencode|bash] [-n NAME] [-p PRESET]... [-i IMAGE] [-c CONNECTORS] [--ro PATH]... [--rw PATH]... [--role R] [--scope S]... [--elevate TARGET[=TIME]]... [--gh-user ACCOUNT] [--no-broker] [project-dir] [-- agent args...]" >&2
   echo "       apod new [identity] | resume [--list|--latest|--claude] [launch options] [dir] | resume --done [dir] | history | ps | vnc [--port [N]] [pod] | identities | presets | images [list|rebuild [--dry-run]] [--system|--user] [IMAGE...] [-- podman build args...] | token <identity> [--rm] | google-auth <identity>" >&2
-  echo "       apod broker [ui]|log [-f] [-n N]|pending|allow ID [--session|--identity]|deny ID|sessions|roles|grants|scopes [KIND]|keys|restart|stop" >&2
+  echo "       apod broker [ui]|log [-f] [-n N]|pending|allow ID [--session|--identity|--for TIME]|deny ID|windows|revoke ID|sessions|roles|grants|scopes [KIND]|keys|restart|stop" >&2
   echo "       apod selinux [install|remove|status]" >&2
   exit 2
 }
@@ -182,6 +182,7 @@ warn_setting() {
 warn_settings_tables() { local w; for w in "${settings_warnings[@]}"; do echo "apod: $w" >&2; done; }
 # For shell completion.
 if [ "${1:-}" = --list-roles ]; then python3 "$apoddir/apod-broker" roles --plain 2>/dev/null | cut -f1; exit 0; fi
+if [ "${1:-}" = --list-elevate ]; then python3 "$apoddir/apod-broker" elevate-targets 2>/dev/null; exit 0; fi
 if [ "${1:-}" = --list-scopes ]; then python3 "$apoddir/apod-broker" scopes --plain 2>/dev/null; exit 0; fi
 if [ "${1:-}" = --list-identities ]; then python3 "$apoddir/apod-broker" paths --json 2>/dev/null | jq -r '.all_identities | keys[]'; exit 0; fi
 if [ "${1:-}" = --list-presets ]; then python3 "$apoddir/apod-broker" paths --json 2>/dev/null | jq -r '.all_presets | keys[]'; exit 0; fi
@@ -448,7 +449,7 @@ case ${1:-} in
     while [ $# -gt 0 ]; do
       case $1 in
         --list) mode=list ;; --latest) mode=latest ;; --claude) mode=claude ;; --done) mode=mark ;;
-        -p|--preset|-i|--image|-c|--connectors|-m|--ro|--rw|--role|--gh-user|--scope)
+        -p|--preset|-i|--image|-c|--connectors|-m|--ro|--rw|--role|--gh-user|--scope|--elevate)
           [ $# -ge 2 ] || rusage; more+=("$1" "$2"); shift ;;
         --no-broker) more+=("$1") ;;
         -a) echo "apod: resume relaunches the session's own agent: -a doesn't apply" >&2; exit 2 ;;
@@ -462,14 +463,14 @@ case ${1:-} in
     # after them: --scope, --ro, --rw and -c add, --role, -p, -i and --gh-user replace (a given -p
     # replaces the recorded presets, with a warning: the image of the one given is the one taken). Recorded ones
     # that a given one makes pointless are left out, so that the history doesn't grow with each
-    # resume: the same --scope, a mount of the same path (the given mode wins), the --role, -i or
+    # resume: the same --scope or --elevate target, a mount of the same path (the given mode wins), the --role, -i or
     # --gh-user replaced. --no-broker given leaves out the recorded --role, --scope and --gh-user,
     # and one of those given leaves out a recorded --no-broker. -c adds to the session's
     # connectors: if it was launched without -c, to the identity's [pod] connectors, which a -c
     # alone would replace.
     merge() {
       local i o v msg nobroker='' broker='' conn='' hadc='' pgiven='' pold=''
-      local -A rgiven=() rscope=() rpath=() rbad=()
+      local -A rgiven=() rscope=() rpath=() rbad=() relev=()
       local -a rs=()
       # A recorded --scope that's malformed (recorded before the broker checked them) is left out,
       # with a warning, rather than stop every resume of the session.
@@ -492,6 +493,7 @@ case ${1:-} in
           --role) rgiven[--role]=1; broker=1 ;;
           --gh-user) rgiven[--gh-user]=1; broker=1 ;;
           --scope) rscope[$v]=1; broker=1 ;;
+          --elevate) relev[${v%%=*}]=1; broker=1 ;;
           -i|--image) rgiven[-i]=1 ;;
           -p|--preset) pgiven=1 ;;
           -m|--ro|--rw) rpath[$(realpath -m "$v")]=1 ;;
@@ -507,6 +509,8 @@ case ${1:-} in
           --role) [ -z "$nobroker${rgiven[--role]:-}" ] || continue ;;
           --gh-user) [ -z "$nobroker${rgiven[--gh-user]:-}" ] || continue ;;
           --scope) [ -z "$nobroker${rscope[$v]:-}${rbad[$v]:-}" ] || continue ;;
+          # Recorded without its time: a resumed session may ask, it has nothing approved in advance.
+          --elevate) v=${v%%=*}; [ -z "$nobroker${relev[$v]:-}" ] || continue ;;
           -i|--image) [ -z "${rgiven[-i]:-}" ] || continue ;;
           -p|--preset) if [ -n "$pgiven" ]; then pold+=${pold:+,}$v; continue; fi ;;
           -m|--ro|--rw) [ -z "${rpath[$v]:-}" ] || continue ;;
@@ -517,7 +521,7 @@ case ${1:-} in
       # Best effort: a recorded option this apod doesn't know (one from an older apod) or a recorded preset
       # that no longer exists is left out, with a warning, rather than stop the resume.
       local -a kept=("${ropts[0]}") have=(); local -A known=() pset=()
-      for o in -a -p --preset -i --image -c --connectors -m --ro --rw --role --gh-user --scope; do known[$o]=1; done
+      for o in -a -p --preset -i --image -c --connectors -m --ro --rw --role --gh-user --scope --elevate; do known[$o]=1; done
       # (if the presets can't be listed, none is left out: a launch then says what's wrong)
       local plist='' haveset=1
       plist=$(python3 "$apoddir/apod-broker" paths --json 2>/dev/null < /dev/null | jq -r '.all_presets | keys[]' 2>/dev/null) || haveset=
@@ -999,6 +1003,7 @@ role=      # broker role for this run (--role: its default levels), else the ide
 nobroker=  # --no-broker: no broker for this run, even for an identity with broker = true
 ghuser=    # --gh-user: the host gh account the broker acts as for this run, over [gh] user
 scopes=()     # extra broker scope for this run (--scope)
+elevates=()   # privileged ssh targets this run may ask for, or gets a time on (--elevate)
 sname=        # -n/--name: session name (claude --name; opencode: a session with this title)
 presets=()    # presets for this run (-p), merged (a collision is an error, but for the image: the last wins) over the identity's [pod] and scope
 recopts=("$identity")  # identity and options of this launch, for the history and apod resume
@@ -1015,6 +1020,8 @@ while [ $# -gt 0 ]; do
     --no-broker) nobroker=1; recopts+=("$1"); shift ;;
     --gh-user)  [ $# -ge 2 ] || usage; ghuser=$2; recopts+=("$1" "$2"); shift 2 ;;
     --scope)    [ $# -ge 2 ] || usage; scopes+=("$2"); recopts+=("$1" "$2"); shift 2 ;;
+    # Recorded without its time, which is for this run only: a resume may ask again.
+    --elevate)  [ $# -ge 2 ] || usage; elevates+=("$2"); recopts+=("$1" "${2%%=*}"); shift 2 ;;
     --)         shift; break ;;
     -*)         usage ;;
     *)          [ -z "$proj" ] || usage; proj=$1; shift ;;
@@ -1056,7 +1063,7 @@ while IFS=$'\t' read -r vname vpath; do
 done < <(pget '.pod.volumes | to_entries[] | [.key, .value] | @tsv')
 
 # Broker: when the identity uses it (broker = true, the default of an identity.toml; an old identity
-# with broker = false), or --role, --scope or --gh-user is given, or a preset sets a scope;
+# with broker = false), or --role, --scope, --elevate or --gh-user is given, or a preset sets a scope;
 # --no-broker turns it off. The presets' scope adds to the identity's, as --scope does: the broker
 # reads the identity's file, not the presets, so theirs go to it with the launch's (--scope-in,
 # which names the preset's file).
@@ -1067,11 +1074,11 @@ pscopes=()  # the presets' entries, for the broker: --scope-in FILE ENTRY (an er
 while IFS= read -r -d '' pf && IFS= read -r -d '' ps; do pscopes+=(--scope-in "$pf" "$ps"); done \
   < <(plist '.presets[] | .file as $f | .scope[] | "\($f)\u0000\(.)\u0000"')
 if [ -n "$nobroker" ]; then
-  [ ${#scopes[@]} -eq 0 ] && [ -z "$role" ] && [ -z "$ghuser" ] || { echo "apod: --role, --scope and --gh-user need the broker, which --no-broker turns off" >&2; exit 2; }
+  [ ${#scopes[@]} -eq 0 ] && [ ${#elevates[@]} -eq 0 ] && [ -z "$role" ] && [ -z "$ghuser" ] || { echo "apod: --role, --scope, --elevate and --gh-user need the broker, which --no-broker turns off" >&2; exit 2; }
   [ ${#pscopes[@]} -eq 0 ] || {
     echo "apod: preset $(pget '[.presets[] | select(.scope | length > 0) | .name] | join(",")') sets a scope, which needs the broker, which --no-broker turns off" >&2; exit 2; }
 else
-  if [ -n "$role" ] || [ ${#scopes[@]} -gt 0 ] || [ ${#pscopes[@]} -gt 0 ] || [ -n "$ghuser" ] || [ "$(pget .broker)" = true ]; then usebroker=1; fi
+  if [ -n "$role" ] || [ ${#scopes[@]} -gt 0 ] || [ ${#elevates[@]} -gt 0 ] || [ ${#pscopes[@]} -gt 0 ] || [ -n "$ghuser" ] || [ "$(pget .broker)" = true ]; then usebroker=1; fi
 fi
 # What the loader says (old identity files, an identity.toml beside them). With the broker, its
 # session says it with its own warnings; here without. The same for config.toml's tables.
@@ -1457,6 +1464,7 @@ if [ -n "$usebroker" ]; then
     regargs+=(--status-tty "$ttydev" --status-agent "$agent")
   fi
   for s in "${scopes[@]}"; do regargs+=(--scope "$s"); done
+  for s in "${elevates[@]}"; do regargs+=(--elevate "$s"); done
   regargs+=("${pscopes[@]}")
   while read -r _ url; do regargs+=(--remote "$url"); done < <(git -C "$proj" config --get-regexp '^remote\..*\.(url|pushurl)$' 2>/dev/null || true)
   # gh alone (the project entry) is origin's repository and its forks.

@@ -2,9 +2,10 @@
 import os
 import re
 
+import elevate
 import herdr
 import settings
-from core import PATHS, BrokerError, client, fmt_scope, fmt_target, fmt_time, now
+from core import PATHS, BrokerError, client, fmt_scope, fmt_target, fmt_time, fmt_window, now
 
 TUI_VIEWS = ["requests", "sessions", "grants"]
 
@@ -173,6 +174,9 @@ def tui_sections(view, st, marked=()):
             for kind, label, value in entries:
                 rows.append((("e", s["id"], kind, value), f"    {'granted' if kind == 'granted' else 'scope':<8} {label}",
                              "grant" if kind == "granted" else "", {"session": s["id"], "kind": kind, "value": value}))
+            for w in st.get("windows") or []:
+                if w["session"] == s["id"]:
+                    rows.append((("w", w["id"]), f"    {'window':<8} {fmt_window(w)}", "pending", dict(w, window=True)))
             if not entries:
                 rows.append((None, "    no scope", "dim", None))
             rows.append((None, "", "dim", None))
@@ -190,10 +194,14 @@ def tui_sections(view, st, marked=()):
 
 
 def tui_style(decision):
+    if decision == "approved at launch":
+        return "grant"
     if decision.startswith(("allowed", "approved")):
         return "ok"
     if decision == "pending":
         return "pending"
+    if decision in ("started", "ended"):  # a window's (elevate.py)
+        return "grant"
     return "bad"
 
 
@@ -242,6 +250,15 @@ def tui_detail_lines(e, st):
              (f"{name} · " if name else "") + f"{e['identity']}" + (f" · role {e['role']}" if e.get("role") else "") + (f" as {', '.join(e['accounts'].values())}" if e.get("accounts") else "") + f" · {e['project']}",
              f"actions: {', '.join(e['actions']) or '-'}",
              f"targets: {', '.join(fmt_target(tuple(t)) for t in e['targets']) or '-'}"]
+    el = e.get("elevate") or {}
+    if "command" in el:
+        lines[2:4] = [f"PRIVILEGED, one command: as {el['user']} on {el['host']}, for {elevate.fmt_secs(el['timeout'])} "
+                      f"at most (it can't be limited in what it does)", f"command: {el['command']}"]
+    elif "host" in el:
+        lines[2:4] = [f"PRIVILEGED, any command: as {el['user']} on {el['host']}, for {elevate.fmt_secs(el['seconds'])} "
+                      f"from when you approve (at most {elevate.fmt_secs(el['max'])})"]
+    if "host" in el and el["kind"] != "login":
+        lines.append(f"the agent says: {el.get('why') or '(no reason given)'}")
     if e.get("reason"):
         lines.append(f"why: {e['reason']}")
     if e["decision"] == "pending":
@@ -297,7 +314,10 @@ def tui_buttons(view, item, mouse=True, marked=()):
         if item:
             b.append(("y", "Copy"))
     elif view == "requests" and item:
-        if item["decision"] == "pending":
+        if item["decision"] == "pending" and item.get("elevate"):
+            b = [("a", "This command only")] if item["elevate"]["kind"] == "run" else []
+            b += [("w", f"Any, for {elevate.fmt_secs(item['elevate']['seconds'])}…"), ("d", "Deny")]
+        elif item["decision"] == "pending":
             b = [("a", "Allow once"), ("s", "For session"), ("p", f"For identity {item['identity']}"), ("d", "Deny"),
                  (" ", "Mark"), ("*", "All")]
         elif can_grant(item):
@@ -307,6 +327,8 @@ def tui_buttons(view, item, mouse=True, marked=()):
         if item.get("needs"):
             b.append(("x", "Dismiss"))
         b.append(("y", "Copy"))
+    elif view == "sessions" and item and item.get("window"):
+        b = [("x", "Revoke")]
     elif view == "sessions" and item and "value" in item:
         b = [("x", "Remove")]
     elif view == "grants" and item:
@@ -314,7 +336,7 @@ def tui_buttons(view, item, mouse=True, marked=()):
     return b + [("m", "Select text" if mouse else "Mouse on"), ("\t", "Next view"), ("q", "Quit")]
 
 
-FOOTER_FIRST = "aspdqxc *y\tm"  # which footer buttons stay when not all fit, the first first
+FOOTER_FIRST = "awspdqxc *y\tm"  # which footer buttons stay when not all fit, the first first
 
 
 def footer_fit(buttons, width):
@@ -390,6 +412,10 @@ def next_waiting(waiting, current, decided):
     return left[0] if left else None
 
 
+def edit_item(st, edit):
+    return next(e for e in st["pending"] if e["id"] == edit[0])
+
+
 def run(scr, style, status, wrong=""):
     """The TUI: `style` how it notifies (notify_style), `status` whether its terminal shows "needs
     you" (shows_status), `wrong` what's wrong with its settings, shown while nothing else is said."""
@@ -418,6 +444,7 @@ def run(scr, style, status, wrong=""):
     seen_needs = None
     tops = {}  # each section's first row shown, by its heading's name or its index in the view
     marked = set()  # waiting requests' ids, which a, s, p and d decide together
+    edit = None  # [request id, text]: the time being typed for a window on a privileged target
     notify = None if style == "none" else style
     poll = {"tui_notifies": True} if desktop_notifies(notify) else {}
     if status:
@@ -464,6 +491,11 @@ def run(scr, style, status, wrong=""):
                 sel = ("need", min(need_ids - seen_needs))
         seen, seen_needs = pend_ids, need_ids
         marked &= pend_ids
+        # A privileged target's request is decided on its own, with its command in view.
+        plain_ids = {e["id"] for e in st["pending"] if not e.get("elevate")} if st else set()
+        if edit and edit[0] not in pend_ids:
+            edit = None
+            msg, msg_t = "that request is no longer waiting", now()
         if status:
             # The broker gone: its requests are too, so no "needs you" for what was waiting.
             seq = status_seq(st["pending"] if st and not err else [], needs if not err else [])
@@ -483,6 +515,7 @@ def run(scr, style, status, wrong=""):
         if st:
             title += f"· {len(st['sessions'])} session(s) · {len(st['pending'])} waiting " + \
                 (f"· {len(st['needs'])} blocked " if st.get("needs") else "") + \
+                (f"· {len(st['windows'])} privileged window(s) " if st.get("windows") else "") + \
                 (f"· {len(marked)} marked " if marked else "") + f"· requests wait {st['ask_timeout']}s "
         put(0, 0, title.ljust(w), curses.A_REVERSE)
         x = 1
@@ -493,12 +526,20 @@ def run(scr, style, status, wrong=""):
             x += len(label) + 1
         if err:
             put(2, 1, err, styles["bad"])
+        elif edit:
+            put(2, 1, f"any command on ssh:{edit_item(st, edit)['elevate']['target']} for: {edit[1]}_   "
+                      f"(Enter approves, at most {elevate.fmt_secs(edit_item(st, edit)['elevate']['max'])}; Esc goes back)",
+                styles["pending"])
         elif msg and now() - msg_t < 6:
             put(2, 1, msg, styles["grant"])
         elif wrong:
             put(2, 1, wrong, styles["bad"])
         # The detail pane gets at most half the room below the tabs, so the list always shows.
-        detail = tui_detail(item, st, w, max(6, (h - 5) // 2)) if view == "requests" and item else []
+        # A privileged request's gets more: what's approved has to show whole.
+        privileged = view == "requests" and item and item["decision"] == "pending" and item.get("elevate")
+        room = max(6, h - 9 if privileged else (h - 5) // 2)
+        detail = tui_detail(item, st, w, room) if view == "requests" and item else []
+        whole = not privileged or detail == tui_detail(item, st, w)
         list_h = max(1, h - 5 - (len(detail) + 1 if detail else 0))
         for i, (key, text, style) in enumerate(tui_lines(sections, sel, tops, list_h)):
             attr = styles.get(style, 0)
@@ -545,7 +586,7 @@ def run(scr, style, status, wrong=""):
                 if what[0] == "row":
                     sel = what[1]
                     # Ctrl+click marks a waiting request, or unmarks it.
-                    if bstate & getattr(curses, "BUTTON_CTRL", 0) and sel[0] == "ev" and sel[1] in pend_ids:
+                    if bstate & getattr(curses, "BUTTON_CTRL", 0) and sel[0] == "ev" and sel[1] in plain_ids:
                         marked ^= {sel[1]}
                     continue
                 k = ord(what[1])
@@ -553,6 +594,20 @@ def run(scr, style, status, wrong=""):
                 continue
         ch = chr(k) if 0 < k < 256 else ""
         try:
+            if edit:
+                if ch in ("\n", "\r") or k == curses.KEY_ENTER:
+                    (i, text), edit = edit, None
+                    ev = client("/decide", {"id": i, "how": "window", "time": text})
+                    msg, msg_t = f"allowed for {text}: {ev['request']}", now()
+                    nxt = next_waiting([k[1] for k in keys if k[1] in pend_ids], i, {i})
+                    sel = ("ev", nxt) if nxt is not None else sel
+                elif ch == "\x1b":
+                    edit = None
+                elif k in (curses.KEY_BACKSPACE, 127, 8):
+                    edit[1] = edit[1][:-1]
+                elif ch.isalnum() and len(edit[1]) < 12:
+                    edit[1] += ch
+                continue
             if ch in ("q", "\x1b"):
                 return
             if ch == "\t" or k == curses.KEY_BTAB:
@@ -582,13 +637,17 @@ def run(scr, style, status, wrong=""):
             elif view == "requests" and item and ch == "y":
                 os.write(1, copy_seq("\n".join(tui_detail_lines(item, st)) + "\n").encode())
                 msg, msg_t = f"copied #{item['id']} to the clipboard (if the terminal allows OSC 52)", now()
-            elif view == "requests" and ch == " " and item and item["id"] in pend_ids:
+            elif view == "requests" and ch == " " and item and item["id"] in plain_ids:
                 marked ^= {item["id"]}
                 nxt = keys[min(keys.index(sel) + 1, len(keys) - 1)]
                 if nxt[1] in pend_ids:  # down to the next one waiting, to mark several in a row
                     sel = nxt
-            elif view == "requests" and ch == "*" and pend_ids:
-                marked = set() if marked else set(pend_ids)
+            elif view == "requests" and ch == "*" and plain_ids:
+                marked = set() if marked else set(plain_ids)
+            elif privileged and not marked and ch and ch in "aw" and not whole:
+                msg, msg_t = "it doesn't fit: make this terminal larger to see all of it before you allow it", now()
+            elif privileged and not marked and ch == "w":
+                edit = [item["id"], elevate.fmt_secs(item["elevate"]["seconds"])]
             elif view == "requests" and ch and ch in "aspd" and (marked or item):
                 how = {"a": "once", "s": "session", "p": "identity", "d": "deny"}[ch]
                 waiting = [k[1] for k in keys if k[1] in pend_ids]
@@ -616,6 +675,9 @@ def run(scr, style, status, wrong=""):
                 nxt = next_waiting(waiting, sel[1] if sel and sel[0] == "ev" else None, decided)
                 if nxt is not None:
                     sel = ("ev", nxt)
+            elif view == "sessions" and item and ch == "x" and item.get("window"):
+                client("/windows/revoke", {"id": item["id"]})
+                msg, msg_t = f"revoked ssh:{item['target']}: its connections are closed", now()
             elif view == "sessions" and item and ch == "x" and "value" in item:
                 client("/scope/remove", item)
                 msg, msg_t = f"removed {item['value']} from session {item['session']}", now()

@@ -212,6 +212,21 @@ The broker turns each request into actions and targets, and checks them before a
   host key OpenSSH binds to the session (`session-bind@openssh.com`, verified by the real agent),
   matched against your `known_hosts`. Connections go through the broker, which connects only to
   hosts in scope, on their ssh port, or to ones you approve.
+- **Privileged ssh targets** (`[elevate] targets` in `config.toml`, such as `ssh:root@q`): no scope,
+  level, `allow`, launch option or saved approval lets a pod in without an end. You approve one
+  command, which the broker runs itself with the exact arguments shown, or a window of 24 hours
+  at most (`max`, 4 by default), at whose end the broker closes every connection opened under it.
+  - A login is signed only over a connection the broker carries straight to the target: the server's
+    signature of the key exchange, which the broker saw go by, has to be the one ssh bound to the
+    agent. So a login by the pod's own network, a jump host, a forwarded agent or a relay is
+    refused.
+  - The target is recognised by its host keys in your `known_hosts`, and its address, whatever name
+    the pod uses; the user, as sshd reads it (`root:x` is root). A host key your `known_hosts`
+    doesn't have is refused while any target is listed, and so is data to sign that isn't plainly a
+    login or an ssh-keygen signature. Keep every host key of a target there: one listed only under
+    another host's name is taken for that host's.
+  - Windows live in the broker's memory only, and count time asleep.
+  - An extension of your own that replaces `ssh.py` replaces these checks.
 - **A provider answers only the pods it's set up for.** A pod whose identity names no GitHub
   account, or has no `[ssh]`, gets nothing from those providers even if it calls the broker
   directly.
@@ -304,6 +319,12 @@ The broker turns each request into actions and targets, and checks them before a
   - without the broker, the GitHub token.
 
   An agent in the pod can use or exfiltrate all of these.
+- **What root does in its time.** Approving a command or a window on a privileged host limits when a
+  pod gets in, not what it does there: root can leave a key, a cron job or a process that outlives
+  the window. The broker closes a connection to such a host that it signed no login for after about
+  two minutes, but a pod with a key of its own can come back, or connect by its own network. Nor
+  does it cover what doesn't use the broker's ssh: an `[ssh-agent]` key, or sessions on the host
+  outside apod.
 - **What happens after an ssh login.** Once logged in to a host in scope, the agent can do
   anything that account can do there. Use a dedicated account on the host if that matters.
 - **What signatures mean.** A commit signed by the broker's key says that a pod using that key

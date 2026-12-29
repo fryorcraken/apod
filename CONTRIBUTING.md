@@ -12,6 +12,7 @@ agents alike.
 | `apod`                    | The launcher (bash): identities, mounts, the pod's command line, `apod history`, `apod resume`.                                                                                          |
 | `_apod`                   | zsh completion for `apod`.                                                                                                                                                               |
 | `apod-broker`, `broker/`  | The broker: `core.py` (sessions, scope and levels, roles, approvals, admin commands), `api.py` (what extensions may import), `gitwire.py`, `tui.py`, `pod-shim` (the pod-side commands). |
+| `broker/elevate.py`       | Privileged ssh targets: `[elevate]`, windows and their end, `apod-elevate run`. `broker/sshhost.py`: the host's ssh config and `known_hosts`.                                            |
 | `broker/paths.py`         | Where apod's files are (the XDG layout): everything asks it, `apod` through `apod-broker paths --json`.                                                                                  |
 | `broker/settings.py`      | Your settings, the same for every identity: each from its environment variable, else `config.toml`, else its default.                                                                    |
 | `broker/desktopnotify.py` | The host's desktop notifications: D-Bus on one connection, else `notify-send`.                                                                                                           |
@@ -20,6 +21,7 @@ agents alike.
 | `extensions/`             | The shipped broker extensions, one file each.                                                                                                                                            |
 | `roles.toml`              | The built-in roles: named sets of default levels.                                                                                                                                        |
 | `tests/test_broker.py`    | The broker's tests: a real broker, throwaway apod folders, stub programs; `paths.py`, the identity loader and `gitwire.py`'s pack reader.                                                |
+| `tests/test_elevate.py`   | Privileged ssh targets, against a real sshd (skipped without one; `APOD_TEST_SSHD_ROOT` names the folder an openssh-server package is unpacked in). `test_broker.py` runs them too.      |
 | `tests/test_apod.py`      | The launcher's tests: a stub `podman` that records the command line, compared with `tests/golden/`.                                                                                      |
 | `tools/mdtables.py`       | Aligns the Markdown tables.                                                                                                                                                              |
 | `README.md`               | The pitch, install, quick start, concepts, and links to the rest.                                                                                                                        |

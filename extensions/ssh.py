@@ -6,6 +6,10 @@ in the host's known_hosts. Optionally (the default), the pod's ssh connects thro
 (ProxyCommand apod-ssh-connect), so the pod needs no route to the host and the broker checks the
 destination before connecting.
 
+Privileged targets (config.toml's [elevate] targets: root on a host, say) are apart: whatever the
+scope, a login to one waits for the user's approval, for one command (apod-elevate run) or a
+limited time (broker/elevate.py).
+
 Actions: ssh:connect, ssh:login. Targets: ("ssh", "USER@NAME"), NAME as in the scope
 ("devbox", "root@nas", "key:SHA256:..."); "@NAME" for a connection (no user yet). A scope entry
 NAME covers logins as the user the host's ssh config gives NAME (its User, else yours) only;
@@ -14,92 +18,18 @@ former levels, ssh:NAME:login or :connect, is the same entry). On for a pod with
 hosts in scope (scope = ["ssh:NAME"] or --scope ssh:NAME)."""
 import base64
 import fnmatch
-import hashlib
-import os
 import socket
 import socketserver
 import struct
 import threading
 from pathlib import Path
 
-from api import (AGENT, POD_DIR, SHIM, BrokerError, Provider, Request, check, live_session, need_key, provider, run_quiet,
+from api import (AGENT, POD_DIR, SHIM, BrokerError, Provider, Request, check, event_for, live_session, need_key, provider,
                  scope_kind, unix_listen)
+import elevate
+from sshhost import Reader, config_user, fingerprint, host_keys, resolve, ssh_conf, sshstr
 
 FAILURE, SUCCESS, IDENTITIES, IDENTITIES_ANSWER, SIGN, EXTENSION = 5, 6, 11, 12, 13, 27
-
-
-def fingerprint(blob):
-    return "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
-
-
-class Reader:
-    def __init__(self, data):
-        self.d, self.i = data, 0
-
-    def u8(self):
-        self.i += 1
-        return self.d[self.i - 1]
-
-    def u32(self):
-        self.i += 4
-        return struct.unpack(">I", self.d[self.i - 4:self.i])[0]
-
-    def string(self):
-        n = self.u32()
-        if self.i + n > len(self.d):
-            raise ValueError("truncated")
-        self.i += n
-        return self.d[self.i - n:self.i]
-
-
-def sshstr(b):
-    return struct.pack(">I", len(b)) + b
-
-
-def ssh_conf(name):
-    """The host's ssh config for NAME (ssh -G), as a dict of lowercase keys."""
-    r = run_quiet(["ssh", "-G", *(["-F", os.environ["APOD_SSH_CONFIG"]] if os.environ.get("APOD_SSH_CONFIG") else []), name])
-    conf = {}
-    for line in r.stdout.splitlines():
-        k, _, v = line.partition(" ")
-        conf.setdefault(k, v)
-    return conf
-
-
-def resolve(name):
-    """What the host's ssh config makes of NAME: (hostname, port, known_hosts files, alias)."""
-    conf = ssh_conf(name)
-    files = (conf.get("userknownhostsfile", "~/.ssh/known_hosts") + " " +
-             conf.get("globalknownhostsfile", "/etc/ssh/ssh_known_hosts")).split()
-    return (conf.get("hostname", name), int(conf.get("port", 22)),
-            [os.path.expanduser(f) for f in files if f != "none"], conf.get("hostkeyalias"))
-
-
-_known = {}
-
-
-def host_keys(name):
-    """Host key blobs the host's known_hosts has for NAME (an ssh config name)."""
-    if name in _known:
-        return _known[name]
-    hostname, port, files, alias = resolve(name)
-    lookups = {alias or hostname, name}
-    if port != 22:
-        lookups |= {f"[{alias or hostname}]:{port}", f"[{name}]:{port}"}
-    blobs = set()
-    for f in files:
-        if not os.path.exists(f):
-            continue
-        for lk in lookups:
-            for line in run_quiet(["ssh-keygen", "-F", lk, "-f", f]).stdout.splitlines():
-                parts = line.split()
-                if len(parts) >= 3 and not line.startswith("#"):
-                    try:
-                        blobs.add(base64.b64decode(parts[2]))
-                    except ValueError:
-                        pass
-    _known[name] = blobs
-    return blobs
 
 
 def names_for_key(sess, blob):
@@ -185,16 +115,19 @@ class AgentProxy(socketserver.StreamRequestHandler):
                 return bytes([FAILURE])
             ans = self.upstream(msg)
             if ans and ans[0] == SUCCESS:  # the real agent checked the host key's signature
-                hostkey, sid = r.string(), r.string()
-                r.string()
-                self.binds.append((hostkey, sid, bool(r.u8())))
+                hostkey, sid, sig = r.string(), r.string(), r.string()
+                self.binds.append((hostkey, sid, bool(r.u8()), sig))
             return ans or bytes([FAILURE])
         if t == SIGN:
             r = Reader(msg[1:])
             key, data = r.string(), r.string()
             if key not in allowed:
                 return bytes([FAILURE])
-            if not self.login_allowed(sess, data):
+            try:
+                if not self.login_allowed(sess, data):
+                    return bytes([FAILURE])
+            except BrokerError as e:  # [elevate] in config.toml is wrong: nothing is an ordinary login
+                refused(sess, "ssh login", str(e))
                 return bytes([FAILURE])
             return self.upstream(msg) or bytes([FAILURE])
         return bytes([FAILURE])  # adding, removing, locking keys: not from a pod
@@ -205,24 +138,36 @@ class AgentProxy(socketserver.StreamRequestHandler):
             sid = r.string()
             if r.u8() != 50:
                 raise ValueError
-            user = r.string().decode()
+            user = r.string().decode(errors="backslashreplace")
             r.string()
             method = r.string()
             if not method.startswith(b"publickey"):
                 raise ValueError
-        except (ValueError, IndexError, struct.error, UnicodeDecodeError):
+        except (ValueError, IndexError, struct.error):
+            # A signature by ssh-keygen -Y (git's) says what it is. Anything else could be a login in
+            # a form an old client uses, to a privileged target.
+            if elevate.settings().marks and not data.startswith(b"SSHSIG"):
+                return refused(sess, "ssh agent: sign something that isn't an SSH login",
+                               "it could be a login to a privileged target ([elevate] in config.toml)")
             req = Request("ssh", "ssh agent: sign something that isn't an SSH login")
             req.actions, req.targets = ["ssh:sign other"], [("unscoped", "not an ssh login")]
             return check(sess, req)[0]
         bound = [b for b in self.binds if b[1] == sid]
         if not bound:
+            if elevate.settings().marks:
+                return refused(sess, f"ssh login as {elevate.visible(user, 80)} to an unverified host",
+                               "ssh didn't say which host (OpenSSH before 8.9?): it could be a privileged target "
+                               "([elevate] in config.toml)")
             req = Request("ssh", f"ssh login as {user} to an unverified host")
             req.actions = ["ssh:login"]
             req.targets = [("unscoped", "ssh login without a host binding (OpenSSH before 8.9?)")]
             return check(sess, req)[0]
         hops = [b for b in self.binds if b[2]] + bound[-1:]
+        privileged = elevate.login(sess, user, [b[0] for b in hops], bound[-1][3])
+        if privileged is not None:
+            return privileged
         targets, labels = [], []
-        for hostkey, _, _ in hops:
+        for hostkey, *_ in hops:
             names, fp = names_for_key(sess, hostkey)
             inscope = [n for n in names if sess.in_scope(("ssh", f"{user}@{n}"))]
             name = (inscope or names or [f"key:{fp}"])[0]
@@ -232,6 +177,14 @@ class AgentProxy(socketserver.StreamRequestHandler):
         req.actions = ["ssh:login"]
         req.targets = targets
         return check(sess, req)[0]
+
+
+def refused(sess, what, why):
+    """Log a request refused without asking. Returns False."""
+    req = Request("ssh", what)
+    req.actions = ["ssh:login"]
+    event_for(sess, req, again=False, decision="rejected", reason=why)
+    return False
 
 
 def connect_target(sess, host):
@@ -257,26 +210,35 @@ def handle_connect(h, sess, method):
         # Scope names a host for ssh; another port on it is a tunnel to something else.
         req.actions.append("ssh:connect port")
     req.targets = [("ssh", f"@{name or host}")]
-    ok, ev = check(sess, req)
-    if not ok:
-        return h.send_json({"error": f"connection to {host} rejected ({ev['decision']}): {ev['reason']}"}, 403)
+    there = elevate.reachable(sess, host, port)
+    if there:  # the user approved logins there, for a time
+        event_for(sess, req, again=False)
+        name, addr, cport = host, *there
+    else:
+        ok, ev = check(sess, req)
+        if not ok:
+            return h.send_json({"error": f"connection to {host} rejected ({ev['decision']}): {ev['reason']}"}, 403)
     if name is None:
         addr, cport, _, _ = resolve(host)
     try:
-        up = socket.create_connection((addr, cport if port == "22" else int(port)), timeout=20)
+        dport = cport if port == "22" else int(port)
+        up = socket.create_connection((addr, dport), timeout=20)
     except OSError as e:
         return h.send_json({"error": f"can't connect to {addr}: {e}"}, 502)
     up.settimeout(None)
-    h.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
-    h.wfile.flush()
     pod = h.connection
+    conn = elevate.carry(sess, addr, dport, pod, up)
+    h.wfile.write(f"HTTP/1.1 200 Connection established\r\nX-Apod-Conn: {conn.id}\r\n\r\n".encode())
+    h.wfile.flush()
 
     def pipe(a, b):
         try:
             while True:
                 d = a.recv(65536)
-                if not d:
+                if not d or conn.closed or conn.expired():
                     break
+                if a is up:
+                    conn.kex.feed(d)  # before the pod has it: it may ask for a signature at once
                 b.sendall(d)
         except OSError:
             pass
@@ -287,16 +249,19 @@ def handle_connect(h, sess, method):
 
     t = threading.Thread(target=pipe, args=(up, pod), daemon=True)
     t.start()
-    pipe(pod, up)
-    t.join()
-    up.close()
+    try:
+        pipe(pod, up)
+        t.join()
+    finally:
+        elevate.drop(conn)
+        up.close()
 
 
 class SSHProvider(Provider):
     name = "ssh"
     description = "ssh logins to the hosts in scope, with the broker's agent, through the host"
     guide = "docs/guides.md#ssh"
-    routes = [("CONNECT", "", handle_connect)]
+    routes = [("CONNECT", "", handle_connect), *elevate.ROUTES]
 
     def keys(self, cfg):
         return [(k, cfg.get("confirm", False)) for k in cfg.get("keys") or ([cfg["key"]] if cfg.get("key") else [])]
@@ -345,6 +310,8 @@ class SSHProvider(Provider):
         out["context"].append(f"ssh: SSH_AUTH_SOCK is the broker's agent, which signs logins only to hosts in "
                               f"scope ({hosts}); the keys aren't in the pod. Logging in to another host waits for "
                               f"the user's approval.")
+        if elevate.settings().marks:
+            out["mounts"].append([str(SHIM), "/usr/local/bin/apod-elevate", "ro"])
         return True
 
     def listen(self, sess):
@@ -354,11 +321,6 @@ class SSHProvider(Provider):
 
 
 provider(SSHProvider())
-
-
-def config_user(name):
-    """The user the host's ssh config logs in to NAME as (its User, else your user name)."""
-    return ssh_conf(name).get("user", "").lower()
 
 
 def _ssh_covers(p, v):

@@ -7,6 +7,7 @@
   apod-sign          git's gpg.ssh.program: the broker signs commits and tags (-Y sign); verifying
                      (-Y verify, find-principals, check-novalidate) runs the pod's ssh-keygen
   apod-ssh-connect   ssh's ProxyCommand: the broker connects to the host, if it's in scope
+  apod-elevate       a command as root on a host, or a limited time there, once the user approves
 """
 import base64
 import getpass
@@ -724,15 +725,105 @@ def ssh_connect(argv):
             sys.exit(f"apod-ssh-connect: {json.loads(rest)['error']}")
         except (ValueError, KeyError):
             sys.exit(f"apod-ssh-connect: {head.decode(errors='replace')}")
-    if rest:
-        os.write(1, rest)
-    t = threading.Thread(target=lambda: [os.write(1, d) for d in iter(lambda: s.recv(65536), b"")], daemon=True)
+    notes = None
+    m = re.search(rb"\r\nX-Apod-Conn: ([0-9a-f]+)", head)
+    if m:
+        notes = threading.Thread(target=ssh_notices, args=(m.group(1).decode(),), daemon=True)
+        notes.start()
+
+    def receive():
+        try:
+            if rest:
+                write_all(rest)
+            for d in iter(lambda: s.recv(65536), b""):
+                write_all(d)
+        except OSError:
+            pass
+        # The server or the broker closed the connection: leave, so that ssh sees it at once, even
+        # when it's waiting for a key press.
+        if notes:
+            notes.join(1)
+        os._exit(0)
+    t = threading.Thread(target=receive, daemon=True)
     t.start()
-    for d in iter(lambda: os.read(0, 65536), b""):
-        s.sendall(d)
-    s.shutdown(socket.SHUT_WR)
+    try:
+        for d in iter(lambda: os.read(0, 65536), b""):
+            s.sendall(d)
+        s.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
     t.join()
     return 0
+
+
+def write_all(data):
+    while data:
+        data = data[os.write(1, data):]
+
+
+def ssh_notices(conn):
+    """What the broker says about this connection (when it will close it), on ssh's stderr."""
+    try:
+        c = UnixHTTP()
+        c.request("GET", f"/ssh-conn/{conn}")
+        r = c.getresponse()
+        if r.status == 200:
+            for line in r:
+                sys.stderr.write("\r\n" + line.decode(errors="replace").rstrip() + "\r\n")
+                sys.stderr.flush()
+    except (OSError, http.client.HTTPException):
+        pass
+
+
+# ---------------------------------------------------------------------------------------------
+# apod-elevate: privileged ssh targets
+
+ELEVATE_USAGE = """usage: apod-elevate run ssh:USER@HOST [--reason TEXT] [--timeout TIME] -- COMMAND [ARG...]
+       apod-elevate request ssh:USER@HOST [--for TIME] [--reason TEXT]
+       apod-elevate status
+run: the user approves this one command, and the broker runs it there. It gets no input, and no
+shell reads it: for one, run sh -c '...'. request: ssh logs in there until the time is up."""
+
+
+def elevate(argv):
+    sub, args = (argv[0], argv[1:]) if argv else ("", [])
+    if sub == "status" and not args:
+        c = UnixHTTP()
+        c.request("GET", "/elevate/status")
+        r = c.getresponse()
+        print(r.read().decode(errors="replace").rstrip())
+        return 0 if r.status == 200 else 1
+    if sub not in ("run", "request"):
+        sys.exit(ELEVATE_USAGE)
+    args, command = split_dashdash(args)
+    body, names = {}, {"--reason": "reason", **({"--timeout": "timeout"} if sub == "run" else {"--for": "for"})}
+    while args:
+        a = args.pop(0)
+        if a in names and args:
+            body[names[a]] = args.pop(0)
+        elif not a.startswith("-") and "target" not in body:
+            body["target"] = a
+        else:
+            sys.exit(ELEVATE_USAGE)
+    if "target" not in body or bool(command) != (sub == "run"):
+        sys.exit(ELEVATE_USAGE)
+    if sub == "run":
+        body["argv"] = command
+    c = UnixHTTP()
+    c.request("POST", f"/elevate/{sub}", json.dumps(body), {"Content-Type": "application/json"})
+    r = c.getresponse()
+    if r.status != 200:
+        sys.exit(f"apod-elevate: the broker answered {r.status}: {r.read().decode(errors='replace').strip()}")
+    code = 1
+    for line in r:
+        msg = json.loads(line)
+        if msg["t"] == "exit":
+            code = msg["code"]
+        else:
+            stream = sys.stdout.buffer if msg["t"] == "out" else sys.stderr.buffer
+            stream.write(base64.b64decode(msg["d"]))
+            stream.flush()
+    return code
 
 
 if __name__ == "__main__":
@@ -743,5 +834,10 @@ if __name__ == "__main__":
         sys.exit(sign(sys.argv[1:]))
     elif name == "apod-ssh-connect":
         sys.exit(ssh_connect(sys.argv[1:]))
+    elif name == "apod-elevate":
+        try:
+            sys.exit(elevate(sys.argv[1:]))
+        except OSError as e:
+            sys.exit(f"apod-elevate: can't reach the apod broker at {SOCK}: {e}")
     else:
         sys.exit(gh(sys.argv[1:]))

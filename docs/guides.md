@@ -557,7 +557,8 @@ route to them.
    another user, name it: `root@devbox` allows root (and only root). In the pod, `ssh devbox`
    logs in as the same user your ssh would.
 
-   **No levels.** A host in scope is one the pod may connect to and log in to without asking,
+   **No levels**, but for [privileged hosts](#privileged-hosts-root-for-one-command-or-for-a-while).
+   A host in scope is one the pod may connect to and log in to without asking,
    whatever the role: putting it in the scope is the decision. `--scope ssh:HOST` adds a host
    for one launch. Another host waits for you. (Entries written with the former levels,
    `ssh:devbox:login` or `:connect`, still work, as `ssh:devbox`.)
@@ -570,6 +571,89 @@ route to them.
 Only port 22 or the host's configured ssh port goes through without asking; another port is a
 tunnel (`ssh:connect port`): it waits for you unless the identity's `allow` has it.
 Once logged in, the agent can do anything that account can.
+
+### Privileged hosts: root for one command, or for a while
+
+Some logins are root, or as good as root: `root@q`, or your own account on a host where it has
+passwordless sudo or docker. List them in `config.toml`, for every identity:
+
+```toml
+# ~/.config/apod/config.toml
+[elevate]
+targets = ["ssh:root@q", "ssh:fatso"]  # USER@HOST: that user; HOST: every user on it
+default = "30m"                        # a window's length when nobody says (the default)
+max = "4h"                             # the longest one (the default; 24h at most)
+```
+
+From then on, no scope, level, `allow` or saved approval lets a pod log in there: an `ssh:fatso` in the
+scope only means that the pod *may ask*. You approve **one command**, or a **window** that always
+ends. Root on a listed host counts as listed too, and so does another name for the same host. List
+`HOST` alone when any other account there has root's powers.
+
+**At launch**, put a target within the pod's reach, or approve a window in advance, for when you
+won't be there to answer:
+
+```sh
+apod work --elevate ssh:root@q ~/src/x         # may ask, for each command or for a window
+apod work --elevate ssh:root@q=30m ~/src/x     # and one window approved now
+```
+
+The window approved in advance starts at the pod's first login or command there, not at launch, and
+works once: after it, the pod asks. `apod resume` keeps the target but not the time: give
+`--elevate` again to approve another.
+
+**In the pod**, the agent (it's told how at launch) uses `apod-elevate`:
+
+```sh
+apod-elevate run ssh:root@q --reason "new config" -- systemctl restart nginx   # this command
+apod-elevate request ssh:root@q --for 20m --reason "move the database"         # ssh root@q, for 20 minutes
+apod-elevate status
+```
+
+- **`run`**: the broker runs the command itself, over its own connection, so what you see is all
+  that runs: the exact arguments, with anything invisible written out (`$'\x1b'`). They go to the
+  remote shell quoted, so a `*` or a `;` in one is only text; for a shell, the agent has to ask for
+  one (`sh -c '...'`), and you see it. The command gets no input, and 10 minutes, or `--timeout`
+  (`max` at most). The host's login shell has to be sh, bash, zsh, ksh or alike (not fish or csh).
+- **`request`**: `ssh`, `scp` and `run` go through until the time is up. Plain `ssh root@q` without a
+  window asks for one, of the default length.
+
+A pod with no ssh host in its scope has no ssh, and no `apod-elevate`: relaunch it with `--elevate`.
+One that has ssh can ask for any listed target; the request says when it's not in the scope.
+
+**You approve** in `apod broker`: `a` for this command only, `w` for a window (type another time over
+the one shown, then Enter), `d` to deny. There's no session or identity choice, and these requests
+can't be marked and decided with others. Or from a shell: `apod broker allow ID` for the command,
+`apod broker allow ID --for 20m` for a window. The agent's reason is shown as its own words: trust the
+command, not the reason.
+
+**A window ends** at its time, and closes every connection and command under it, idle shells
+included; ssh in the pod says so shortly before. Time asleep counts, so a suspended laptop doesn't
+stretch one. It ends early when you revoke it (`x` on it in view 2, or `apod broker windows` and
+`apod broker revoke ID`), when the pod exits, and when the broker stops or restarts: nothing is
+saved. The log (`apod broker log`, `log.jsonl`) has each request, command, start and end.
+
+**What has to be so:**
+
+- Every host key of a listed host is in your `known_hosts`, under the name your ssh config uses:
+  that's how the broker recognises it (`ssh-keyscan HOST` lists them all). While a listed host has
+  none, or for a host key your `known_hosts` doesn't have at all, logins that could be to it are
+  refused, not asked.
+- The pod connects through the broker, straight to the host. A login through a jump host, an agent
+  forwarded to another machine, or the pod's own network (`[ssh] proxy = false`) is refused: the
+  broker couldn't close it. The broker ignores a `ProxyJump` for the host in your ssh config too.
+- A key you'd rather not have pods use for anything else is one of the identity's
+  `[ssh] keys = [...]`, unlocked like the others. If only root's logins should take it, give it a
+  passphrase and a short `[ssh] ttl`.
+- If `[elevate]` has a mistake, launches with the broker and all its ssh logins are refused until
+  you fix it.
+
+**What it doesn't do.** It limits who gets in and for how long, not what they do there. Root can leave
+a key, a cron job or a background process that outlives the window, and closing a connection doesn't
+always stop what it started. An account that's root through docker stays so: this only controls
+pods' logins to it. Sessions you run on the host without apod, and an identity's `[ssh-agent]` key,
+don't go through any of it. On the host itself, a separate root key limited with `from="..."` in
+`authorized_keys` keeps others out.
 
 **Without the broker's ssh extension** (no broker, or no `[ssh]` key): an identity's `[ssh-agent]` `key` names a passphrase-protected private key kept
 outside the identity's home. apod starts an ssh-agent on the host for the run, asks for the
@@ -1136,6 +1220,9 @@ gh:acme/widget, which is read`, or `out of this session's scope: gh:other/repo`.
   identity's later launches (the actions apply to its running pods at once). `apod broker grants`
   lists them, `grants rm IDENTITY ENTRY` removes one. Prefer the session for one-offs.
 
+Logins to a [privileged host](#privileged-hosts-root-for-one-command-or-for-a-while) are apart: once
+(one command) or for a limited time, never for the session or the identity, nor after the fact.
+
 A rejected request can be allowed after the fact, for the session or the identity, and the agent
 retries. From a shell: `apod broker allow ID [--session|--identity]` (only `--session` or
 `--identity` once a request isn't waiting any more), `apod broker deny ID`. `apod broker log -f`
@@ -1171,8 +1258,8 @@ BASH_DEFAULT_TIMEOUT_MS = "330000"   # 5m30s: a little more than the wait
   down, `*` marks every waiting request (or, with some marked, none), Ctrl+click marks one in
   terminals that pass it on. With requests marked, `a`, `s`, `p` and `d` decide them all, whichever
   row is selected.
-- **View 2** lists sessions with their scope, each entry with its level, and grants; `x` removes
-  one. **View 3** lists the approvals saved for identities; `x` removes one.
+- **View 2** lists sessions with their scope, each entry with its level, grants, and the open windows
+  on privileged hosts with the time left; `x` removes one (revokes a window). **View 3** lists the approvals saved for identities; `x` removes one.
 - Tab or `1`–`3` switch views, `q` quits. The mouse works: click a tab, a row, or a footer button
   (each shows its key); the wheel scrolls.
 - To select text, hold Shift while you drag, or press `m` to hand the mouse to the terminal (`m`
