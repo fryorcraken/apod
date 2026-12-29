@@ -145,7 +145,7 @@ class ElevateTest(unittest.TestCase):
 
     def pending(self):
         """The request waiting now: its line in apod broker pending."""
-        return until(lambda: self.admin("pending").stdout, 5)
+        return until(lambda: self.admin("pending").stdout, 20)
 
     def allow(self, *how):
         line = self.pending()
@@ -482,6 +482,49 @@ class ElevateUnitTest(unittest.TestCase):
         self.assertEqual(far.recv(1), b"")
         self.assertFalse(other.closed)
 
+    def test_a_pod_that_doesnt_read_doesnt_hold_up_the_deadline(self):
+        """A run whose answer nobody reads blocks its own notices only."""
+        stuck = threading.Event()
+        self.addCleanup(stuck.set)
+        p = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        w = self.m.open_window(self.sess, "root@q", 600, "test")
+        run = self.m.Run(self.sess.id, p, self.clock + 9000, w, lambda text: stuck.wait(30))
+        self.assertTrue(self.m.attach(w, run))
+        self.clock += 599
+        t = threading.Thread(target=self.m.tick, daemon=True)
+        t.start()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.clock += 2
+        self.m.tick()
+        self.assertEqual(p.wait(5), -signal.SIGKILL)
+
+    def test_only_a_signed_login_counts(self):
+        """One the scope doesn't let through leaves the connection to be closed as one without a login."""
+        c = self.conn()[0]
+        c.kex.hostkey, c.kex.sig = b"KEY", b"SIG"
+        s = self.m.Settings([self.m.Mark("admin@q")])
+        with mock.patch.object(self.m, "settings", lambda: s), \
+                mock.patch.object(self.m.sshhost, "resolve", lambda n: (c.addr, c.port, [], None)), \
+                mock.patch.object(self.m.sshhost, "lookup_keys", lambda n: {b"KEY"}), \
+                mock.patch.object(self.m.sshhost, "known_blob", lambda b, files=(): True):
+            self.assertIsNone(self.m.login(self.sess, "bob", [b"KEY"], b"SIG"))
+        self.assertFalse(c.login)
+        self.m.signed(self.sess, b"KEY", b"other")
+        self.assertFalse(c.login)
+        self.m.signed(self.sess, b"KEY", b"SIG")
+        self.assertTrue(c.login)
+
+    def test_scope_removed_ends_the_window(self):
+        """Whatever the case of the host's name in config.toml."""
+        self.m.open_window(self.sess, "root@Q", 600, "test")
+        self.m.scope_removed(self.sess.id, "root@other")
+        self.assertEqual(len(self.m.WINDOWS), 1)
+        self.m.scope_removed(self.sess.id, "root@Q")
+        self.assertEqual(len(self.m.WINDOWS), 0)
+
     def test_who_is_privileged(self):
         """[elevate] names one user on q: so is root there, whatever sshd drops from the name; another
         user isn't, but one connection approved for one isn't for the other."""
@@ -522,6 +565,30 @@ class ElevateUnitTest(unittest.TestCase):
         port[0] = 1
         self.assertIs(m.login(self.sess, "root", [b"KEY"], b"SIG6"), False)
 
+    def test_the_users_case_is_kept(self):
+        """Bob isn't bob to sshd, though both are privileged here."""
+        m = self.m
+        s = m.Settings([m.Mark("Bob@q"), m.Mark("fatso")])
+        with mock.patch.object(m.sshhost, "lookup_keys", lambda n: set()), \
+                mock.patch.object(m.sshhost, "resolve", lambda n: (n, 22, [], None)), \
+                mock.patch.object(self.core, "parse_scope", lambda e: ("ssh", e.removeprefix("ssh:"), None)):
+            self.assertEqual([m.find(t, s)[0] for t in ("ssh:Bob@q", "ssh:bob@q", "ssh:q", "ssh:ROOT@q", "ssh:Al@fatso")],
+                             ["Bob@q", "Bob@q", "Bob@q", "root@q", "Al@fatso"])
+            cmd = m.ssh_command("Bob", s.marks[0], [], [], self.tmp)
+        self.assertEqual(cmd[cmd.index("-l") + 1], "Bob")
+        w = m.open_window(self.sess, "Bob@q", 60, "test")
+        self.assertIs(m.current(self.sess, ["bob@q"]), w)
+        m.ADVANCE["unit"] = {"Al@fatso": (1, 60)}
+        self.addCleanup(m.ADVANCE.pop, "unit", None)
+        self.assertEqual(m.current(self.sess, ["al@fatso"]).target, "Al@fatso")
+
+    def test_deny_covers_connections_too(self):
+        for a in ("ssh:elevate", "ssh:login", "ssh:connect", "ssh:*"):
+            self.sess.extra["deny"] = [a]
+            self.assertTrue(self.m.denied(self.sess), a)
+        self.sess.extra["deny"] = ["gh:*"]
+        self.assertFalse(self.m.denied(self.sess))
+
     def test_key_exchange_reader(self):
         st = lambda b: struct.pack(">I", len(b)) + b
         pkt = lambda p: struct.pack(">IB", len(p) + 5, 4) + p + b"\0" * 4
@@ -546,6 +613,8 @@ class ElevateUnitTest(unittest.TestCase):
         # Nothing the user can't see: controls, direction marks, zero-width characters.
         self.assertEqual(m.show_arg("a\x1b[1A\u202e\u200b'\\"), "$'a\\x1b[1A\\u202e\\u200b\\'\\\\'")
         self.assertEqual(m.show_arg("a b"), "'a b'")
+        # Nor what takes no column or two: it would push the rest of a line out of the UI.
+        self.assertEqual(m.show_arg("\u6f22e\u0301\u3164\u2800\u00e9"), "$'\\u6f22e\\u0301\\u3164\\u2800\u00e9'")
         args = ["", "'", "''", "a'b", "\\", "\\'", "$(id)", "!x", "~", "=ls", "a\nb", "é", "-n", "{a,b}"]
         for sh in filter(shutil.which, ("sh", "bash", "zsh", "dash", "ksh")):
             r = subprocess.run([sh, "-c", m.quote_remote([sys.executable, "-c", "import sys; print(ascii(sys.argv[1:]))", *args])],

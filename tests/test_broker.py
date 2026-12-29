@@ -1218,8 +1218,10 @@ class BrokerTest(unittest.TestCase):
                                   bytes.fromhex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")).hex(),
                          "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
         pk = m.x25519(bytes(range(32)), (9).to_bytes(32, "little"))
-        m.secrets.token_bytes = lambda n: bytes(range(32, 64))
-        self.assertEqual(m.seal(b"hello, sealed world", pk).hex(), SEALED_VECTOR)
+        from unittest import mock
+        # Put back after: it's the secrets module of this whole process.
+        with mock.patch.object(m.secrets, "token_bytes", lambda n: bytes(range(32, 64))):
+            self.assertEqual(m.seal(b"hello, sealed world", pk).hex(), SEALED_VECTOR)
         self.assertEqual(self.unseal(m, bytes(range(32)), base64.b64encode(m.seal(b"x" * 300, pk))), b"x" * 300)
 
     def test_env_file_read_as_godotenv(self):
@@ -3051,6 +3053,11 @@ class BrokerTest(unittest.TestCase):
         self.assertIsNotNone(c.sign(user, self.login_data(sid2, "root", user)))
         # Not a login: never signed through the pod's agent.
         self.assertIsNone(a.sign(user, b"some other data"))
+        # A name that would move the cursor in your terminal: refused, and written out in the log.
+        self.assertIsNone(a.sign(user, self.login_data(sid, "x\x1b[1Ay", user)))
+        log = self.admin("log", "-n", "1").stdout
+        self.assertIn("ssh login as x\\x1b[1Ay", log)
+        self.assertNotIn("\x1b", log)
 
     def test_ssh_connect_through_broker(self):
         sess = self.register("ops", ["ssh:devbox"], toml=f'[ssh]\nkey = "{self.tmp}/userkey"\n')

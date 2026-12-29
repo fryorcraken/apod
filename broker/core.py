@@ -1784,8 +1784,8 @@ def check_pod_setup(out):
 
 def unregister(sid):
     clear_needs(sid)
-    elevate().end_session(sid)
     with LOCK:
+        elevate().end_session(sid)  # with the lock kept until it's out of SESSIONS: no window opens in between
         SESSIONS.pop(sid, None)
         for srv in SERVERS.pop(sid, []):
             srv.shutdown()
@@ -2603,6 +2603,18 @@ def main(argv, script):
                     parse_scope(e)
                 except UnknownKind:
                     pass
+                except BrokerError as ex:
+                    print(f"{i}\t{' '.join(str(ex).split())}")
+        elif cmd == "check-elevate":
+            # check-elevate TARGET...: the same for a recorded --elevate that's no longer one of
+            # config.toml's targets. A mistake in [elevate] is for the launch to say.
+            try:
+                s = elevate().settings()
+            except BrokerError:
+                return 0
+            for i, e in enumerate(args):
+                try:
+                    elevate().find(e, s)
                 except BrokerError as ex:
                     print(f"{i}\t{' '.join(str(ex).split())}")
         elif cmd == "unregister":

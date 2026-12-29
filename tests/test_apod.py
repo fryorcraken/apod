@@ -1970,7 +1970,8 @@ class ResumeTest(Launcher, unittest.TestCase):
 
 class ElevateLaunchTest(ResumeTest):
     """--elevate: what the broker gets, and what's recorded for a resume: never a time."""
-    test_names = ("test_elevate_isnt_approved_again_by_a_resume", "test_elevate_needs_the_broker")
+    test_names = ("test_elevate_isnt_approved_again_by_a_resume", "test_elevate_needs_the_broker",
+                  "test_resume_leaves_out_a_target_no_longer_listed")
 
     @classmethod
     def make_identities(cls):
@@ -2003,6 +2004,15 @@ class ElevateLaunchTest(ResumeTest):
         self.resume("--latest", "--elevate", "ssh:root@q=5m", str(self.proj))
         self.assertEqual(self.windows()[1:], ["window on ssh:root@q, 5m"])
         self.assertEqual(self.last_opts(), ["bot", "--elevate", "ssh:root@q"])
+
+    def test_resume_leaves_out_a_target_no_longer_listed(self):
+        self.launched("--elevate", "ssh:root@q")
+        conf = self.P.config_file.read_text()
+        self.addCleanup(self.P.config_file.write_text, conf)
+        self.P.config_file.write_text("")
+        _, err = self.resume("--latest", str(self.proj))
+        self.assertIn("ignoring an --elevate recorded for this session: ssh:root@q isn't a privileged target", err)
+        self.assertEqual(self.last_opts(), ["bot"])
 
     def test_elevate_needs_the_broker(self):
         _, err = self.launch("bot", "--no-broker", "--elevate", "ssh:root@q", expect=2)

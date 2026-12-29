@@ -39,6 +39,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 
 import core
 import sshhost
@@ -93,6 +94,18 @@ def plain_user(user):
     """The account a login name means to sshd, which takes "root:STYLE" (and, on some systems,
     "root/ROLE") as root."""
     return re.split(r"[:/]", user, maxsplit=1)[0].strip().lower()
+
+
+def spelled(user, marks):
+    """USER as one of MARKS writes it: a login name's case counts on the host, though not for what's
+    privileged. Root is root."""
+    return next((m.user for m in marks if m.user.lower() == user.lower()),
+                "root" if user.lower() == "root" else user)
+
+
+def same(a, b):
+    """Whether two targets (USER@NAME) are the same one."""
+    return a.lower() == b.lower()
 
 
 class Settings:
@@ -158,14 +171,14 @@ def find(value, s):
         keys = sshhost.lookup_keys(name)
         marks = [m for m in s.marks if keys & sshhost.lookup_keys(m.name)]
     if not user and marks:
-        user = next((m.user for m in marks if m.user), "") or sshhost.config_user(marks[0].name)
+        user = next((m.user for m in marks if m.user), "") or sshhost.ssh_conf(marks[0].name).get("user", "")
     mark = next((m for m in marks if m.covers(user)), None)
     if mark is None:
         raise BrokerError(f"ssh:{v} isn't a privileged target ([elevate] targets in config.toml: "
                           f"{', '.join(map(str, s.marks)) or 'none'})")
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._+-]*", user):
         raise BrokerError(f"{user!r} can't be the user of a privileged login")
-    return f"{user.lower()}@{mark.name}", mark
+    return f"{spelled(user, marks)}@{mark.name}", mark
 
 
 def covered(value, s):
@@ -277,8 +290,13 @@ class Run:
     """One command the broker runs on a privileged target."""
 
     def __init__(self, session, proc, end, window, tell):
-        self.session, self.proc, self.end, self.window, self.tell = session, proc, end, window, tell
+        self.session, self.proc, self.end, self.window, self._tell = session, proc, end, window, tell
         self.why = None  # why the broker ended it
+
+    def tell(self, text):
+        """Called with LOCK held, and a pod that doesn't read its answer blocks the write: so in a
+        thread of its own, or the pod could hold up the whole broker, and its window's end."""
+        threading.Thread(target=self._tell, args=(text,), daemon=True).start()
 
     def close(self, why=None):
         if self.proc.poll() is None:
@@ -313,18 +331,20 @@ def watch():
     """Start watching deadlines, if that isn't on already."""
     with LOCK:
         if not _watcher:
-            _watcher.append(threading.Thread(target=watch_loop, daemon=True))
-            _watcher[0].start()
+            # Two threads: strays looks names up, and a slow DNS must not delay a window's end.
+            for look in (deadlines, strays):
+                _watcher.append(threading.Thread(target=watch_loop, args=(look,), daemon=True))
+                _watcher[-1].start()
     _busy.set()
 
 
-def watch_loop():
+def watch_loop(look):
     # Short sleeps: a sleep's own clock stops while the machine is asleep, so after a resume this
     # looks again within a moment.
     while True:
         _busy.wait()
         try:
-            tick()
+            look()
         except Exception as e:  # noqa: BLE001 (the watcher must go on)
             print(f"apod-broker: elevate: {e!r}", file=sys.stderr, flush=True)
         with LOCK:
@@ -334,6 +354,12 @@ def watch_loop():
 
 
 def tick():
+    deadlines()
+    strays()
+
+
+def deadlines():
+    """End the windows and the runs whose time is up. Nothing here may wait."""
     t = boottime()
     with LOCK:
         for w in list(WINDOWS.values()):
@@ -345,6 +371,12 @@ def tick():
                     u.tell(f"the approval for ssh:{w.target} ends in {fmt_secs(w.left())}: this connection then closes")
         for r in [r for r in RUNS if t >= r.end]:
             r.close("timed out")
+
+
+def strays():
+    """Close the connections to a privileged host that have had the time to log in and didn't."""
+    t = boottime()
+    with LOCK:
         stale = [c for c in CONNS.values() if not c.login and not c.checked and t - c.opened > core.ASK_TIMEOUT + 30]
     for c in stale:
         # A connection to a host with a privileged user on which the broker signed no login: the pod
@@ -421,9 +453,10 @@ def end_session(sid, why="the session ended"):
 
 def scope_removed(sid, value):
     """The user took an entry out of the session's scope: what's approved on it goes too."""
+    kind = core.SCOPES.get("ssh")
     with LOCK:
         for w in report():
-            if w["session"] == sid and w["target"] == value.lower():
+            if w["session"] == sid and (same(w["target"], value) or kind and kind.covers(value, w["target"])):
                 revoke(w["id"])
 
 
@@ -508,10 +541,10 @@ def current(sess, targets, start=True):
     now. None: it has to ask."""
     with LOCK:
         for w in WINDOWS.values():
-            if w.session == sess.id and w.target in targets and boottime() < w.end:
+            if w.session == sess.id and any(same(w.target, t) for t in targets) and boottime() < w.end:
                 return w
         mine = ADVANCE.get(sess.id) or {}
-        t = next((t for t in targets if t in mine), None) if start else None
+        t = next((a for t in targets for a in mine if same(a, t)), None) if start else None
         return open_window(sess, t, mine.pop(t)[1], "approved at launch") if t else None
 
 
@@ -533,12 +566,20 @@ def visible(text, limit=500):
     return out if len(out) <= limit else out[:limit] + "…"
 
 
+def plain_char(c):
+    """Whether a character shows, in one terminal column. One that takes two (East Asian) or none
+    (combining) would put the UI's lines out of step, and part of a command out of sight."""
+    return c.isascii() and c.isprintable() or (
+        c.isprintable() and unicodedata.category(c)[0] != "M" and unicodedata.east_asian_width(c) not in "WF"
+        and c not in "\u1160\u2800\uffa0")  # printable, says Unicode, but blank
+
+
 def show_arg(a):
     """An argument as a shell would take it, with nothing invisible in it."""
-    if a.isprintable():
+    if all(map(plain_char, a)):
         return shlex.quote(a)
     esc = {"\\": "\\\\", "'": "\\'"}
-    return "$'" + "".join(esc.get(c) or (c if c.isprintable() else c.encode("unicode_escape").decode()) for c in a) + "'"
+    return "$'" + "".join(esc.get(c) or (c if plain_char(c) else c.encode("unicode_escape").decode()) for c in a) + "'"
 
 
 def quote_remote(argv):
@@ -572,7 +613,7 @@ def ask(sess, req, info, waiting=None):
 
 def denied(sess):
     _, deny = sess.rules()
-    return any(core.matches(a, core.HARD_DENY + deny) for a in (ACTION, "ssh:login"))
+    return any(core.matches(a, core.HARD_DENY + deny) for a in (ACTION, "ssh:connect", "ssh:login"))
 
 
 def check_decision(ev, how, text):
@@ -648,8 +689,6 @@ def login(sess, user, hops, sig):
         if not named and not sshhost.known_blob(dest, files):
             return refuse(f"key:{fp}", "a host key your known_hosts doesn't have, which could be a privileged "
                                        "target's: connect to that host once from the host")
-        if conn:
-            conn.login = True
         return None
     if len(hops) > 1:
         return refuse(mine[0].name, f"through a forwarded agent, to a privileged target ({mine[0]})")
@@ -658,11 +697,11 @@ def login(sess, user, hops, sig):
         return refuse(mine[0].name, f"{mine[0]} is a privileged target, and this login isn't on a connection the broker "
                                     f"carries straight to it, which it could close in time (no ProxyJump, ControlMaster "
                                     f"on another host or [ssh] proxy = false). apod-elevate run works without one")
-    account = plain_user(user)
-    targets = [f"{account}@{m.name}" for m in here]
+    account = re.split(r"[:/]", user, maxsplit=1)[0].strip()  # plain_user, its case kept
+    targets = [f"{spelled(account, here)}@{m.name}" for m in here]
     if denied(sess):
         return refuse(here[0].name, f"never allowed: {ACTION}")
-    if conn.window is not None and conn.window.target in targets:
+    if conn.window is not None and any(same(conn.window.target, t) for t in targets):
         return not conn.expired()  # another key, on a connection that's approved already
     w, text = current(sess, targets), f"ssh login as {who} to {here[0].name}"
     if w:
@@ -678,6 +717,15 @@ def login(sess, user, hops, sig):
         w = open_window(sess, targets[0], seconds, "approved by you")
     conn.login = True
     return attach(w, conn) and not conn.closed
+
+
+def signed(sess, hostkey, sig):
+    """The scope let an ordinary login through: note it on the connection it's on, if the broker
+    carries that (not before: one that's refused is no login)."""
+    with LOCK:
+        for c in CONNS.values():
+            if c.session == sess.id and c.kex.sig and c.kex.sig == sig and c.kex.hostkey == hostkey:
+                c.login = True
 
 
 def reachable(sess, host, port):
@@ -728,7 +776,7 @@ class Out:
                 if not self.broken:
                     self.h.wfile.write((json.dumps(obj) + "\n").encode())
                     self.h.wfile.flush()
-            except OSError:
+            except (OSError, ValueError):  # ValueError: a late notice, once the answer is closed
                 self.broken = True
         return not self.broken
 
@@ -767,8 +815,9 @@ def handle_request(h, sess, method):
         w = current(sess, [target], start=False)
         if w:
             return out.done(0, f"ssh:{target} is already approved, for another {fmt_secs(w.left())}")
-        if target in (ADVANCE.get(sess.id) or {}):
-            return out.done(0, f"ssh:{target} was approved at launch, for {fmt_secs(ADVANCE[sess.id][target][1])}: that "
+        ahead = next((n for t, (_, n) in dict(ADVANCE.get(sess.id) or {}).items() if same(t, target)), None)
+        if ahead:
+            return out.done(0, f"ssh:{target} was approved at launch, for {fmt_secs(ahead)}: that "
                                f"starts at the first login or run")
         how, seconds, ev = ask(sess, *request_for(target, f"{fmt_secs(seconds)} as {target.rpartition('@')[0]} on "
                                                           f"{target.rpartition('@')[2]}, any command", "window", s,
@@ -917,8 +966,8 @@ def execute(sess, target, mark, argv, blobs, keys, timeout, w, out):
                 raise BrokerError(f"can't run ssh: {e}") from None
             run = Run(sess.id, p, boottime() + timeout, w, out.msg)
             RUNS.add(run)
-            if w:
-                attach(w, run)
+            if w and not attach(w, run):
+                run.close("the approval's time was up")
         watch()
 
         def pump(src, name):

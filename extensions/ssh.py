@@ -152,6 +152,9 @@ class AgentProxy(socketserver.StreamRequestHandler):
             req = Request("ssh", "ssh agent: sign something that isn't an SSH login")
             req.actions, req.targets = ["ssh:sign other"], [("unscoped", "not an ssh login")]
             return check(sess, req)[0]
+        if not user.isprintable():
+            # No account is named so: it would only write over what the user reads in a terminal.
+            return refused(sess, f"ssh login as {elevate.visible(user, 80)}", "a user name with control characters")
         bound = [b for b in self.binds if b[1] == sid]
         if not bound:
             if elevate.settings().marks:
@@ -176,7 +179,10 @@ class AgentProxy(socketserver.StreamRequestHandler):
         req = Request("ssh", f"ssh login as {user} to {' via '.join(reversed(labels))}")
         req.actions = ["ssh:login"]
         req.targets = targets
-        return check(sess, req)[0]
+        ok = check(sess, req)[0]
+        if ok:
+            elevate.signed(sess, bound[-1][0], bound[-1][3])
+        return ok
 
 
 def refused(sess, what, why):
@@ -228,8 +234,6 @@ def handle_connect(h, sess, method):
     up.settimeout(None)
     pod = h.connection
     conn = elevate.carry(sess, addr, dport, pod, up)
-    h.wfile.write(f"HTTP/1.1 200 Connection established\r\nX-Apod-Conn: {conn.id}\r\n\r\n".encode())
-    h.wfile.flush()
 
     def pipe(a, b):
         try:
@@ -248,8 +252,10 @@ def handle_connect(h, sess, method):
             pass
 
     t = threading.Thread(target=pipe, args=(up, pod), daemon=True)
-    t.start()
     try:
+        h.wfile.write(f"HTTP/1.1 200 Connection established\r\nX-Apod-Conn: {conn.id}\r\n\r\n".encode())
+        h.wfile.flush()
+        t.start()
         pipe(pod, up)
         t.join()
     finally:

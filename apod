@@ -470,13 +470,14 @@ case ${1:-} in
     # alone would replace.
     merge() {
       local i o v msg nobroker='' broker='' conn='' hadc='' pgiven='' pold=''
-      local -A rgiven=() rscope=() rpath=() rbad=() relev=()
-      local -a rs=()
+      local -A rgiven=() rscope=() rpath=() rbad=() relev=() rgone=()
+      local -a rs=() els=()
       # A recorded --scope that's malformed (recorded before the broker checked them) is left out,
       # with a warning, rather than stop every resume of the session.
       for ((i = 1; i < ${#opts[@]}; i++)); do
         [ "${opts[i]}" != --no-broker ] || continue
         [ "${opts[i]}" != --scope ] || rs+=("${opts[i + 1]}")
+        [ "${opts[i]}" != --elevate ] || els+=("${opts[i + 1]%%=*}")
         i=$((i + 1))
       done
       if [ ${#rs[@]} -gt 0 ]; then
@@ -484,6 +485,13 @@ case ${1:-} in
           rbad[${rs[i]}]=1
           echo "apod: ignoring a --scope recorded for this session: $msg" >&2
         done < <(python3 "$apoddir/apod-broker" check-scope "${rs[@]}" < /dev/null 2>/dev/null || true)
+      fi
+      # So is a recorded --elevate whose target config.toml no longer lists.
+      if [ ${#els[@]} -gt 0 ]; then
+        while IFS=$'\t' read -r i msg; do
+          rgone[${els[i]}]=1
+          echo "apod: ignoring an --elevate recorded for this session: $msg" >&2
+        done < <(python3 "$apoddir/apod-broker" check-elevate "${els[@]}" < /dev/null 2>/dev/null || true)
       fi
       for ((i = 0; i < ${#more[@]}; i++)); do
         o=${more[i]}
@@ -510,7 +518,7 @@ case ${1:-} in
           --gh-user) [ -z "$nobroker${rgiven[--gh-user]:-}" ] || continue ;;
           --scope) [ -z "$nobroker${rscope[$v]:-}${rbad[$v]:-}" ] || continue ;;
           # Recorded without its time: a resumed session may ask, it has nothing approved in advance.
-          --elevate) v=${v%%=*}; [ -z "$nobroker${relev[$v]:-}" ] || continue ;;
+          --elevate) v=${v%%=*}; [ -z "$nobroker${relev[$v]:-}${rgone[$v]:-}" ] || continue ;;
           -i|--image) [ -z "${rgiven[-i]:-}" ] || continue ;;
           -p|--preset) if [ -n "$pgiven" ]; then pold+=${pold:+,}$v; continue; fi ;;
           -m|--ro|--rw) [ -z "${rpath[$v]:-}" ] || continue ;;
