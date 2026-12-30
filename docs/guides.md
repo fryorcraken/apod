@@ -48,18 +48,18 @@ edit the file afterwards for the rest.
 
 Everything the broker does for a pod is an extension. These ship with apod:
 
-| Extension   | In the pod                                                                           | Set up with                                                                    |
-| ----------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
+| Extension   | In the pod                                                                            | Set up with                                                                    |
+| ----------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
 | `gh`        | `gh` is a shim; the broker runs the real `gh` as the host account the identity names. | `[gh] user`: [GitHub](#github)                                                 |
-| `github`    | git's github.com remotes go through the broker, with that account's token.           | `[gh] user`                                                                    |
-| `rad`       | `rad://` remotes go through the broker, which pushes as the host's Radicle identity. | `[rad] autodetect` or `enabled`: [Radicle](#radicle)                           |
-| `git-sign`  | git signs commits and tags with a key the broker holds.                              | `[git-sign] key`: [Signing commits](#signing-commits)                          |
-| `ssh`       | `ssh HOST` logs in with the broker's agent, to the hosts in scope, through the host. | an `[ssh]` key, and hosts in scope: [SSH](#ssh)                                |
-| `notify`    | `apod-notify TEXT` sends you a desktop notification.                                 | `[notify] enabled`: [Notifications](#notifications)                            |
-| `gh-api`    | `https://api.github.com` goes through the broker (Claude Code's PR status).          | `[gh-api] enabled`: [GitHub API from the pod](#github-api-from-the-pod)        |
-| `clipboard` | Ctrl+V pastes images from the host's clipboard (never its text).                     | `[clipboard] enabled`: [Pasting images](#pasting-images)                       |
-| `nix`       | `nix` is the host's: its store, read-only, and its daemon, as an untrusted Nix user. | `[nix] enabled`, and `nix:store` in `allow`: [Nix](#nix)                       |
-| `display`   | A Wayland display of the pod's own, which you watch and use with `apod vnc`.         | `[display] enabled`, and sway and wayvnc in the image: [A display](#a-display) |
+| `github`    | git's github.com remotes go through the broker, with that account's token.            | `[gh] user`                                                                    |
+| `rad`       | `rad://` remotes go through the broker, which pushes as the host's Radicle identity.  | `[rad] autodetect` or `enabled`: [Radicle](#radicle)                           |
+| `git-sign`  | git signs commits and tags with a key the broker holds.                               | `[git-sign] key`: [Signing commits](#signing-commits)                          |
+| `ssh`       | `ssh HOST` logs in with the broker's agent, to the hosts in scope, through the host.  | an `[ssh]` key, and hosts in scope: [SSH](#ssh)                                |
+| `notify`    | `apod-notify TEXT` sends you a desktop notification.                                  | `[notify] enabled`: [Notifications](#notifications)                            |
+| `gh-api`    | `https://api.github.com` goes through the broker (Claude Code's PR status).           | `[gh-api] enabled`: [GitHub API from the pod](#github-api-from-the-pod)        |
+| `clipboard` | Ctrl+V pastes images from the host's clipboard (never its text).                      | `[clipboard] enabled`: [Pasting images](#pasting-images)                       |
+| `nix`       | `nix` is the host's: its store, read-only, and its daemon, as an untrusted Nix user.  | `[nix] enabled`, and `nix:store` in `allow`: [Nix](#nix)                       |
+| `display`   | A Wayland display of the pod's own, which you watch and use with `apod vnc`.          | `[display] enabled`, and sway and wayvnc in the image: [A display](#a-display) |
 
 **Loaded, then on per pod.** The broker loads every extension when it starts: each one
 registers its actions, its kinds of target and its routes, and that's all. Whether it does
@@ -134,6 +134,10 @@ key = "~/.ssh/id_apod_broker"
 [git-sign]
 key = "~/.ssh/id_apod_broker_sign"
 ```
+
+It also holds settings of yours that no identity has, such as how long a request waits for you
+(`[broker] ask_timeout`, below): [the reference](reference.md#your-settings-configtoml) lists them,
+each with the environment variable that overrides it.
 
 **Keys** (ssh, signing, and Radicle's) live in the broker's own ssh-agent, never in the pod. At
 launch, apod loads the ones it doesn't hold yet, of the extensions on for the pod and only when
@@ -1111,8 +1115,7 @@ level unless the entry gives one.
 
 ## Approving requests
 
-A request the scope's levels don't allow waits (`APOD_BROKER_ASK_TIMEOUT`, default 90 seconds; 0
-rejects at once). Its reason says what's missing: `gh:issue edit needs triage on
+A request the scope's levels don't allow waits for you, 90 seconds by default (below). Its reason says what's missing: `gh:issue edit needs triage on
 gh:acme/widget, which is read`, or `out of this session's scope: gh:other/repo`. It shows up in
 `apod broker` (a terminal UI), in `apod broker pending`, and as a desktop notification. Allow it:
 
@@ -1128,6 +1131,26 @@ A rejected request can be allowed after the fact, for the session or the identit
 retries. From a shell: `apod broker allow ID [--session|--identity]` (only `--session` or
 `--identity` once a request isn't waiting any more), `apod broker deny ID`. `apod broker log -f`
 follows every request with its decision.
+
+**How long a request waits.** Set `ask_timeout`, in seconds or as a time like `5m`; `0` rejects at
+once what isn't allowed. The broker reads it when it starts: `apod broker restart` applies a
+change (running pods keep their sessions). `APOD_BROKER_ASK_TIMEOUT` overrides it, in the
+environment of the launch (or the restart) that starts the broker.
+
+```toml
+# ~/.config/apod/config.toml
+[broker]
+ask_timeout = "5m"
+```
+
+The agent may give up first: its own limit on a command can be shorter than the wait. Claude Code's
+is 2 minutes by default; raise it in the identity's file (or a preset's), in milliseconds:
+
+```toml
+# ~/.config/apod/identities/NAME.toml
+[pod.env]
+BASH_DEFAULT_TIMEOUT_MS = "330000"   # 5m30s: a little more than the wait
+```
 
 **The TUI.**
 

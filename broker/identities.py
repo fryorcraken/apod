@@ -4,7 +4,7 @@ An identity is one file, identities/NAME.toml in apod's config folder, with its 
 folder (paths.py says where).
 
 Both `apod` (through `apod-broker identity`) and the broker (register) call load(), so they read
-the same thing. This module imports nothing from the broker but paths.py: it works without it
+the same thing. This module imports nothing from the broker but paths.py and settings.py: it works without it
 running, and `apod-broker identity` doesn't load extensions.
 
 load(NAME, or an identity's file) returns a dict (`apod-broker identity --identity
@@ -38,6 +38,7 @@ import tomllib
 from pathlib import Path
 
 import paths
+import settings
 
 TOP_KEYS = {"broker": bool, "role": str, "scope": list, "allow": list, "deny": list}
 # Tables the identity owns; any other table belongs to a broker extension.
@@ -188,6 +189,13 @@ def from_toml(data, where):
         except paths.PathError as e:
             raise IdentityError(str(e)) from None
     p["tables"] = {k: v for k, v in data.items() if isinstance(v, dict) and k not in OWN_TABLES}
+    # The host user's settings (settings.py), the same for every identity.
+    for t in [t for t in p["tables"] if t in settings.TABLES]:
+        del p["tables"][t]
+        p["warnings"].append(f"{where}: [{t}] is ignored there: it's for every identity, in "
+                             f"{paths.layout().config_file}"
+                             + (" (broker = false, above any [table] line, turns the broker off for this identity)"
+                                if t == "broker" else ""))
     return p
 
 

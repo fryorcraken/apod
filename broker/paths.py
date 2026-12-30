@@ -194,6 +194,13 @@ class Layout:
                             f"letter or digit")
         return self.presets / f"{name}.toml"
 
+    def read_config(self):
+        """config.toml's tables, {} without the file. PathError for one that can't be read."""
+        try:
+            return tomllib.loads(self.config_file.read_text()) if self.config_file.is_file() else {}
+        except (OSError, ValueError) as e:  # ValueError: TOMLDecodeError, UnicodeDecodeError
+            raise PathError(f"{self.config_file}: {e}")
+
     def key_ttl(self, kind=None, ttl=None, where=None):
         """How long a key stays in an ssh-agent (ssh-add -t); see key_ttl_from."""
         return self.key_ttl_from(kind, ttl, where)[0]
@@ -210,10 +217,7 @@ class Layout:
             return check_ttl(env, "$APOD_SSH_TTL"), "$APOD_SSH_TTL"
         if ttl is not None and ttl != "":
             return check_ttl(ttl, where or f"[{kind}] ttl"), where or f"[{kind}] ttl"
-        try:
-            data = tomllib.loads(self.config_file.read_text()) if self.config_file.is_file() else {}
-        except (OSError, ValueError) as e:  # ValueError: TOMLDecodeError, UnicodeDecodeError
-            raise PathError(f"{self.config_file}: {e}")
+        data = self.read_config()
         for table in ([kind] if kind else []) + ["keys"]:
             t = data.get(table)
             if isinstance(t, dict) and "ttl" in t:

@@ -3521,6 +3521,66 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual([f for f in P.state.rglob("*") if f.is_socket()], [])
         self.assertFalse(list(P.runtime.rglob("*.json")))
 
+    def test_ask_timeout(self):
+        """[broker] ask_timeout, under APOD_BROKER_ASK_TIMEOUT; read when the broker starts."""
+        env = self.new_layout()
+        P = paths.Layout(env)
+        P.config.mkdir(parents=True)
+        bare = {k: v for k, v in env.items() if k != "APOD_BROKER_ASK_TIMEOUT"}
+
+        def started(e, toml):
+            """The wait of a broker started with e and toml, as a launch hears it, and what the
+            restart and the launch say on stderr."""
+            P.config_file.write_text(toml)
+            out = self.broker(e, "restart").stderr
+            r = self.broker(e, "register", "--identity", "p", "--identity-file", P.identity("p")["file"],
+                            "--project", str(self.tmp / "proj"))
+            return json.loads(r.stdout)["ask_timeout"], out, r.stderr
+        self.assertEqual(self.register(bare)["ask_timeout"], 90)
+        self.assertEqual(started(bare, ""), (90, "", ""))
+        self.assertEqual(started(bare, '[broker]\nask_timeout = "5m"\n'), (300, "", ""))
+        self.assertEqual(started(env, '[broker]\nask_timeout = "5m"\n'), (2, "", ""))
+        # A bad value: the broker starts, with the default, and says so then and at each launch.
+        for e, toml, where in ((bare, '[broker]\nask_timeout = "soon"\n', f"{P.config_file}: [broker] ask_timeout is 'soon'"),
+                               (dict(bare, APOD_BROKER_ASK_TIMEOUT="soon"), "", "$APOD_BROKER_ASK_TIMEOUT is 'soon'")):
+            got, restart, launch = started(e, toml)
+            self.assertEqual(got, 90)
+            for said in (restart, launch, P.daemon_log.read_text()):
+                self.assertIn(where, said)
+            self.assertIn("apod broker restart", launch)
+        # The first launch, which starts the broker, says it once.
+        self.broker(bare, "stop")
+        time.sleep(0.5)  # it answers, then exits
+        P.config_file.write_text("[broker]\nask_timeout = -5\n")
+        r = self.broker(bare, "register", "--identity", "p", "--identity-file", P.identity("p")["file"],
+                        "--project", str(self.tmp / "proj"))
+        self.assertEqual(r.stderr.count("ask_timeout is -5"), 1, r.stderr)
+
+    def test_settings_tables_are_not_extensions(self):
+        """config.toml's [broker]: kept from the extensions, ignored in an identity (which is told),
+        and no extension's name."""
+        env = self.new_layout()
+        P = paths.Layout(env)
+        (P.extensions).mkdir(parents=True)
+        P.config_file.write_text("[broker]\nask_timeout = 5\nask_timout = 6\n[probe]\nx = 1\n")
+        (P.extensions / "probe.py").write_text(
+            "import json\nfrom api import Provider, provider\nimport core\n"
+            "class P(Provider):\n    name = 'probe'\n    def configure(self, sess, cfg, reg, out):\n"
+            "        out['context'].append('tables: ' + ' '.join(sorted(core.load_config(reg['identity_file']))))\n"
+            "        return True\nprovider(P())\n")
+        (P.extensions / "taken.py").write_text(
+            "from api import Provider, provider\nclass P(Provider):\n    name = 'broker'\nprovider(P())\n")
+        self.register(env)
+        f = P.identity("p")["file"]
+        f.write_text("[broker]\nask_timeout = 7\n")
+        r = self.broker(env, "register", "--identity", "p", "--identity-file", str(f), "--project", str(self.tmp / "proj"))
+        out = json.loads(r.stdout)
+        self.assertEqual(out["ask_timeout"], 2)
+        self.assertRegex(out["context"], r"(?m)^tables: probe$")
+        self.assertIn(f"{f}: [broker] is ignored there: it's for every identity, in {P.config_file}", r.stderr)
+        self.assertIn(f"{P.config_file}: [broker] ask_timout is ignored", r.stderr)
+        self.assertIn("provider name 'broker'", P.daemon_log.read_text())
+
     def test_sessions_survive_a_restart(self):
         env = self.new_layout()
         sess = self.register(env)

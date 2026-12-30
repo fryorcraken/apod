@@ -39,6 +39,7 @@ from pathlib import Path
 import herdr
 import paths
 import identities
+import settings
 
 # Where everything is: paths.py.
 try:
@@ -60,9 +61,11 @@ CHECKOUT = HERE.parent
 ROLE_FILES = [CHECKOUT / "roles.toml", PATHS.roles]  # built-in, then yours (added to them)
 SHIM = HERE / "pod-shim"
 POD_DIR = "/run/apod-broker"
-ASK_TIMEOUT = float(os.environ.get("APOD_BROKER_ASK_TIMEOUT", "90"))
-if ASK_TIMEOUT.is_integer():
-    ASK_TIMEOUT = int(ASK_TIMEOUT)
+# How long a request waits for approval, in seconds (0: refused at once), as of the broker's start. A
+# bad value doesn't keep the broker from starting: the default then, and each launch says so.
+ASK_TIMEOUT, ASK_TIMEOUT_ERROR = settings.Settings(PATHS).get_or_default("broker", "ask_timeout")
+if ASK_TIMEOUT_ERROR:
+    ASK_TIMEOUT_ERROR += f"; requests wait {ASK_TIMEOUT}s until you fix it and run apod broker restart"
 # An open apod broker ui that asks its terminal for desktop notifications says so each time it
 # polls /state (about once a second); for this long after its last poll it counts as open.
 TUI_FRESH = 5
@@ -148,8 +151,9 @@ class Provider:
         return []
 
 
-# roles.toml keys, core's targets, and the tables of an identity.toml that aren't an extension's
-RESERVED_NAMES = {"allow", "deny", "default_level", "description", "unscoped", "keys", *identities.OWN_TABLES}
+# roles.toml keys, core's targets, and the tables of an identity.toml or config.toml that aren't an extension's
+RESERVED_NAMES = {"allow", "deny", "default_level", "description", "unscoped", "keys", *identities.OWN_TABLES,
+                  *settings.TABLES}
 
 
 def provider(p):
@@ -1515,6 +1519,9 @@ def load_config(spec, warnings=None, prof=None):
     the launch."""
     prof = prof or read_identity(spec)
     glob = read_toml(GLOBAL_CONFIG)
+    unknown = settings.take_tables(glob, GLOBAL_CONFIG)  # apod's and the broker's own: no extension's
+    if warnings is not None:
+        warnings += unknown
     for k in [k for k, v in glob.items() if not isinstance(v, dict)]:
         glob.pop(k)
         if warnings is not None:
@@ -1563,7 +1570,7 @@ def register(r):
     if spec and "/" not in spec:
         raise BrokerError("--identity-file takes a path")
     prof = read_identity(spec or r.get("identity", ""))
-    warnings = list(prof["warnings"])
+    warnings = list(prof["warnings"]) + ([ASK_TIMEOUT_ERROR] if ASK_TIMEOUT_ERROR else [])
     cfg = load_config(None, warnings, prof)
     toml = identity_file(prof)
     r["identity_file"] = toml  # for the extensions' messages
@@ -2070,6 +2077,8 @@ def serve():
     admin = UnixServer(str(ADMIN), AdminHandler)
     os.chmod(ADMIN, 0o600)
     threading.Thread(target=watch_admin, args=(orphaned,), daemon=True).start()
+    if ASK_TIMEOUT_ERROR:
+        print(f"apod-broker: {ASK_TIMEOUT_ERROR}", file=sys.stderr, flush=True)
     print(f"apod-broker: up ({len(SESSIONS)} sessions; providers: {', '.join(PROVIDERS)})", file=sys.stderr, flush=True)
     admin.serve_forever()
 
@@ -2112,7 +2121,9 @@ def check_protocol(st):
                  "already running keep their sessions across a restart.")
 
 
-def ensure(script):
+def ensure(script, quiet=False):
+    """Start the broker if it isn't running. What's wrong with its settings goes to stderr, unless
+    quiet (a launch: register says it)."""
     try:
         st = client("/state", {}, timeout=5)
     except (OSError, BrokerError, ValueError):
@@ -2138,6 +2149,8 @@ def ensure(script):
         time.sleep(0.1)
         try:
             client("/state", {}, timeout=5)
+            if ASK_TIMEOUT_ERROR and not quiet:  # the new broker's too: it has this environment
+                print(f"apod broker: {ASK_TIMEOUT_ERROR}", file=sys.stderr)
             return
         except (OSError, BrokerError, ValueError):
             pass
@@ -2502,7 +2515,7 @@ def main(argv, script):
                     r["repos"].append([next(it), next(it)])
                 else:
                     r[k] = next(it)
-            ensure(script)
+            ensure(script, quiet=True)
             out = client("/register", r)
             for w in out.get("warnings", []):
                 print(f"apod broker: {w}", file=sys.stderr)

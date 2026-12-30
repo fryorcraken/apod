@@ -41,6 +41,7 @@ os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE / "broker"))
 import paths  # noqa: E402 (where apod's files are)
+import settings  # noqa: E402
 
 APOD = HERE / "apod"
 LAYOUT_VARS = ("APOD_CONFIG_DIR", "APOD_DATA_DIR", "APOD_STATE_DIR", "APOD_RUNTIME_DIR",
@@ -2215,6 +2216,42 @@ class KeyTtlTest(unittest.TestCase):
                 self.layout(f"[keys]\nttl = {bad}\n").key_ttl()
         with self.assertRaises(paths.PathError):
             self.layout(None, APOD_SSH_TTL="soon").key_ttl()
+
+
+class SettingsTest(unittest.TestCase):
+    """broker/settings.py: each setting from its environment variable, else config.toml, else its default."""
+    layout = KeyTtlTest.layout
+
+    def setting(self, table, key, toml=None, **env):
+        return settings.Settings(self.layout(toml, **env)).get(table, key)
+
+    def test_ask_timeout(self):
+        def ask(toml=None, **env):
+            return self.setting("broker", "ask_timeout", toml, **env)
+        for toml in (None, "", "[broker]\n", "broker = false\n", "[ssh]\nkey = 'k'\n"):
+            self.assertEqual(ask(toml), 90, toml)
+        for v, want in (("300", 300), ('"5m"', 300), ('"1h30m"', 5400), ('"45"', 45), ("0", 0), ('"0"', 0), ("2.5", 2.5)):
+            got = ask(f"[broker]\nask_timeout = {v}\n")
+            self.assertEqual((got, type(got)), (want, type(want)), v)
+        cfg = "[broker]\nask_timeout = 300\n"
+        for v, want in (("4", 4), ("2.5", 2.5), ("0", 0), ("-1", 0), ("10m", 600), ("", 300)):
+            self.assertEqual(ask(cfg, APOD_BROKER_ASK_TIMEOUT=v), want, v)
+        for v in ('"soon"', '""', "true", "-1", "[90]", "nan", "inf", "2147483648", "1" + "0" * 400, '"' + "9" * 5000 + 'm"'):
+            with self.assertRaisesRegex(paths.PathError, r"config\.toml: \[broker\] ask_timeout is ", msg=v):
+                ask(f"[broker]\nask_timeout = {v}\n")
+        for v in ("soon", "nan", "inf", "-inf"):
+            with self.assertRaisesRegex(paths.PathError, r"^\$APOD_BROKER_ASK_TIMEOUT is ", msg=v):
+                ask(cfg, APOD_BROKER_ASK_TIMEOUT=v)
+
+    def test_a_config_that_cant_be_read(self):
+        """Only a problem for what the environment doesn't say."""
+        lay = self.layout("[broker\n")
+        with self.assertRaisesRegex(paths.PathError, r"config\.toml: "):
+            settings.Settings(lay).get("broker", "ask_timeout")
+        self.assertEqual(self.setting("broker", "ask_timeout", "[broker\n", APOD_BROKER_ASK_TIMEOUT="7"), 7)
+        value, error = settings.Settings(lay).get_or_default("broker", "ask_timeout")
+        self.assertEqual(value, 90)
+        self.assertIn("config.toml: ", error)
 
 
 class WizardTest(Launcher, unittest.TestCase):
