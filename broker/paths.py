@@ -248,7 +248,7 @@ USAGE = ("usage: apod-broker paths [--json] [--identity NAME [--pid PID]]\n"
 
 
 def main(argv):
-    """apod-broker paths: where apod's files are. --json for apod; --check-name NAME says why NAME
+    """apod-broker paths: where apod's files are. --json for apod, with your settings (settings.py); --check-name NAME says why NAME
     can't be an identity's (exit 2); --ensure-runtime makes the runtime folder (exit 2 if it isn't
     private); --key-ttl prints how long keys stay in an agent (exit 2 if the setting is invalid):
     those of type KIND (--type), with the identity's own setting TTL, set at WHERE (an empty TTL:
@@ -293,12 +293,14 @@ def main(argv):
         print(f"apod: {e}", file=sys.stderr)
         return 2
     try:
-        out = layout().as_json(identity, pid)
+        lay = layout()
+        out = lay.as_json(identity, pid)
     except PathError as e:
         print(f"apod: {e}", file=sys.stderr)
         return 2
     if js:
-        print(json.dumps(out))
+        import settings  # here: it imports this module
+        print(json.dumps(dict(out, settings=settings.Settings(lay).as_json())))
         return 0
     for k in ("config", "data", "state", "runtime"):
         print(f"{k:<8} {out[k]}")

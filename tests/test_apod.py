@@ -154,6 +154,9 @@ class Launcher:
                        STUB_LOG=str(cls.log), STUB_SECRETS="gh-plain gh-other", NO_COLOR="1",
                        APOD_BROKER_ASK_TIMEOUT="3", PATH=f"{cls.bin}:{os.environ['PATH']}")
         cls.P = paths.Layout(cls.env)
+        for s in settings.SETTINGS.values():
+            if s.env != "APOD_BROKER_ASK_TIMEOUT":
+                cls.env.pop(s.env, None)
         for k in list(cls.env):
             if k in ("GH_REPO", "SSH_AUTH_SOCK", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HC_SCOPE", "HC_TERMINAL_ID", "APOD_IMAGE",
                      "OSC7577_TOKEN", "APOD_OSC7577") or k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_", "GIT_CONFIG")):
@@ -1277,6 +1280,23 @@ class VncTest(Launcher, unittest.TestCase):
         r, _ = self.vnc(pods=[a, d], expect=2)
         self.assertRegex(r.stderr, rf"\) {{11}}\(no name yet\)  {re.escape(str(self.m / 'ro1'))}")  # an empty session column
 
+    def test_the_viewer_in_config_toml(self):
+        """[vnc] viewer, under APOD_VNC_VIEWER."""
+        self.addCleanup(self.P.config_file.unlink)
+        ps = json.dumps([{"Labels": {"apod.broker": "b1", "apod.session": "s", "apod.project": str(self.proj)}}])
+
+        def run(toml, expect=0, **env):
+            self.P.config_file.write_text(toml)
+            (self.tmp / "viewer").unlink(missing_ok=True)
+            r = subprocess.run([APOD, "vnc"], env={**self.env, "STUB_PS": ps, **env}, cwd=self.tmp, timeout=20,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertEqual(r.returncode, expect, r.stderr)
+            return (self.tmp / "viewer").exists(), r.stderr
+        self.assertTrue(run('[vnc]\nviewer = "fake-viewer"\n')[0])
+        self.assertTrue(run(f'[vnc]\nviewer = "{self.bin}/fake-viewer"\n')[0])
+        self.assertTrue(run('[vnc]\nviewer = "false"\n', APOD_VNC_VIEWER="fake-viewer")[0])
+        self.assertIn(f"{self.P.config_file}: [vnc] viewer is 5", run("[vnc]\nviewer = 5\n", expect=2)[1])
+
     def test_several_in_a_folder(self):
         """Only the pods that match are listed, newest first, with their terminal or that their
         launcher is gone; on a terminal, a number picks one, and Enter the newest."""
@@ -1413,6 +1433,26 @@ class VncBridgeTest(Launcher, unittest.TestCase):
                                cwd=self.proj, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
             self.assertEqual(r.returncode, 2, r.stderr)
             self.assertIn(f"APOD_VNC_PORT takes a port from 1024 to 65535, not {bad}", r.stderr)
+
+    def test_the_port_in_config_toml(self):
+        """[vnc] port, under APOD_VNC_PORT, under --port N."""
+        self.addCleanup(self.P.config_file.unlink)
+        self.P.config_file.parent.mkdir(exist_ok=True)
+        a, b, c = (self.free_port() for _ in range(3))
+        self.P.config_file.write_text(f"[vnc]\nport = {a}\n")
+        self.assertEqual(self.bridge()[1], a)
+        self.addCleanup(self.env.pop, "APOD_VNC_PORT", None)
+        self.env["APOD_VNC_PORT"] = str(b)
+        self.assertEqual(self.bridge()[1], b)
+        self.assertEqual(self.bridge("--port", str(c))[1], c)
+        del self.env["APOD_VNC_PORT"]
+        self.P.config_file.write_text("[vnc]\nport = 80\n")
+        ps = json.dumps([{"Labels": {"apod.broker": "b1", "apod.session": "aaaa1111", "apod.project": str(self.proj)}}])
+        r = subprocess.run([APOD, "vnc", "--port"], env={**self.env, "STUB_PS": ps}, cwd=self.proj,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn(f"{self.P.config_file}: [vnc] port takes a port from 1024 to 65535, not 80", r.stderr)
+        self.assertEqual(self.bridge("--port", str(self.free_port()))[0].count("[vnc] port"), 0)  # not needed
 
     def test_without_a_viewer(self):
         out, _ = self.bridge()
@@ -2243,6 +2283,69 @@ class SettingsTest(unittest.TestCase):
             with self.assertRaisesRegex(paths.PathError, r"^\$APOD_BROKER_ASK_TIMEOUT is ", msg=v):
                 ask(cfg, APOD_BROKER_ASK_TIMEOUT=v)
 
+    # (table, key, default, [(in config.toml, value)], [(in the environment, value)], bad in config.toml,
+    # bad in the environment). A variable takes what it always has.
+    CASES = [
+        ("broker", "tui_notify", None, [('"osc9"', "osc9"), ('"None"', "none")], [("bell", "bell"), (" OSC99 ", "osc99")],
+         ['"loud"', '""', "true", "9"], ["loud"]),
+        ("terminal", "herdr", True, [("false", False), ("true", True)], [("0", False), ("1", True), ("no", True)],
+         ['"0"', "0", '""'], []),
+        ("terminal", "osc7577", True, [("false", False), ("true", True)], [("0", False), ("1", True)], ['"off"', "1"], []),
+        ("terminal", "pane_env", ["HERDR_PANE_ID", "HC_SCOPE"], [('["TMUX_PANE", "A_1"]', ["TMUX_PANE", "A_1"]), ("[]", [])],
+         [("TMUX_PANE", ["TMUX_PANE"]), (" A  B ", ["A", "B"])], ['"TMUX_PANE"', '["a-b"]', "[1]", '["A\\n"]'], ["a-b", "x[$(id)]"]),
+        ("vnc", "viewer", "vncviewer", [('"xtigervncviewer"', "xtigervncviewer"), ('"/opt/v"', "/opt/v"),
+                                        ('"~/bin/v"', os.path.expanduser("~/bin/v"))],
+         [("my viewer", "my viewer")], ['""', "1", '"bin/v"', '["v"]', '"a\\u0000b"'], []),
+        ("vnc", "port", 5901, [("5950", 5950), ("1024", 1024)], [("6000", 6000), ("06000", 6000)],
+         ["80", "65536", '"5950"', "true", "5950.5"], ["80", "65536", "x", "9" * 5000, "\uff15\uff19\uff15\uff10"]),
+        ("gdocs", "mcp", os.path.expanduser("~/src/fryorcraken/google-docs-mcp"),
+         [('"/opt/g"', "/opt/g"), ('"~/g"', os.path.expanduser("~/g"))], [("/x/g", "/x/g")], ['"g"', '""', "[]"], []),
+        ("gdocs", "scopes", "docs,sheets,slides,drive", [('["docs"]', "docs"), ('["docs", "drive"]', "docs,drive")],
+         [("docs,drive", "docs,drive")], ['"docs"', "[]", '["docs,drive"]', '["a b"]', '[""]'], []),
+        ("pod", "image", "apod", [('"localhost/mine:1"', "localhost/mine:1")], [("mine", "mine")],
+         ['""', '"a b"', "1", '"a\\u0007"'], []),
+    ]
+
+    def test_each_setting(self):
+        """Default, config.toml only, the environment over it, and a bad value, which is said with
+        where it is, and leaves the default."""
+        self.assertEqual({(t, k) for t, k, *_ in self.CASES} | {("broker", "ask_timeout")}, set(settings.SETTINGS))
+        for t, k, default, in_toml, in_env, bad_toml, bad_env in self.CASES:
+            var = settings.SETTINGS[t, k].env
+            with self.subTest(setting=f"[{t}] {k}"):
+                for toml in (None, "", f"[{t}]\n", '[ssh]\nkey = "k"\n', f'{t} = "x"\n'):
+                    self.assertEqual(self.setting(t, k, toml), default, toml)
+                for v, want in in_toml:
+                    self.assertEqual(self.setting(t, k, f"[{t}]\n{k} = {v}\n"), want, v)
+                    self.assertEqual(self.setting(t, k, f"[{t}]\n{k} = {v}\n", **{var: ""}), want, v)
+                for v, want in in_env:
+                    self.assertEqual(self.setting(t, k, None, **{var: v}), want, v)
+                    self.assertEqual(self.setting(t, k, f"[{t}]\n{k} = {in_toml[0][0]}\n", **{var: v}), want, v)
+                    self.assertEqual(self.setting(t, k, f"[{t}]\n{k} = {bad_toml[0]}\n", **{var: v}), want, v)
+                for v in bad_toml:
+                    st = settings.Settings(self.layout(f"[{t}]\n{k} = {v}\n"))
+                    value, error = st.get_or_default(t, k)
+                    self.assertEqual(value, default, v)
+                    self.assertIn(f"config.toml: [{t}] {k} ", error)
+                for v in bad_env:
+                    value, error = settings.Settings(self.layout(None, **{var: v})).get_or_default(t, k)
+                    self.assertEqual(value, default, v)
+                    self.assertIn(f"${var} ", error)
+
+    def test_as_json(self):
+        """What apod gets with its paths: text for each setting, what's wrong, and keys that aren't one."""
+        lay = self.layout('[terminal]\nherdr = false\npane_env = ["A", "B"]\n[vnc]\nport = 1\nprot = 5\n'
+                          '[pod]\nimage = "i"\nrw = ["~/x"]\n[pod.env]\nA = "b"\n[ssh]\nkey = "k"\n')
+        r = subprocess.run([sys.executable, str(HERE / "apod-broker"), "paths", "--json"], env=lay.env,
+                           capture_output=True, text=True, check=True)
+        s = json.loads(r.stdout)["settings"]
+        self.assertEqual({k: v for k, v in s["values"].items() if k.split(".")[0] in ("terminal", "vnc", "pod")},
+                         {"terminal.herdr": "", "terminal.osc7577": "1", "terminal.pane_env": "A B",
+                          "vnc.viewer": "vncviewer", "vnc.port": "5901", "pod.image": "i"})
+        self.assertEqual(s["errors"], {"vnc.port": f"{lay.config_file}: [vnc] port takes a port from 1024 to 65535, not 1"})
+        self.assertEqual([w.removeprefix(f"{lay.config_file}: ").split(" is ignored")[0] for w in s["warnings"]],
+                         ["[vnc] prot", "[pod] rw", "[pod] env"])
+
     def test_a_config_that_cant_be_read(self):
         """Only a problem for what the environment doesn't say."""
         lay = self.layout("[broker\n")
@@ -2252,6 +2355,175 @@ class SettingsTest(unittest.TestCase):
         value, error = settings.Settings(lay).get_or_default("broker", "ask_timeout")
         self.assertEqual(value, 90)
         self.assertIn("config.toml: ", error)
+
+
+class SettingsLaunchTest(Launcher, unittest.TestCase):
+    """apod with your settings in config.toml: launches with the broker and without, apod resume,
+    apod vnc and google-docs-mcp."""
+
+    @classmethod
+    def make_identities(cls):
+        cls.toml_identity("nob", "broker = false\n")
+        cls.toml_identity("img", 'broker = false\n[pod]\nimage = "own"\n')
+        cls.toml_identity("bot", '[gh]\nuser = "agentbot"\n[git]\nname = "Bot"\nemail = "bot@example.org"\n')
+        f = cls.P.preset_file("pre")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text('[pod]\nimage = "preset"\n')
+
+    def config(self, toml):
+        self.P.config_file.write_text(toml)
+        self.addCleanup(self.P.config_file.unlink, missing_ok=True)
+
+    def image(self, *args, **kw):
+        argv, err = self.launch(*args, **kw)
+        return argv[argv.index("bash") - 1], err
+
+    def test_image(self):
+        """-i, a preset's, the identity's, APOD_IMAGE, config.toml's [pod] image, apod: in that order."""
+        env = {"APOD_IMAGE": "fromenv"}
+        for toml in (None, "", "[ssh]\n"):
+            if toml is not None:
+                self.config(toml)
+            for identity in ("nob", "bot"):
+                self.assertEqual(self.image(identity)[0], "apod")
+                self.assertEqual(self.image(identity, extra_env=env)[0], "fromenv")
+        self.config('[pod]\nimage = "mine"\n')
+        for args, extra, want in ((("nob",), {}, "mine"), (("bot",), {}, "mine"), (("bot", "--no-broker"), {}, "mine"),
+                                  (("nob",), env, "fromenv"), (("img",), env, "own"),
+                                  (("img", "-p", "pre"), env, "preset"), (("img", "-p", "pre", "-i", "cli"), env, "cli")):
+            with self.subTest(args=args, extra=extra):
+                self.assertEqual(self.image(*args, extra_env=extra)[0], want)
+        # A bad one stops the launches that need it.
+        self.config('[pod]\nimage = "a b"\n')
+        for args in (("nob",), ("bot",), ("bot", "--no-broker")):
+            argv, err = self.launch(*args, expect=2)
+            self.assertEqual(argv, [])
+            self.assertIn(f"apod: {self.P.config_file}: [pod] image is 'a b'", err)
+        self.assertEqual(self.image("img")[0], "own")
+        self.assertEqual(self.image("nob", "-i", "cli")[0], "cli")
+        self.assertEqual(self.image("nob", extra_env=env)[0], "fromenv")
+
+    def test_only_an_image_in_pod(self):
+        """config.toml's [pod] gives a pod no mount and no variable; said once, with the broker or without."""
+        self.config(f'[pod]\nimage = "mine"\nrw = ["{self.m}/rw1"]\n[pod.env]\nLEAK = "x"\n')
+        for args in (("nob",), ("bot",), ("bot", "--no-broker")):
+            with self.subTest(args=args):
+                argv, err = self.launch(*args)
+                self.assertNotIn("rw1", "\n".join(argv))
+                self.assertNotIn("LEAK", "\n".join(argv))
+                for k in ("rw", "env"):
+                    self.assertEqual(err.count(f"{self.P.config_file}: [pod] {k} is ignored"), 1, err)
+
+    def test_an_identity_that_sets_one(self):
+        """Ignored there, and said, with the broker or without."""
+        f = self.toml_identity("own", '[terminal]\npane_env = ["OWN"]\n[vnc]\nport = 6000\n[gh]\nuser = "agentbot"\n')
+        for args in (("own",), ("own", "--no-broker")):
+            _, err = self.launch(*args, extra_env={"OWN": "1"})
+            for t in ("terminal", "vnc"):
+                self.assertEqual(err.count(f"{f}: [{t}] is ignored there"), 1, err)
+            self.assertIsNone(self.pane())
+
+    def pane(self):
+        return json.loads(self.P.history.read_text().splitlines()[-1])["pane"]
+
+    def test_pane_env(self):
+        env = {"HERDR_PANE_ID": "p1", "TAB": "t1", "OTHER": "o1"}
+        for toml, extra, want in (("", {}, "HERDR_PANE_ID:p1"), ('[terminal]\npane_env = ["NOT_SET", "TAB"]\n', {}, "TAB:t1"),
+                                  ('[terminal]\npane_env = ["TAB"]\n', {"APOD_PANE_ENV": "OTHER TAB"}, "OTHER:o1"),
+                                  ("[terminal]\npane_env = []\n", {}, None)):
+            with self.subTest(toml=toml, extra=extra):
+                self.config(toml)
+                _, err = self.launch("nob", extra_env=dict(env, **extra))
+                self.assertEqual(self.pane(), want)
+                self.assertNotIn("pane_env", err)
+        self.config('[terminal]\npane_env = ["a-b"]\n')
+        _, err = self.launch("nob", extra_env=env)
+        self.assertEqual(self.pane(), "HERDR_PANE_ID:p1")
+        self.assertIn(f"{self.P.config_file}: [terminal] pane_env is ['a-b']", err)
+        # apod resume looks at the same variables.
+        self.config('[terminal]\npane_env = ["TAB"]\n')
+        self.launch("nob", extra_env=env)
+        t = Path(self.P.identity("nob")["home"]) / ".claude/projects/-proj/00000000-0000-4000-8000-000000000001.jsonl"
+        t.parent.mkdir(parents=True, exist_ok=True)
+        t.write_text(json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n")
+        r = subprocess.run([APOD, "resume", str(self.proj)], env=dict(self.env, **env), cwd=self.tmp, text=True,
+                           stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("this tab (TAB:t1) launched it", r.stderr)
+
+    def test_herdr(self):
+        snap = self.tmp / "sessions.snap"
+        env = {"HERDR_PANE_ID": "w1:p2", "HERDR_SOCKET_PATH": "/run/herdr.sock", "STUB_SESSIONS": str(self.P.sessions_state)}
+
+        def shown(toml, **extra):
+            self.config(toml)
+            snap.unlink(missing_ok=True)
+            _, err = self.launch("bot", extra_env=dict(env, **extra))
+            return "_herdr" in json.loads(snap.read_text())["cfg"], err
+        self.assertTrue(shown("")[0])
+        self.assertFalse(shown("[terminal]\nherdr = false\n")[0])
+        self.assertTrue(shown("[terminal]\nherdr = false\n", APOD_HERDR="1")[0])
+        self.assertFalse(shown("[terminal]\nherdr = true\n", APOD_HERDR="0")[0])
+        on, err = shown('[terminal]\nherdr = "no"\n')
+        self.assertTrue(on)
+        self.assertIn(f"{self.P.config_file}: [terminal] herdr is 'no'", err)
+
+    def test_osc7577(self):
+        def reports(toml, **extra):
+            self.config(toml)
+            return ProgramResumeTest.run_in_terminal(self, "nob", token=ProgramResumeTest.TOKEN, extra_env=extra)
+        self.assertEqual(len(reports("")[0]), 2)
+        self.assertEqual(reports("[terminal]\nosc7577 = false\n")[0], [])
+        self.assertEqual(len(reports("[terminal]\nosc7577 = false\n", APOD_OSC7577="1")[0]), 2)
+        got, err = reports("[terminal]\nosc7577 = 0\n")
+        self.assertEqual(len(got), 2)
+        self.assertIn(f"{self.P.config_file}: [terminal] osc7577 is 0", err)
+
+    def test_a_config_that_cant_be_read(self):
+        """Said once, where a setting is needed; not in the way otherwise."""
+        self.config("[pod\n")
+        _, err = self.launch("nob", expect=2)
+        self.assertIn(f"apod: {self.P.config_file}: ", err)
+        self.assertNotIn("Traceback", err)
+        image, err = self.image("img")
+        self.assertEqual(image, "own")
+        self.assertEqual(err.count(str(self.P.config_file)), 1, err)
+
+    def test_gdocs(self):
+        gd = Path(tempfile.mkdtemp(prefix="apod-gdocs-"))  # outside tmp/, which may be in the checkout
+        self.addCleanup(shutil.rmtree, gd, ignore_errors=True)
+        for d in ("a", "b"):
+            (gd / d / "dist").mkdir(parents=True)
+            (gd / d / "dist/index.js").write_text("")
+        tok = Path(self.P.identity("nob")["home"]) / ".config/google-docs-mcp"
+        tok.mkdir(parents=True, exist_ok=True)
+        (tok / "token.json").write_text("{}")
+        (self.bin / "node").write_text('#!/bin/sh\necho "$GOOGLE_MCP_SCOPES $*"\n')
+        (self.bin / "node").chmod(0o755)
+        self.addCleanup((self.bin / "node").unlink)
+
+        def auth(expect=0, **extra):
+            r = subprocess.run([APOD, "google-auth", "nob"], env=dict(self.env, **extra), capture_output=True, text=True)
+            self.assertEqual(r.returncode, expect, r.stderr)
+            return r.stdout.strip() if expect == 0 else r.stderr
+
+        def used(**extra):
+            argv, _ = self.launch("nob", "-c", "google-docs-mcp", extra_env=extra)
+            c = json.loads(next(a for a in argv if a.startswith('{"mcpServers"')))["mcpServers"]["google-docs-mcp"]
+            self.assertTrue(any(a.startswith(c["args"][0].removesuffix("/dist/index.js") + ":") for a in argv), argv)
+            return f"{c['env']['GOOGLE_MCP_SCOPES']} {c['args'][0]}"
+        self.assertEqual(auth(), f"docs,sheets,slides,drive {self.home}/src/fryorcraken/google-docs-mcp/dist/index.js auth")
+        self.config(f'[gdocs]\nmcp = "{gd}/a"\nscopes = ["docs", "drive"]\n')
+        self.assertEqual(used(), f"docs,drive {gd}/a/dist/index.js")
+        self.assertEqual(auth(), f"docs,drive {gd}/a/dist/index.js auth")
+        env = {"APOD_GDOCS_MCP": f"{gd}/b", "APOD_GDOCS_SCOPES": "sheets"}
+        self.assertEqual(used(**env), f"sheets {gd}/b/dist/index.js")
+        self.assertEqual(auth(**env), f"sheets {gd}/b/dist/index.js auth")
+        self.config(f'[gdocs]\nmcp = "{gd}/a"\nscopes = "docs"\n')
+        want = f"apod: {self.P.config_file}: [gdocs] scopes is 'docs'"
+        self.assertIn(want, auth(expect=2))
+        self.assertIn(want, self.launch("nob", "-c", "google-docs-mcp", expect=2)[1])
+        self.launch("nob")  # not a problem for a launch without it
 
 
 class WizardTest(Launcher, unittest.TestCase):

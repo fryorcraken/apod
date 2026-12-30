@@ -124,14 +124,13 @@ declare -A connector_servers=(
 # the checkout's credentials.json in the pod), else the checkout's; Google login per identity
 # (apod google-auth <identity>), limited to these scopes for both sign-in and use.
 local_mcps=(google-docs-mcp)
-gdocs_mcp=${APOD_GDOCS_MCP:-$HOME/src/fryorcraken/google-docs-mcp}
-gdocs_scopes=${APOD_GDOCS_SCOPES:-docs,sheets,slides,drive}
+# Where the checkout is, and the scopes: [gdocs] mcp and scopes (load_settings).
 # Identity of the terminal tab, recorded with each launch so apod resume can go straight to the
-# session a tab started: the first set variable among $APOD_PANE_ENV (default: herdr's pane id,
-# then HC_SCOPE), as "NAME:value". Empty when none is set; resume then always lists.
+# session a tab started: the first set variable among [terminal] pane_env (default: herdr's pane id,
+# then HC_SCOPE; load_settings first), as "NAME:value". Empty when none is set; resume then always lists.
 pane_id() {
   local v
-  for v in ${APOD_PANE_ENV:-HERDR_PANE_ID HC_SCOPE}; do
+  for v in ${setting[terminal.pane_env]}; do
     if [ -n "${!v:-}" ]; then echo "$v:${!v}"; return; fi
   done
 }
@@ -152,6 +151,35 @@ load_paths() {
   paths=$(python3 "$apoddir/apod-broker" paths --json "$@") || exit 2
 }
 P() { jq -r "$@" <<< "$paths"; }
+# Your settings (broker/settings.py: each from its environment variable, else config.toml, else its
+# default), which come with $paths: load_settings, after load_paths, puts them in setting, as text
+# (true is 1, false is empty). One given a value it can't have is there with its default, and what's
+# wrong is in setting_err: need_setting KEY stops a command that uses it, warn_setting KEY... only
+# says it. settings_warnings: what else is wrong in config.toml's tables (a key that isn't one).
+declare -A setting=() setting_err=()
+settings_warnings=()
+load_settings() {
+  local what k v
+  while IFS= read -r -d '' what && IFS= read -r -d '' k && IFS= read -r -d '' v; do
+    case $what in
+      value) setting[$k]=$v ;;
+      error) setting_err[$k]=$v ;;
+      warning) settings_warnings+=("$v") ;;
+    esac
+  done < <(P -j '.settings | (.values | to_entries[] | "value\u0000\(.key)\u0000\(.value)\u0000"),
+    (.errors | to_entries[] | "error\u0000\(.key)\u0000\(.value)\u0000"), (.warnings[] | "warning\u0000\u0000\(.)\u0000")')
+}
+need_setting() { [ -z "${setting_err[$1]:-}" ] || { echo "apod: ${setting_err[$1]}" >&2; exit 2; }; }
+warn_setting() {
+  local k e said=$'\n'
+  for k in "$@"; do
+    e=${setting_err[$k]:-}
+    # (Once for a config.toml that can't be read, which is wrong for each.)
+    [ -z "$e" ] || [[ $said == *$'\n'"$e"$'\n'* ]] || echo "apod: $e; using the default for now" >&2
+    said+=$e$'\n'
+  done
+}
+warn_settings_tables() { local w; for w in "${settings_warnings[@]}"; do echo "apod: $w" >&2; done; }
 # For shell completion.
 if [ "${1:-}" = --list-roles ]; then python3 "$apoddir/apod-broker" roles --plain 2>/dev/null | cut -f1; exit 0; fi
 if [ "${1:-}" = --list-scopes ]; then python3 "$apoddir/apod-broker" scopes --plain 2>/dev/null; exit 0; fi
@@ -202,8 +230,9 @@ case ${1:-} in
     exit ;;
   google-auth)
     [ $# -ge 2 ] || { echo "usage: apod google-auth <identity>" >&2; exit 2; }
-    load_paths --identity "$2"
+    load_paths --identity "$2"; load_settings
     [ "$(P .identity.exists)" = true ] || { echo "apod: no identity $2" >&2; exit 2; }
+    warn_settings_tables; need_setting gdocs.mcp; need_setting gdocs.scopes
     phome=$(P .identity.home); gcred=$(P .identity.google_credentials)
     mkdir -p "$phome/.config"
     client=()
@@ -211,10 +240,10 @@ case ${1:-} in
       client=(GOOGLE_CLIENT_ID="$(jq -r '(.installed // .web).client_id' "$gcred")"
               GOOGLE_CLIENT_SECRET="$(jq -r '(.installed // .web).client_secret' "$gcred")")
     fi
-    echo "apod: Google sign-in for identity $2 (scopes: $gdocs_scopes), saved under $phome/.config/google-docs-mcp/" >&2
+    echo "apod: Google sign-in for identity $2 (scopes: ${setting[gdocs.scopes]}), saved under $phome/.config/google-docs-mcp/" >&2
     exec env -u GOOGLE_CLIENT_ID -u GOOGLE_CLIENT_SECRET -u GOOGLE_MCP_PROFILE "${client[@]}" \
-      XDG_CONFIG_HOME="$phome/.config" GOOGLE_MCP_SCOPES="$gdocs_scopes" \
-      node "$gdocs_mcp/dist/index.js" auth ;;
+      XDG_CONFIG_HOME="$phome/.config" GOOGLE_MCP_SCOPES="${setting[gdocs.scopes]}" \
+      node "${setting[gdocs.mcp]}/dist/index.js" auth ;;
   token)
     [ $# -ge 2 ] || { echo "usage: apod token <identity> [--rm]" >&2; exit 2; }
     if [ "${3:-}" = --rm ]; then
@@ -250,10 +279,11 @@ case ${1:-} in
     # in this folder, or the only one with a display. Several: those are listed, newest first, to
     # pick from (on a terminal; Enter takes the newest). Fields apart by \x1f, not tabs: read
     # collapses a run of whitespace IFS, and a pod may have no session (-a bash).
-    # --port [N], or no viewer to run: a bridge from 127.0.0.1:N (default $APOD_VNC_PORT, else
-    # 5901, or the next free one) to that socket, for viewers that take host:port, with its URL.
-    load_paths; ddir=$(P .runtime)/display; want='' port='' bridge=''
-    viewer=${APOD_VNC_VIEWER:-vncviewer}
+    # --port [N], or no viewer to run: a bridge from 127.0.0.1:N (default [vnc] port, 5901, or the
+    # next free one) to that socket, for viewers that take host:port, with its URL.
+    load_paths; load_settings; ddir=$(P .runtime)/display; want='' port='' bridge=''
+    viewer=${setting[vnc.viewer]}
+    warn_settings_tables
     shift
     while [ $# -gt 0 ]; do
       case $1 in
@@ -267,9 +297,8 @@ case ${1:-} in
     if [ -n "$port" ] && { ! [[ $port =~ ^[0-9]+$ ]] || [ "$port" -lt 1024 ] || [ "$port" -gt 65535 ]; }; then
       echo "apod: vnc: --port takes a port from 1024 to 65535, not $port" >&2; exit 2
     fi
-    if [ -z "$port" ] && [ -n "${APOD_VNC_PORT:-}" ] && { ! [[ $APOD_VNC_PORT =~ ^[0-9]+$ ]] || [ "$APOD_VNC_PORT" -lt 1024 ] || [ "$APOD_VNC_PORT" -gt 65535 ]; }; then
-      echo "apod: vnc: APOD_VNC_PORT takes a port from 1024 to 65535, not $APOD_VNC_PORT" >&2; exit 2
-    fi
+    [ -n "$port" ] || need_setting vnc.port
+    [ -n "$bridge" ] || need_setting vnc.viewer
     rows=() hits=()
     while IFS=$'\x1f' read -r b s p n up id wl; do
       [ -n "$b" ] && [ -S "$ddir/$b.sock" ] && rows+=("$b"$'\x1f'"$s"$'\x1f'"$p"$'\x1f'"$n"$'\x1f'"$up"$'\x1f'"$id"$'\x1f'"$wl")
@@ -326,10 +355,10 @@ case ${1:-} in
     sock=$ddir/$b.sock
     if [ -z "$bridge" ]; then
       command -v "$viewer" >/dev/null && exec "$viewer" "$sock"
-      echo "apod: vnc: no $viewer here: install TigerVNC's (dnf install tigervnc; apt install tigervnc-viewer), or set APOD_VNC_VIEWER to a viewer that takes a unix socket's path. Meanwhile, a bridge for a viewer that takes host:port (GNOME Connections, Remmina...):" >&2
+      echo "apod: vnc: no $viewer here: install TigerVNC's (dnf install tigervnc; apt install tigervnc-viewer), or name in config.toml ([vnc] viewer, or APOD_VNC_VIEWER) a viewer that takes a unix socket's path. Meanwhile, a bridge for a viewer that takes host:port (GNOME Connections, Remmina...):" >&2
     fi
     need_python
-    exec python3 "$apoddir/broker/vncbridge.py" "$sock" "${port:-${APOD_VNC_PORT:-5901}}" "$([ -n "$port" ] && echo exact || echo next)" ;;
+    exec python3 "$apoddir/broker/vncbridge.py" "$sock" "${port:-${setting[vnc.port]}}" "$([ -n "$port" ] && echo exact || echo next)" ;;
   presets)
     # Each preset (presets/NAME.toml in the config folder): what it sets, and its description.
     need_python
@@ -524,9 +553,9 @@ case ${1:-} in
       fi
       ropts+=("${more[@]}")
     }
-    here_pane=$(pane_id)
     dir=$(realpath "${dir:-$PWD}")
-    load_paths; hist=$(P .history)
+    load_paths; load_settings; hist=$(P .history)
+    here_pane=$(pane_id)  # (a [terminal] pane_env that can't be: the launch it becomes says so)
     [ -f "$hist" ] || { echo "apod: no launches recorded yet" >&2; exit 2; }
     # Sessions marked done (apod resume --done), one "<time> <session id>" per line: not offered
     # unless launched again since.
@@ -872,7 +901,7 @@ case ${1:-} in
     section "Image"
     image=
     while :; do
-      ask image "Image (empty: \$APOD_IMAGE, else apod):"
+      ask image "Image (empty: your default, [pod] image in config.toml, else apod):"
       [[ $image != *[[:space:]]* ]] && break
       warn "No spaces."
     done
@@ -994,6 +1023,7 @@ proj=$(realpath "${proj:-$PWD}")
 
 # Where the identity is (a name apod can't take is refused there), its home, its work log...
 load_paths --identity "$identity" --pid $$
+load_settings
 phome=$(P .identity.home)
 if [ "$(P .identity.exists)" != true ]; then
   known=$(P '.all_identities | keys | join(" ")')
@@ -1009,10 +1039,11 @@ for e in "${presets[@]}"; do ldargs+=(--preset "$e"); done
 pjson=$(python3 "$apoddir/apod-broker" identity "${ldargs[@]}") || exit 2
 pget() { jq -r "$@" <<< "$pjson"; }
 plist() { jq -j "$1" <<< "$pjson"; }
-# Image: -i, else the preset's that sets one (two that differ: the last listed wins, with a warning), else the identity's [pod] image, else $APOD_IMAGE,
-# else apod. The loader has applied the presets: .pod is the identity's with theirs over it.
+# Image: -i, else the preset's that sets one (two that differ: the last listed wins, with a warning), else the identity's [pod] image, else your
+# default ($APOD_IMAGE, else config.toml's [pod] image, else apod). The loader has applied the presets: .pod is the identity's with theirs over it.
 [ -n "$image" ] || image=$(pget '.pod.image // empty')
-image=${image:-${APOD_IMAGE:-apod}}
+[ -n "$image" ] || { need_setting pod.image; image=${setting[pod.image]}; }
+warn_setting terminal.herdr terminal.osc7577 terminal.pane_env
 # Network: podman's default (pasta) unless [pod] network says otherwise, e.g. "host" to share the
 # host's network (Tailscale routes and DNS included, but also host localhost services).
 network=$(pget '.pod.network // empty')
@@ -1041,8 +1072,9 @@ else
   if [ -n "$role" ] || [ ${#scopes[@]} -gt 0 ] || [ ${#pscopes[@]} -gt 0 ] || [ -n "$ghuser" ] || [ "$(pget .broker)" = true ]; then usebroker=1; fi
 fi
 # What the loader says (old identity files, an identity.toml beside them). With the broker, its
-# session says it with its own warnings; here without.
+# session says it with its own warnings; here without. The same for config.toml's tables.
 if [ -z "$usebroker" ]; then
+  warn_settings_tables
   while IFS= read -r w; do echo "apod: $w" >&2; done < <(pget '.warnings[]')
 fi
 ghsecret=()
@@ -1149,7 +1181,7 @@ fi
 # the work log folder, at each session start (new: started or /clear; saved: resumed or compacted)
 # and each prompt (saved), and apod reads it (resume_watch).
 resume_on=
-if [ -n "$osc7577_token" ] && [ "${APOD_OSC7577:-1}" != 0 ] && [ "$agent" = claude ]; then
+if [ -n "$osc7577_token" ] && [ -n "${setting[terminal.osc7577]}" ] && [ "$agent" = claude ]; then
   resume_on=1
   read -r -d '' sessionhook <<'EOF' || true
 i=$(cat); case $i in *'"agent_id"'*) exit 0 ;; esac
@@ -1171,13 +1203,15 @@ case $agent in
   *) [ ${#connectors[@]} -eq 0 ] || echo "apod: -c only applies to claude; ignored for $agent" >&2; clocal=() ;;
 esac
 if [[ " ${clocal[*]} " == *" google-docs-mcp "* ]]; then
+  need_setting gdocs.mcp; need_setting gdocs.scopes
+  gdocs_mcp=${setting[gdocs.mcp]}
   [ -f "$gdocs_mcp/dist/index.js" ] || { echo "apod: google-docs-mcp isn't built: $gdocs_mcp/dist/index.js is missing" >&2; exit 2; }
   [ -f "$phome/.config/google-docs-mcp/token.json" ] || {
     echo "apod: identity $identity isn't signed in to Google. Run: apod google-auth $identity" >&2; exit 2; }
   climounts+=("ro $gdocs_mcp")
   gcred=$(P .identity.google_credentials)
   [ -f "$gcred" ] && filemounts+=(-v "$gcred:$gdocs_mcp/credentials.json:ro,z")
-  cmd+=(--mcp-config "$(jq -cn --arg js "$gdocs_mcp/dist/index.js" --arg scopes "$gdocs_scopes" \
+  cmd+=(--mcp-config "$(jq -cn --arg js "$gdocs_mcp/dist/index.js" --arg scopes "${setting[gdocs.scopes]}" \
     '{mcpServers: {"google-docs-mcp": {command: "node", args: [$js],
       env: {GOOGLE_MCP_SCOPES: $scopes, MCP_LAZY_TOOLS: "1"}}}}')")
 fi
@@ -1407,7 +1441,7 @@ if [ -n "$usebroker" ]; then
   [ -z "$network" ] || regargs+=(--network "$network")
   # In a herdr pane: the broker shows the pane as blocked while a request waits for approval.
   # Only for the agents herdr knows (the others, such as bash, have no state to report).
-  if [ "${APOD_HERDR:-1}" != 0 ] && [ -n "${HERDR_PANE_ID:-}" ] && [ -n "${HERDR_SOCKET_PATH:-}" ] &&
+  if [ -n "${setting[terminal.herdr]}" ] && [ -n "${HERDR_PANE_ID:-}" ] && [ -n "${HERDR_SOCKET_PATH:-}" ] &&
      { [ "$agent" = claude ] || [ "$agent" = opencode ]; }; then
     regargs+=(--herdr-pane "$HERDR_PANE_ID" --herdr-socket "$HERDR_SOCKET_PATH" --herdr-agent "$agent")
   fi
@@ -1415,7 +1449,7 @@ if [ -n "$usebroker" ]; then
   # blocked while a request waits, so it needs the terminal's device. Only for claude, which writes
   # its own status, so the app shows it as before once the request is decided. Not in a multiplexer
   # run inside one (HC_TERMINAL_ID is still set there), which keeps the sequence to itself.
-  if [ "${APOD_HERDR:-1}" != 0 ] && [ -n "${HC_TERMINAL_ID:-}" ] && [ "$agent" = claude ] &&
+  if [ -n "${setting[terminal.herdr]}" ] && [ -n "${HC_TERMINAL_ID:-}" ] && [ "$agent" = claude ] &&
      [ -z "${TMUX:-}${STY:-}${ZELLIJ:-}${HERDR_PANE_ID:-}" ] && ttydev=$(tty 2>/dev/null); then
     regargs+=(--status-tty "$ttydev" --status-agent "$agent")
   fi

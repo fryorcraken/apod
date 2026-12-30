@@ -1042,6 +1042,31 @@ class BrokerTest(unittest.TestCase):
             with self.subTest(env=env), mock.patch.dict(os.environ, env, clear=True):
                 self.assertEqual(tui.shows_status(), want)
 
+    def test_tui_settings_in_config_toml(self):
+        """[broker] tui_notify and [terminal] herdr, under their variables."""
+        from unittest import mock
+        tui = self.tui()
+        self.addCleanup(self.P.config_file.unlink)
+        app = {"TERM_PROGRAM": "ghostty", "TERM": "xterm-256color", "HC_TERMINAL_ID": "t8w"}
+        with mock.patch.object(tui, "PATHS", self.P):
+            for toml, env, want in (('[broker]\ntui_notify = "osc777"\n', {}, "osc777"), ("[broker]\n", {}, "bell"),
+                                    ('[broker]\ntui_notify = "osc777"\n', {"APOD_BROKER_NOTIFY": "osc9"}, "osc9"),
+                                    ("", {"TERM_PROGRAM": "ghostty"}, "osc9"),
+                                    # A bad one: the bell, whatever the terminal.
+                                    ('[broker]\ntui_notify = "loud"\n', {"TERM_PROGRAM": "ghostty"}, "bell"),
+                                    ("", {"TERM_PROGRAM": "ghostty", "APOD_BROKER_NOTIFY": "loud"}, "bell")):
+                self.P.config_file.write_text(toml)
+                with self.subTest(toml=toml, env=env), mock.patch.dict(os.environ, env, clear=True):
+                    self.assertEqual(tui.notify_style(), want)
+                    self.assertEqual("loud" in toml + str(env), bool(tui.setting("broker", "tui_notify")[1]))
+            for toml, env, want in (("", {}, True), ("[terminal]\nherdr = false\n", {}, False),
+                                    ("[terminal]\nherdr = false\n", {"APOD_HERDR": "1"}, True),
+                                    ("[terminal]\nherdr = true\n", {"APOD_HERDR": "0"}, False),
+                                    ('[terminal]\nherdr = "no"\n', {}, True)):
+                self.P.config_file.write_text(toml)
+                with self.subTest(toml=toml, env=env), mock.patch.dict(os.environ, dict(app, **env), clear=True):
+                    self.assertEqual(tui.shows_status(), want)
+
     def test_tui_marks_and_moves_on(self):
         """Marked requests show a * and their count in the footer's buttons; once the selected one
         is decided, the selection goes on to the next one waiting, else back up the list. One not

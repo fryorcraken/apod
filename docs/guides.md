@@ -135,8 +135,9 @@ key = "~/.ssh/id_apod_broker"
 key = "~/.ssh/id_apod_broker_sign"
 ```
 
-It also holds settings of yours that no identity has, such as how long a request waits for you
-(`[broker] ask_timeout`, below): [the reference](reference.md#your-settings-configtoml) lists them,
+It also holds settings of yours that are about you and your machine, not an identity, in tables that
+no extension has: `[broker]`, `[terminal]`, `[vnc]`, `[gdocs]`, and `image` in `[pod]`. For example, how
+long a request waits for you (`[broker] ask_timeout`, below), or your default image: [the reference](reference.md#your-settings-configtoml) lists them,
 each with the environment variable that overrides it.
 
 **Keys** (ssh, signing, and Radicle's) live in the broker's own ssh-agent, never in the pod. At
@@ -830,13 +831,13 @@ first, and asks which: a number, or Enter for the newest. Each shows its session
 it has been up and the terminal it was launched from, or `launcher gone` when the apod that started
 it no longer runs: a pod that may be left over, with the `podman stop` that ends it.
 
-It runs `vncviewer` on the broker's socket for that pod; `APOD_VNC_VIEWER` names another viewer,
-one that takes a unix socket's path. You can open and close the viewer as often as you like: the
+It runs `vncviewer` on the broker's socket for that pod; `viewer` in `config.toml`'s `[vnc]`
+(`APOD_VNC_VIEWER` over it) names another, one that takes a unix socket's path. You can open and close the viewer as often as you like: the
 display, and what's on it, stays as long as the pod.
 
 **A viewer that takes `host:port`** (GNOME Connections, Remmina): `apod vnc --port` (or `--port
 N`), or `apod vnc` when there's no `vncviewer`, starts a bridge instead. It listens on
-`127.0.0.1:5901` (`APOD_VNC_PORT` for another; without `--port N`, the next free one when that's
+`127.0.0.1:5901` (`port` in `[vnc]`, or `APOD_VNC_PORT`, for another; without `--port N`, the next free one when that's
 taken), prints the URL to open, `vnc://127.0.0.1:5901`, and relays to the broker's socket until
 Ctrl-C:
 
@@ -1174,20 +1175,20 @@ BASH_DEFAULT_TIMEOUT_MS = "330000"   # 5m30s: a little more than the wait
   bell and asks the terminal for a desktop notification: `OSC 9` for Ghostty, iTerm2 and WezTerm,
   `OSC 99` for kitty, `OSC 777` for foot, rxvt and VTE terminals, else just the bell. Inside a multiplexer (herdr, tmux, screen, zellij)
   it rings only the bell: they pass the bell on, but keep notification sequences to themselves
-  (herdr reads `OSC 9` as a progress report). `APOD_BROKER_NOTIFY` (`osc9`, `osc99`, `osc777`,
-  `bell`, `none`) overrides the guess. Clicking the notification takes you to the TUI's tab or
+  (herdr reads `OSC 9` as a progress report). `tui_notify` in `config.toml`'s `[broker]` (`osc9`, `osc99`, `osc777`,
+  `bell`, `none`; `APOD_BROKER_NOTIFY` over it) overrides the guess. Clicking the notification takes you to the TUI's tab or
   split, in terminals that do that (Ghostty does).
 - The broker calls `notify-send` itself when it's installed, except while a TUI that sends
   desktop notifications is open (`osc9`, `osc99` or `osc777`; not `bell` or `none`): then you get
   the TUI's notification only. A click on the broker's own notification doesn't take you anywhere.
   If no notification shows while the TUI is open, the terminal ignored the sequence it guessed:
-  set `APOD_BROKER_NOTIFY`.
+  set `[broker] tui_notify`.
 - In a Herdr app terminal (`HC_TERMINAL_ID` set), the TUI also shows that terminal as "needs
   you" (its OSC 7501 status, `app=apod-broker`) while any request waits, with the newest as the
   message, and with no status otherwise (not idle, which the app would take for done); the
   app's alert takes you to the TUI. While it's open, the broker doesn't mark the agent's
-  terminal (see [History, resume and herdr](#history-resume-and-herdr)). `APOD_HERDR=0` turns it
-  off.
+  terminal (see [History, resume and herdr](#history-resume-and-herdr)). `herdr = false` in `config.toml`'s
+  `[terminal]` turns it off (`APOD_HERDR=0` for one run).
 
 Requests and sessions show the agent session's name when it has one (Claude Code's `/rename`),
 else the identity. Approve by the actions and targets listed, not by the one-line summary, which
@@ -1351,7 +1352,8 @@ included.
 
 **Images.** `Containerfile` builds the base `apod` image: Fedora, Claude Code, opencode, git, gh and
 a few tools (jq, ripgrep, Python, Node 22 for opencode), and no toolchain. An identity's `[pod] image`, a
-preset's (below), `-i IMAGE` or `APOD_IMAGE` picks another. To add a project's toolchain, build on
+preset's (below) or `-i IMAGE` picks another; `[pod] image` in `config.toml` (or `APOD_IMAGE`, over it) is
+the one for launches where none of those does. To add a project's toolchain, build on
 it:
 
 ```dockerfile
@@ -1551,8 +1553,18 @@ connector tool that isn't enabled, including ones added to the account later.
 
 `-c google-docs-mcp` runs a local
 [google-docs-mcp](https://github.com/fryorcraken/google-docs-mcp) checkout
-(`APOD_GDOCS_MCP`, default `~/src/fryorcraken/google-docs-mcp`) in the pod from a read-only mount,
-with scopes `docs,sheets,slides,drive` (`APOD_GDOCS_SCOPES`) and lazy tools. Each identity signs in
+(`~/src/fryorcraken/google-docs-mcp`) in the pod from a read-only mount,
+with scopes `docs,sheets,slides,drive` and lazy tools. `config.toml` changes both (`APOD_GDOCS_MCP` and
+`APOD_GDOCS_SCOPES` override it):
+
+```toml
+# ~/.config/apod/config.toml
+[gdocs]
+mcp = "~/src/google-docs-mcp"
+scopes = ["docs", "drive"]
+```
+
+Sign in again (`apod google-auth`) after adding a scope. Each identity signs in
 once on the host with `apod google-auth <identity>`. It can't be combined with `gdoc`.
 
 ## Work logs
@@ -1608,7 +1620,8 @@ the latest launch in the folder isn't listed, resume says why (a bash shell, a `
 an opencode subcommand such as `run` records no session; or it's still running, has no
 conversation, or was marked done). If the current tab launched one of them, it resumes that one;
 if there's only one, that one; otherwise it lists them and asks. The tab id is the first set
-variable among `$APOD_PANE_ENV` (default `HERDR_PANE_ID HC_SCOPE`); a tab whose id changed since
+variable among `pane_env` in `config.toml`'s `[terminal]` (default `["HERDR_PANE_ID", "HC_SCOPE"]`;
+`APOD_PANE_ENV="A B"` overrides it); a tab whose id changed since
 (a restart that gives tabs new ids) isn't recognised. `--list` always asks,
 `--latest` takes the first in the list, and `--claude` opens Claude's own picker for the latest
 Claude launch's identity.
@@ -1660,7 +1673,7 @@ in its panes:
   then see it: a sound when the pane is in a background workspace, and a popup when it isn't in
   the active tab, if you turned popups on (`ui.toast.delivery`, `off` by default). Only for
   `claude` and `opencode` pods. It's best effort: if herdr isn't answering, requests wait as before.
-  `APOD_HERDR=0` turns it off.
+  `herdr = false` in `config.toml`'s `[terminal]` turns it off (`APOD_HERDR=0` for one run).
 - **The same in the Herdr app** (herdr-core: `HC_TERMINAL_ID` set). There a terminal's status is
   what its program writes in its output (OSC 7501, the Program Status Protocol), which Claude Code
   does, and the app has no call to set it from outside. So apod gives the broker the terminal's
@@ -1670,7 +1683,7 @@ in its panes:
   tool call goes on; its next report replaces it). Only for `claude` pods, and only while no
   `apod broker ui` is open in a Herdr app terminal: that one says "needs you" in its own terminal
   instead, where you approve. It writes nothing else to the terminal, and only to a `/dev/pts`
-  device of yours. `APOD_HERDR=0` turns it off.
+  device of yours. `herdr = false` turns it off, as above.
 - **Recovery after a herdr restart or crash.** herdr restores container panes as plain shells in
   the right folder. Run `apod resume` there: apod recorded the tab each session was launched from
   (`HERDR_PANE_ID`, or `HC_SCOPE`), so it goes straight back to that tab's session while the tab
@@ -1697,7 +1710,8 @@ in its panes:
 
   When the pod ends, apod clears the report: you ended it, from Claude or with `podman stop`. When
   apod itself gets SIGHUP or SIGTERM, the terminal went away: apod stops the pod and keeps the
-  report, since the session is what the terminal should bring back. `APOD_OSC7577=0` turns it off.
+  report, since the session is what the terminal should bring back. `osc7577 = false` in
+  `config.toml`'s `[terminal]` turns it off (`APOD_OSC7577=0` for one run).
 - **Many agents side by side.** Claude's agent view and background sessions are off inside pods (a
   pod lives only as long as its main process). Run several pods in herdr panes instead. Each pod
   has its own `~/.claude/sessions` (Claude's list of running sessions, by process id, which pods

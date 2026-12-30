@@ -3,18 +3,25 @@ import os
 import re
 
 import herdr
-from core import BrokerError, client, fmt_scope, fmt_target, fmt_time, now
+import settings
+from core import PATHS, BrokerError, client, fmt_scope, fmt_target, fmt_time, now
 
 TUI_VIEWS = ["requests", "sessions", "grants"]
 
 
+def setting(table, key):
+    """(value, what's wrong with it or None): one of your settings (settings.py), with this
+    terminal's environment."""
+    return settings.Settings(PATHS, os.environ).get_or_default(table, key)
+
+
 def notify_style():
-    """How to ask the terminal for a desktop notification: APOD_BROKER_NOTIFY (osc9, osc99,
-    osc777, bell, none), else from the terminal's environment; the bell inside a multiplexer
-    (herdr, tmux, screen, zellij) and as the fallback."""
-    v = os.environ.get("APOD_BROKER_NOTIFY", "").strip().lower()
-    if v:
-        return v
+    """How to ask the terminal for a desktop notification: [broker] tui_notify (osc9, osc99,
+    osc777, bell, none; the bell for anything else), else from the terminal's environment; the bell
+    inside a multiplexer (herdr, tmux, screen, zellij) and as the fallback."""
+    v, error = setting("broker", "tui_notify")
+    if v or error:
+        return v or "bell"
     tp, term = os.environ.get("TERM_PROGRAM", "").lower(), os.environ.get("TERM", "")
     # A multiplexer keeps notification sequences to itself (herdr reads OSC 9 as a progress
     # report), but passes the bell on. The outer terminal's variables can still be there (an older
@@ -51,7 +58,7 @@ def notify_seq(style, title, body):
 def desktop_notifies(style):
     """Whether the TUI's notification is a desktop one (not just the bell): then the broker leaves
     out its own notify-send while the TUI runs. If the terminal ignores the sequence (a wrong
-    guess), you only get the bell: set APOD_BROKER_NOTIFY."""
+    guess), you only get the bell: set [broker] tui_notify."""
     return style in ("osc9", "osc99", "osc777")
 
 
@@ -59,11 +66,11 @@ def shows_status():
     """Whether the TUI's terminal shows its program's status (OSC 7501): the Herdr app's do, not a
     multiplexer run inside one (it keeps the sequence; HC_TERMINAL_ID is still set there). Then the
     TUI says "needs you" there while a request waits, and the broker leaves out the agent's
-    terminal. APOD_HERDR=0 turns it off."""
+    terminal. [terminal] herdr = false turns it off."""
     tp, term = os.environ.get("TERM_PROGRAM", "").lower(), os.environ.get("TERM", "")
     nested = (tp in ("herdr", "tmux") or term.startswith(("tmux", "screen"))
               or any(os.environ.get(k) for k in ("HERDR_PANE_ID", "TMUX", "STY", "ZELLIJ")))
-    return os.environ.get("APOD_HERDR", "1") != "0" and bool(os.environ.get("HC_TERMINAL_ID")) and not nested
+    return setting("terminal", "herdr")[0] and bool(os.environ.get("HC_TERMINAL_ID")) and not nested
 
 
 STATUS_APP = {"app": "apod-broker"}
@@ -98,15 +105,17 @@ def write_terminal(seq):
 
 def main():
     import curses
+    style, status = notify_style(), shows_status()
+    wrong = dict.fromkeys(setting(*s)[1] for s in (("broker", "tui_notify"), ("terminal", "herdr")))
     try:
-        curses.wrapper(run)
+        curses.wrapper(run, style, status, "; ".join(w for w in wrong if w))
     finally:
         # Quitting hands desktop notifications and "needs you" back to the broker at once, not
         # after TUI_FRESH, and clears the TUI's status in its terminal.
         body = {}
-        if desktop_notifies(notify_style()):
+        if desktop_notifies(style):
             body["tui_notifies"] = False
-        if shows_status():
+        if status:
             body["tui_status"] = False
             write_terminal(STATUS_CLEAR)
         if body:
@@ -381,7 +390,9 @@ def next_waiting(waiting, current, decided):
     return left[0] if left else None
 
 
-def run(scr):
+def run(scr, style, status, wrong=""):
+    """The TUI: `style` how it notifies (notify_style), `status` whether its terminal shows "needs
+    you" (shows_status), `wrong` what's wrong with its settings, shown while nothing else is said."""
     import curses
     curses.curs_set(0)
     scr.timeout(1000)
@@ -407,9 +418,8 @@ def run(scr):
     seen_needs = None
     tops = {}  # each section's first row shown, by its heading's name or its index in the view
     marked = set()  # waiting requests' ids, which a, s, p and d decide together
-    notify = None if notify_style() == "none" else notify_style()
+    notify = None if style == "none" else style
     poll = {"tui_notifies": True} if desktop_notifies(notify) else {}
-    status = shows_status()
     if status:
         poll["tui_status"] = True
     shown = None  # the status last written to the terminal
@@ -485,6 +495,8 @@ def run(scr):
             put(2, 1, err, styles["bad"])
         elif msg and now() - msg_t < 6:
             put(2, 1, msg, styles["grant"])
+        elif wrong:
+            put(2, 1, wrong, styles["bad"])
         # The detail pane gets at most half the room below the tabs, so the list always shows.
         detail = tui_detail(item, st, w, max(6, (h - 5) // 2)) if view == "requests" and item else []
         list_h = max(1, h - 5 - (len(detail) + 1 if detail else 0))
