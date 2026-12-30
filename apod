@@ -22,7 +22,7 @@ uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F
 # file: a regular file only, opened read-write (a FIFO put in its place then doesn't block the
 # open) and read with a time limit.
 read_session() {
-  local sid= st=
+  local sid='' st=''
   [ -f "$1" ] && [ ! -L "$1" ] || return 1
   { IFS=' ' read -t 1 -r sid st _ 0<>"$1"; } 2>/dev/null || [ -n "$st" ] || return 1
   [[ $sid =~ $uuid_re ]] && [[ $st == new || $st == saved ]] || return 1
@@ -85,7 +85,7 @@ EOF
 # /rename title, else the one Claude gave it; opencode's title, else its first prompt. Empty if it
 # has none yet. The pod writes these: no control characters, which the terminal would act on.
 session_name() {
-  local t= f
+  local t='' f
   if [[ $2 =~ $uuid_re ]]; then
     f=$(compgen -G "$1/.claude/projects/*/$2.jsonl" | head -n1) || true
     if [ -n "$f" ] && [ -f "$f" ]; then
@@ -372,7 +372,7 @@ case ${1:-} in
     need_python; load_paths; imgdir=$(P .images)
     shift; sub=list
     case ${1:-} in list|rebuild) sub=$1; shift ;; esac
-    dry= want_sys=1 want_user=1; names=(); extra=()
+    dry='' want_sys=1 want_user=1; names=(); extra=()
     while [ $# -gt 0 ]; do
       case $1 in
         --dry-run) [ "$sub" = rebuild ] || usage; dry=1 ;;
@@ -570,6 +570,7 @@ case ${1:-} in
         [ "$(jq -r '.agent // "claude"' <<< "$line")" = claude ] || continue
         mapfile -t opts < <(jq -r '.opts[]' <<< "$line")
         merge; [ -z "$osc7577_token" ] || export OSC7577_TOKEN=$osc7577_token
+        # shellcheck disable=SC2093 # the first Claude launch found is the one: the loop ends here
         exec "$0" "${ropts[@]}" "$dir" -- --resume
       done
       echo "apod: no Claude launch recorded in $dir" >&2; exit 2
@@ -585,7 +586,7 @@ case ${1:-} in
     # The sessions launched here, newest launch first: those with an id that aren't running, nor
     # marked done since, and have a saved conversation; changed: when each last changed (seconds).
     # latest: the newest launch here; why: why it isn't listed, if it isn't.
-    sids=(); lines=(); labels=(); panes=(); profs=(); changed=(); latest= lprof= why=
+    sids=(); lines=(); labels=(); panes=(); profs=(); changed=(); latest='' lprof='' why=''
     declare -A seen=() homes=() unread=()
     skip() { [ -z "$first" ] || why=$1; }  # for the latest launch, why it isn't listed
     while IFS=$'\t' read -r p h; do homes[$p]=$h; done < <(P '.all_identities | to_entries[] | [.key, .value.home] | @tsv')
@@ -614,7 +615,7 @@ case ${1:-} in
           # From the start of the conversation: the first prompt (its first line), and the first
           # slash command. A message that begins with a tag (a command, its output) is no prompt.
           # (|| true: a line being written, or a pipe closed early, would fail it, and end apod.)
-          prompt= command=
+          prompt='' command=''
           { IFS= read -r prompt; IFS= read -r command; } < <(head -n 400 "$tr" | jq -Rnr '[inputs | fromjson?
             | select(.type == "user" and (.isMeta | not)) | .message.content
             | if type == "string" then . elif type == "array" then (map(select(.type == "text").text) | join(" ")) else "" end] as $t
@@ -1062,6 +1063,7 @@ done < <(pget '.pod.volumes | to_entries[] | [.key, .value] | @tsv')
 usebroker=
 [ "$role" = none ] && { role=; nobroker=1; }  # the old way to say --no-broker
 pscopes=()  # the presets' entries, for the broker: --scope-in FILE ENTRY (an error names the preset's file)
+# shellcheck disable=SC2016 # $f is jq's
 while IFS= read -r -d '' pf && IFS= read -r -d '' ps; do pscopes+=(--scope-in "$pf" "$ps"); done \
   < <(plist '.presets[] | .file as $f | .scope[] | "\($f)\u0000\(.)\u0000"')
 if [ -n "$nobroker" ]; then
@@ -1107,7 +1109,7 @@ case $agent in
 esac
 # opencode's subcommand in the agent's arguments, if any (run, serve, auth...): their own
 # sessions, or none, so apod gives it no --session, and -n doesn't apply (run has --title).
-ocsub= ocname=
+ocsub='' ocname=''
 if [ "$agent" = opencode ]; then
   prev=
   for a in "$@"; do
@@ -1222,7 +1224,7 @@ fi
 # opencode: --session/-s ID is the session (opencode continues it, or creates it with that id),
 # else a new run gets its own, made as opencode makes them, and passed with --session;
 # --continue and a subcommand (opencode run...) record none. bash records none.
-session= resumed=
+session='' resumed=''
 case $agent in
   claude)
     prev=; explicit=; fork=; newid=
@@ -1421,6 +1423,7 @@ fi
 bsid=; binfo=; bproviders=; agentpid=
 podopts=(); startcmds=  # from the broker's extensions: podman options, commands run in the pod first
 # Set before registering, so that a Ctrl-C at a passphrase prompt doesn't leave the session behind.
+# shellcheck disable=SC2317,SC2329 # called by the trap
 cleanup() {
   [ -z "${watchpid:-}" ] || kill "$watchpid" 2>/dev/null || true
   # Stopped while the pod runs: stop it too, and wait for podman (it gives the terminal back).
@@ -1527,6 +1530,7 @@ if [ -n "$usebroker" ]; then
       continue
     fi
     # $APOD_SSH_TTL is this run's (the broker's environment is that of whichever run started it).
+    # shellcheck disable=SC2016 # the variable's name, to show
     if [ -n "${APOD_SSH_TTL:-}" ]; then kttl=$keyttl; kfrom='$APOD_SSH_TTL'
     elif [ -z "$kttl" ]; then kttl=$keyttl; kfrom=; fi
     printf '\n%s\n%s\n%s\n' "${cb}[$ki/$nkeys]${cr} ${cy}${kpurpose:-a key}${cr}${ktypes:+ ${cdim}($ktypes key)${cr}}  ${cdim}${kpath/#$HOME/\~}${cr}" \
@@ -1742,6 +1746,7 @@ osc7577() {  # osc7577 clear | osc7577 argv ARG...: send one report to the termi
   # Longer than terminals must take (2048 bytes in all): clear first, so that a terminal that
   # ignores it doesn't keep an earlier report in its place.
   if [ "$kind" != clear ] && [ $((${#body} + 78)) -gt 2048 ]; then osc7577 clear; fi
+  # shellcheck disable=SC1003 # \e\\ ends the sequence (ST)
   { printf '\e]7577;%s:mac=%s\e\\' "$body" "$mac" > /dev/tty; } 2>/dev/null || true
 }
 resume_report() {  # resume_report SESSION new|saved
@@ -1769,11 +1774,11 @@ resume_report() {  # resume_report SESSION new|saved
 watchpid=
 resume_watch() {
   trap - EXIT INT TERM HUP
-  local last="$session $sstate" seen=" $session " sid st
+  local last="$session $sstate" known=" $session " sid st
   while sleep "${APOD_OSC7577_POLL:-1}"; do  # seconds (the tests' is shorter)
     read_session "$wdir/.apod-session" && [ "$REPLY" != "$last" ] || continue
     last=$REPLY; sid=${REPLY% *}; st=${REPLY#* }
-    if [ "$st" = saved ] && [[ $seen != *" $sid "* ]]; then seen+="$sid "; record_launch "$sid"; fi
+    if [ "$st" = saved ] && [[ $known != *" $sid "* ]]; then known+="$sid "; record_launch "$sid"; fi
     resume_report "$sid" "$st"
   done
 }
