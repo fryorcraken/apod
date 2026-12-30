@@ -40,6 +40,9 @@ for k in [k for k in os.environ if k.startswith(("GIT_CONFIG", "GIT_AUTHOR_", "G
     del os.environ[k]
 os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 
+# Nor your session bus: the brokers the tests start would show their notifications on your desktop.
+os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+
 HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE / "broker"))
 import paths  # noqa: E402 (where apod's files are, as the broker sees them)
@@ -3686,6 +3689,255 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(paths.Layout(env).runtime, self.tmp / "a/b")
         self.broker(env, "paths", "--ensure-runtime")
         self.assertEqual(stat.S_IMODE((self.tmp / "a/b").stat().st_mode), 0o700)
+
+
+# PyGObject, as far as broker/desktopnotify.py uses it, on a session bus that's a folder ($FAKE_BUS): log
+# has a line per connection and per call. A connection is closed once the file "bus" changes; calls
+# fail while there's a file "fail", and Notify times out while there's a file "slow".
+FAKE_GI = textwrap.dedent("""\
+    import json, os
+    from pathlib import Path
+    BUS = Path(os.environ["FAKE_BUS"])
+
+    def log(*entry):
+        with (BUS / "log").open("a") as f:
+            f.write(json.dumps(entry) + "\\n")
+
+    class GLib:
+        class Error(RuntimeError):
+            def matches(self, domain, code):
+                return self.args[1:] == (domain, code)
+
+        class Variant:
+            def __init__(self, kind, value):
+                self.kind, self.value = kind, value
+
+            def unpack(self):
+                return self.value
+
+    class Connection:
+        def __init__(self):
+            self.bus = (BUS / "bus").read_text()
+            self.exit_on_close = True
+            log("connect", self.bus)
+
+        def set_exit_on_close(self, on):
+            self.exit_on_close = on
+
+        def is_closed(self):
+            return (BUS / "bus").read_text() != self.bus
+
+        def call_sync(self, name, path, iface, method, args, reply, flags, timeout, cancel):
+            assert not self.exit_on_close and 0 < timeout <= 5000
+            if (BUS / "fail").exists() or self.is_closed():
+                raise GLib.Error("the fake bus fails")
+            if method == "GetCapabilities":
+                return GLib.Variant("(as)", ((BUS / "caps").read_text().split(),))
+            assert (method, args.kind) == ("Notify", "(susssasa{sv}i)")
+            app, _, _, title, text, _, hints, _ = args.value
+            log("notify", app, title, text, {k: [v.kind, v.value] for k, v in hints.items()})
+            if (BUS / "slow").exists():
+                raise GLib.Error("Timeout was reached", "g-io-error-quark", 24)
+            return GLib.Variant("(u)", (1,))
+
+    class Gio:
+        class IOErrorEnum:
+            TIMED_OUT = 24
+
+        @staticmethod
+        def io_error_quark():
+            return "g-io-error-quark"
+
+        class DBusCallFlags:
+            NONE = 0
+
+        class DBusConnectionFlags:
+            AUTHENTICATION_CLIENT, MESSAGE_BUS_CONNECTION = 1, 8
+
+        class Cancellable:
+            def cancel(self):
+                pass
+
+        class DBusConnection:
+            @staticmethod
+            def new_for_address_sync(address, flags, observer, cancel):
+                assert (address, flags) == ("fake:", 9)
+                return Connection()
+    """)
+
+
+class DesktopNotifyTest(unittest.TestCase):
+    """The host's desktop notifications (broker/desktopnotify.py), from a broker with a fake PyGObject and
+    a notify-send that records its arguments."""
+    TITLE = "apod p"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="apod-dn-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        for d in ("home", "proj/.git", "bus", "bin", "py/gi/repository"):
+            (self.tmp / d).mkdir(parents=True)
+        (self.tmp / "run").mkdir(mode=0o700)
+        self.bus = self.tmp / "bus"
+        (self.bus / "bus").write_text("1")
+        (self.bus / "caps").write_text("body body-markup")
+        (self.tmp / "py/gi/__init__.py").write_text("def require_version(name, version):\n    pass\n")
+        (self.tmp / "py/gi/repository/__init__.py").write_text(FAKE_GI)
+        for name in ("notify-send", "my-notifier"):
+            self.stub(name, f"printf '%s|' \"$@\" >> {self.tmp}/{name}.log\necho >> {self.tmp}/{name}.log\n")
+        self.env = host_env(
+            HOME=str(self.tmp / "home"), APOD_BROKER_ASK_TIMEOUT="1", APOD_CONFIG_DIR=str(self.tmp / "config"),
+            APOD_DATA_DIR=str(self.tmp / "data"), APOD_STATE_DIR=str(self.tmp / "state"),
+            XDG_RUNTIME_DIR=str(self.tmp / "run"), DBUS_SESSION_BUS_ADDRESS="fake:", FAKE_BUS=str(self.bus),
+            PYTHONPATH=str(self.tmp / "py"), PATH=f"{self.tmp / 'bin'}:{os.environ['PATH']}")
+        self.addCleanup(self.stop)
+
+    def stub(self, name, script):
+        (self.tmp / "bin" / name).write_text("#!/bin/sh\n" + script)
+        (self.tmp / "bin" / name).chmod(0o755)
+
+    def broker(self, *args):
+        return subprocess.run([sys.executable, BROKER, *args], env=self.env, capture_output=True, text=True, timeout=60)
+
+    def stop(self):
+        self.broker("stop")  # returns before the broker is gone
+        for _ in range(100):
+            if self.broker("sessions").returncode:
+                return
+            time.sleep(0.05)
+
+    def register(self, table="", allow='["notify:send", "notify:urgent"]'):
+        f = self.tmp / "p.toml"
+        f.write_text(f'allow = {allow}\n[git]\nname = "A"\nemail = "a@example.com"\n[notify]\nenabled = true\n{table}')
+        r = self.broker("register", "--identity", "p", "--identity-file", str(f), "--project", str(self.tmp / "proj"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def notify(self, sess, *args):
+        """apod-notify in the pod: (exit code, stderr)."""
+        r = subprocess.run([sys.executable, HERE / "extensions/apod-notify", *args], capture_output=True, text=True,
+                           env=dict(self.env, APOD_BROKER_SOCK=str(Path(sess["dir"]) / "broker.sock")), timeout=60)
+        return r.returncode, r.stderr
+
+    def on_bus(self, what="notify"):
+        f = self.bus / "log"
+        return [e[1:] for e in map(json.loads, f.read_text().splitlines()) if e[0] == what] if f.exists() else []
+
+    def ran(self, name="notify-send"):
+        f = self.tmp / f"{name}.log"
+        return f.read_text().splitlines() if f.exists() else []
+
+    def test_all_on_one_connection(self):
+        sess = self.register()
+        self.assertEqual(self.notify(sess, "one"), (0, ""))
+        self.assertEqual(self.notify(sess, "--urgent", "two"), (0, ""))
+        self.assertEqual(self.on_bus(), [["apod", self.TITLE, "one", {}],
+                                         ["apod", self.TITLE, "two", {"urgency": ["y", 2]}]])
+        # The broker's own, for a request that waits (until it times out, here).
+        asks = self.register(allow="[]")
+        self.assertEqual(self.notify(asks, "three")[0], 1)
+        app, title, text, hints = self.on_bus()[-1]
+        self.assertEqual((app, title, hints), ("apod", "apod broker: p asks", {}))
+        self.assertRegex(text, r"^notify: three\napod broker allow \d+$")
+        self.assertEqual(len(self.on_bus()), 3)
+        self.assertEqual(self.on_bus("connect"), [["1"]])
+        self.assertEqual(self.ran(), [])
+
+    def test_reconnects_once_closed(self):
+        sess = self.register()
+        self.assertEqual(self.notify(sess, "one"), (0, ""))
+        (self.bus / "bus").write_text("2")
+        self.assertEqual(self.notify(sess, "two"), (0, ""))
+        self.assertEqual(self.notify(sess, "three"), (0, ""))
+        self.assertEqual(self.on_bus("connect"), [["1"], ["2"]])
+        self.assertEqual([n[2] for n in self.on_bus()], ["one", "two", "three"])
+        self.assertEqual(self.ran(), [])
+
+    def test_falls_back_to_notify_send(self):
+        sess = self.register()
+        (self.bus / "fail").touch()
+        self.assertEqual(self.notify(sess, "one"), (0, ""))
+        self.assertEqual(self.notify(sess, "--urgent", "--icon=x"), (0, ""))
+        self.assertEqual(self.ran(), [f"-a|apod|--|{self.TITLE}|one|", f"-a|apod|-u|critical|--|{self.TITLE}|--icon=x|"])
+        # That fails too: the pod hears why, and so does the log.
+        self.stub("notify-send", "echo no server >&2; exit 1\n")
+        code, err = self.notify(sess, "two")
+        self.assertEqual(code, 1)
+        self.assertIn("notify-send failed on the host: no server (and over D-Bus: the fake bus fails)", err)
+        self.assertIn("no server", (self.tmp / "state/broker/log.jsonl").read_text())
+        # D-Bus again as soon as it works.
+        (self.bus / "fail").unlink()
+        self.assertEqual(self.notify(sess, "three"), (0, ""))
+        self.assertEqual([n[2] for n in self.on_bus()], ["three"])
+
+    def test_a_slow_server_gets_it_once(self):
+        """It has the notification, and shows it once it gets to it: notify-send's would be a second."""
+        sess = self.register()
+        (self.bus / "slow").touch()
+        code, err = self.notify(sess, "one")
+        self.assertEqual(code, 1)
+        self.assertIn("D-Bus failed on the host: the notification server didn't answer", err)
+        self.assertEqual([n[2] for n in self.on_bus()], ["one"])
+        self.assertEqual(self.ran(), [])
+
+    def test_without_pygobject_or_a_bus(self):
+        (self.tmp / "py/gi/__init__.py").write_text("raise ImportError('no gi')\n")
+        self.assertEqual(self.notify(self.register(), "one"), (0, ""))
+        self.stop()
+        (self.tmp / "py/gi/__init__.py").write_text("def require_version(name, version):\n    pass\n")
+        del self.env["DBUS_SESSION_BUS_ADDRESS"]
+        self.assertEqual(self.notify(self.register(), "two"), (0, ""))
+        self.assertEqual(self.on_bus("connect"), [])
+        self.assertEqual(self.ran(), [f"-a|apod|--|{self.TITLE}|one|", f"-a|apod|--|{self.TITLE}|two|"])
+
+    def test_your_command_still_runs(self):
+        sess = self.register('command = ["my-notifier", "-x"]\n')
+        self.assertEqual(self.notify(sess, "one"), (0, ""))
+        self.assertEqual(self.notify(sess, "--urgent", "two"), (0, ""))
+        self.assertEqual(self.ran("my-notifier"), [f"-x|{self.TITLE}|one|", f"-x|-u|critical|{self.TITLE}|two|"])
+        # Only urgent set: notify-send, as before, with it.
+        sess = self.register('urgent = ["-t", "9"]\n')
+        self.assertEqual(self.notify(sess, "--urgent", "three"), (0, ""))
+        self.assertEqual(self.notify(sess, "--icon=x"), (0, ""))
+        self.assertEqual(self.ran(), [f"-a|apod|-t|9|--|{self.TITLE}|three|", f"-a|apod|--|{self.TITLE}|--icon=x|"])
+        self.assertEqual(self.on_bus("connect"), [])
+
+    def test_sessions_saved_by_an_older_broker(self):
+        """Their [notify] doesn't say whether the command is yours: the defaults go over D-Bus."""
+        default, custom = self.register(), self.register('command = ["my-notifier"]\n')
+        self.stop()
+        for sess in (default, custom):
+            f = self.tmp / f"state/broker/sessions/{sess['id']}.json"
+            d = json.loads(f.read_text())
+            del d["cfg"]["notify"]["custom"]
+            f.write_text(json.dumps(d))
+        self.broker("ensure")
+        self.assertEqual(self.notify(default, "one"), (0, ""))
+        self.assertEqual(self.notify(custom, "two"), (0, ""))
+        self.assertEqual([n[2] for n in self.on_bus()], ["one"])
+        self.assertEqual(self.ran("my-notifier"), [f"{self.TITLE}|two|"])
+        self.assertEqual(self.ran(), [])
+
+    def test_long_requests_are_cut(self):
+        """A pod's request can be megabytes: the desktop gets its start, and how to allow it."""
+        code = ("import sys, threading; sys.path.insert(0, sys.argv[1]); import core\n"
+                "core.TUI['seen'] = -1e9\n"
+                "core.desktop_notify({'name': 'n' * 10**6, 'request': 'x' * 10**6, 'id': 7})\n"
+                "[t.join() for t in threading.enumerate() if t is not threading.main_thread()]\n"
+                "core.desktopnotify.notify('t', 'y' * 10**6)\n")
+        r = subprocess.run([sys.executable, "-c", code, str(HERE / "broker")], env=self.env, capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (_, title, text, _), (_, _, other, _) = self.on_bus()
+        self.assertEqual((len(title), len(other)), (200, 1000))
+        self.assertEqual(text, "x" * 499 + "…\napod broker allow 7")
+
+    def test_markup_is_escaped_where_the_server_reads_it(self):
+        sess = self.register()
+        self.assertEqual(self.notify(sess, "<b>a</b> & b"), (0, ""))
+        (self.bus / "caps").write_text("body")  # another server took over, on the same connection
+        self.assertEqual(self.notify(sess, "<b>a</b> & b"), (0, ""))
+        self.assertEqual(self.on_bus("connect"), [["1"]])
+        self.assertEqual([n[2] for n in self.on_bus()], ["&lt;b&gt;a&lt;/b&gt; &amp; b", "<b>a</b> & b"])
 
 
 class IdentityLoaderTest(unittest.TestCase):

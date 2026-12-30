@@ -586,9 +586,17 @@ with the agent session's name.
 # ~/.config/apod/config.toml (every identity) or an identity's identity.toml
 [notify]
 enabled = true
-# command = ["notify-send", "-a", "apod"]   # the default; called with TITLE TEXT
-# urgent = ["-u", "critical"]                # added for --urgent
+# command = ["my-notifier"]                  # run this instead, with TITLE TEXT
+# urgent = ["-u", "critical"]                # added to the command for --urgent (this is the default)
 ```
+
+The broker sends these, and its own (a request waits, or something blocks a pod), over D-Bus, all
+on one connection, so GNOME stacks them. That needs PyGObject on the host (Fedora's
+`python3-gobject-base`, Debian and Ubuntu's `python3-gi`), for the `python3` first on your `PATH`:
+`python3 -c 'import gi'` says nothing when it's there. Without it, or when D-Bus fails, the broker
+runs `notify-send`: you still get the notifications, but each on its own. A `command` or `urgent`
+you set is always run as a command, for `apod-notify` only. When the notification server gets one
+but doesn't answer within 3 seconds, `apod-notify` fails and says so: it may still show.
 
 A notification has no target, so no level holds `notify:send`: each one waits for your approval
 until the identity allows it:
@@ -1178,9 +1186,9 @@ BASH_DEFAULT_TIMEOUT_MS = "330000"   # 5m30s: a little more than the wait
   (herdr reads `OSC 9` as a progress report). `tui_notify` in `config.toml`'s `[broker]` (`osc9`, `osc99`, `osc777`,
   `bell`, `none`; `APOD_BROKER_NOTIFY` over it) overrides the guess. Clicking the notification takes you to the TUI's tab or
   split, in terminals that do that (Ghostty does).
-- The broker calls `notify-send` itself when it's installed, except while a TUI that sends
-  desktop notifications is open (`osc9`, `osc99` or `osc777`; not `bell` or `none`): then you get
-  the TUI's notification only. A click on the broker's own notification doesn't take you anywhere.
+- The broker sends its own desktop notification (over D-Bus or with `notify-send`:
+  [Notifications](#notifications)), except while a TUI that sends desktop notifications is open
+  (`osc9`, `osc99` or `osc777`; not `bell` or `none`): then you get the TUI's notification only. A click on the broker's own notification doesn't take you anywhere.
   If no notification shows while the TUI is open, the terminal ignored the sequence it guessed:
   set `[broker] tui_notify`.
 - In a Herdr app terminal (`HC_TERMINAL_ID` set), the TUI also shows that terminal as "needs

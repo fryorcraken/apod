@@ -6,26 +6,27 @@ agents alike.
 
 ## Where things are
 
-| Path                     | What it is                                                                                                                                                                               |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Containerfile`          | The base `apod` image, built by `apod images rebuild`. To run CI's checks in a pod, add zsh and ShellCheck in an image of your own (`docs/guides.md`, Rebuilding).                       |
-| `apod`                   | The launcher (bash): identities, mounts, the pod's command line, `apod history`, `apod resume`.                                                                                          |
-| `_apod`                  | zsh completion for `apod`.                                                                                                                                                               |
-| `apod-broker`, `broker/` | The broker: `core.py` (sessions, scope and levels, roles, approvals, admin commands), `api.py` (what extensions may import), `gitwire.py`, `tui.py`, `pod-shim` (the pod-side commands). |
-| `broker/paths.py`        | Where apod's files are (the XDG layout): everything asks it, `apod` through `apod-broker paths --json`.                                                                                  |
-| `broker/settings.py`     | Your settings, the same for every identity: each from its environment variable, else `config.toml`, else its default.                                                                    |
-| `broker/images.py`       | The order `apod images rebuild` builds the images in, from their Containerfiles (`apod-broker images-order`).                                                                            |
-| `broker/identities.py`   | Reads an identity and its presets (`apod-broker identity`, `apod-broker presets`), the mount guard.                                                                                      |
-| `extensions/`            | The shipped broker extensions, one file each.                                                                                                                                            |
-| `roles.toml`             | The built-in roles: named sets of default levels.                                                                                                                                        |
-| `tests/test_broker.py`   | The broker's tests: a real broker, throwaway apod folders, stub programs; `paths.py`, the identity loader and `gitwire.py`'s pack reader.                                                |
-| `tests/test_apod.py`     | The launcher's tests: a stub `podman` that records the command line, compared with `tests/golden/`.                                                                                      |
-| `tools/mdtables.py`      | Aligns the Markdown tables.                                                                                                                                                              |
-| `README.md`              | The pitch, install, quick start, concepts, and links to the rest.                                                                                                                        |
-| `docs/guides.md`         | How to set each thing up, one section per extension or feature.                                                                                                                          |
-| `docs/reference.md`      | Every command and option, `identity.toml` and `config.toml` key, where apod keeps its files, environment variable, and how requests are classified.                                      |
-| `EXTENSIONS.md`          | Writing a broker extension: tutorial, API reference, security rules.                                                                                                                     |
-| `SECURITY.md`            | The threat model, what apod guarantees, what it doesn't.                                                                                                                                 |
+| Path                      | What it is                                                                                                                                                                               |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Containerfile`           | The base `apod` image, built by `apod images rebuild`. To run CI's checks in a pod, add zsh and ShellCheck in an image of your own (`docs/guides.md`, Rebuilding).                       |
+| `apod`                    | The launcher (bash): identities, mounts, the pod's command line, `apod history`, `apod resume`.                                                                                          |
+| `_apod`                   | zsh completion for `apod`.                                                                                                                                                               |
+| `apod-broker`, `broker/`  | The broker: `core.py` (sessions, scope and levels, roles, approvals, admin commands), `api.py` (what extensions may import), `gitwire.py`, `tui.py`, `pod-shim` (the pod-side commands). |
+| `broker/paths.py`         | Where apod's files are (the XDG layout): everything asks it, `apod` through `apod-broker paths --json`.                                                                                  |
+| `broker/settings.py`      | Your settings, the same for every identity: each from its environment variable, else `config.toml`, else its default.                                                                    |
+| `broker/desktopnotify.py` | The host's desktop notifications: D-Bus on one connection, else `notify-send`.                                                                                                           |
+| `broker/images.py`        | The order `apod images rebuild` builds the images in, from their Containerfiles (`apod-broker images-order`).                                                                            |
+| `broker/identities.py`    | Reads an identity and its presets (`apod-broker identity`, `apod-broker presets`), the mount guard.                                                                                      |
+| `extensions/`             | The shipped broker extensions, one file each.                                                                                                                                            |
+| `roles.toml`              | The built-in roles: named sets of default levels.                                                                                                                                        |
+| `tests/test_broker.py`    | The broker's tests: a real broker, throwaway apod folders, stub programs; `paths.py`, the identity loader and `gitwire.py`'s pack reader.                                                |
+| `tests/test_apod.py`      | The launcher's tests: a stub `podman` that records the command line, compared with `tests/golden/`.                                                                                      |
+| `tools/mdtables.py`       | Aligns the Markdown tables.                                                                                                                                                              |
+| `README.md`               | The pitch, install, quick start, concepts, and links to the rest.                                                                                                                        |
+| `docs/guides.md`          | How to set each thing up, one section per extension or feature.                                                                                                                          |
+| `docs/reference.md`       | Every command and option, `identity.toml` and `config.toml` key, where apod keeps its files, environment variable, and how requests are classified.                                      |
+| `EXTENSIONS.md`           | Writing a broker extension: tutorial, API reference, security rules.                                                                                                                     |
+| `SECURITY.md`             | The threat model, what apod guarantees, what it doesn't.                                                                                                                                 |
 
 ## Checklist
 

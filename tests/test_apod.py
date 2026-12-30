@@ -38,6 +38,9 @@ for k in [k for k in os.environ if k.startswith(("GIT_CONFIG", "GIT_AUTHOR_", "G
     del os.environ[k]
 os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 
+# Nor your session bus: the brokers the tests start would show their notifications on your desktop.
+os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+
 HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE / "broker"))
 import paths  # noqa: E402 (where apod's files are)

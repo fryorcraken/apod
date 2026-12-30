@@ -36,6 +36,7 @@ import tomllib
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
+import desktopnotify
 import herdr
 import paths
 import identities
@@ -351,7 +352,7 @@ def extension_files():
         for f in sorted(d.glob("*.py")) if d.is_dir() else []:
             # Extensions are imported by name, so one can't take the name of a module the broker
             # or Python uses (json.py would replace json for everything).
-            if f.stem in sys.stdlib_module_names or f.stem in ("api", "core", "gitwire", "herdr", "tui") or not f.stem.isidentifier():
+            if f.stem in sys.stdlib_module_names or f.stem in ("api", "core", "desktopnotify", "gitwire", "herdr", "tui") or not f.stem.isidentifier():
                 print(f"apod-broker: extension {f} not loaded: {f.stem} is the name of a Python or broker module",
                       file=sys.stderr, flush=True)
                 continue
@@ -942,14 +943,17 @@ def live_session(session_id):
 
 def desktop_notify(ev, title=None, body=None):
     # An open TUI notifies you through its terminal, which takes you to the TUI when you click;
-    # notify-send's would be a second notification, one a click can't take anywhere.
-    if time.monotonic() - TUI["seen"] < TUI_FRESH or not shutil.which("notify-send"):
+    # the broker's would be a second notification, one a click can't take anywhere.
+    if time.monotonic() - TUI["seen"] < TUI_FRESH:
         return
+    # Cut here (and not only by notify), so that a long request keeps the line on how to allow it.
+    req = ev["request"] if len(ev["request"]) <= 500 else ev["request"][:499] + "…"
+    # In a thread: the request never waits for the notification server.
     try:
-        subprocess.Popen(["notify-send", "-a", "apod", title or f"apod broker: {ev.get('name') or ev['identity']} asks",
-                          body or f"{ev['request']}\napod broker allow {ev['id']}"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
-    except OSError:
+        threading.Thread(target=desktopnotify.notify, daemon=True, args=(
+            title or f"apod broker: {ev.get('name') or ev['identity']} asks",
+            body or f"{req}\napod broker allow {ev['id']}")).start()
+    except RuntimeError:  # no more threads
         pass
 
 

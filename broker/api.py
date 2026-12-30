@@ -16,6 +16,7 @@ from core import (  # noqa: F401 (re-exported)
     recently_allowed, rejected_msg, remote_target, run_quiet, scope_kind, send_text, unix_listen,
     waiting_msg,
 )
+from desktopnotify import available as can_notify, notify  # noqa: F401
 
 API_VERSION = 2  # 2: levels per scope entry (scope_kind's levels, level_actions); no roles' lists
 
@@ -34,6 +35,8 @@ __all__ = [
     "SHIM",
     # sessions
     "LOCK",
+    # desktop notifications on the host
+    "notify", "can_notify",
     # utilities
     "BrokerError", "ASK_TIMEOUT", "expand", "now", "run_quiet",
 ]

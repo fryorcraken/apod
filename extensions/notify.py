@@ -1,8 +1,10 @@
 """Example apod broker extension: the agent sends you a desktop notification on the host.
 
 In the pod: apod-notify [--urgent] TEXT. The broker checks the request (action notify:send or
-notify:urgent; no target, so no scope level holds it: the identity's allow does), then runs
-notify-send on the host, titled with the agent session's name.
+notify:urgent; no target, so no scope level holds it: the identity's allow does), then sends
+the notification on the host, titled with the agent session's name: over D-Bus, on the broker's one
+connection, so that GNOME stacks them (with PyGObject; otherwise with notify-send), or with the
+command you set.
 
 It's shipped, so it's always loaded; it's active for identities that turn it on:
 
@@ -10,8 +12,8 @@ It's shipped, so it's always loaded; it's active for identities that turn it on:
     # `apod broker paths` says where they are)
     [notify]
     enabled = true
-    # command = ["notify-send", "-a", "apod"]    # the default; called with TITLE TEXT
-    # urgent = ["-u", "critical"]                 # added to the command for --urgent
+    # command = ["my-notifier"]                   # run this instead, with TITLE TEXT
+    # urgent = ["-u", "critical"]                 # added to the command for --urgent (this is the default)
 
     # and, at the top of identity.toml, to send them without asking:
     allow = ["notify:send"]
@@ -21,12 +23,12 @@ the identity" once to stop being asked). See EXTENSIONS.md for the API this uses
 """
 import json
 import shutil
-import subprocess
 from pathlib import Path
 
-from api import Provider, Request, check, outcome, provider, read_body, rejected_msg
+from api import Provider, Request, can_notify, check, notify, outcome, provider, read_body, rejected_msg, run_quiet
 
 CLIENT = Path(__file__).resolve().parent / "apod-notify"
+COMMAND, URGENT = ["notify-send", "-a", "apod"], ["-u", "critical"]  # where only the other one is set
 
 
 def handle(h, sess, method):
@@ -49,15 +51,22 @@ def handle(h, sess, method):
     if not ok:
         return h.send_json({"error": rejected_msg(req, ev)}, 403)
 
-    # 4. Act on the host, with a fixed command and no shell: the text is an argument.
-    cmd = sess.cfg["notify"]["command"] + (sess.cfg["notify"]["urgent"] if urgent else [])
-    r = subprocess.run([*cmd, sess.title() or f"apod {sess.identity}", text], capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL, timeout=30)
+    # 4. Act on the host: the broker's own notification, or the user's command, fixed and with no
+    #    shell: the text is an argument.
+    title, cfg = sess.title() or f"apod {sess.identity}", sess.cfg["notify"]
+    # A session saved by an older broker doesn't say whether the user set the command.
+    if cfg.get("custom", (cfg["command"], cfg["urgent"]) != (COMMAND, URGENT)):
+        # --, for notify-send: a title or text that starts with - isn't an option. Your own command may
+        # not know --, so it doesn't get one.
+        end = ["--"] if cfg["command"] == COMMAND else []
+        r = run_quiet([*cfg["command"], *(cfg["urgent"] if urgent else []), *end, title, text])
+    else:
+        r = notify(title, text, urgent)
     ev["exit"] = r.returncode
     # 5. Say how it went: a failure shows in the TUI (and, if the pod can't fix it, under "Needs you").
     if r.returncode:
-        outcome(sess, ev, {"by": cmd[0], "detail": r.stderr})
-        return h.send_json({"error": f"{cmd[0]} failed on the host: {r.stderr.strip()}"}, 500)
+        outcome(sess, ev, {"by": r.args[0], "detail": r.stderr})
+        return h.send_json({"error": f"{r.args[0]} failed on the host: {r.stderr.strip()}"}, 500)
     outcome(sess, ev, None)
     return h.send_json({"ok": True})
 
@@ -73,12 +82,14 @@ class NotifyProvider(Provider):
         provider is active for this pod."""
         if not cfg.get("enabled"):
             return False
-        cmd = list(cfg.get("command") or ["notify-send", "-a", "apod"])
-        if not shutil.which(cmd[0]):
-            out["context"].append(f"apod-notify is unavailable: {cmd[0]} isn't installed on the host.")
+        custom = bool(cfg.get("command")) or "urgent" in cfg
+        cmd = list(cfg.get("command") or COMMAND)
+        if not (shutil.which(cmd[0]) if custom else can_notify()):
+            out["context"].append(f"apod-notify is unavailable: {cmd[0]} isn't installed on the host"
+                                  + ("." if custom else ", nor PyGObject with a session bus."))
             return False
         # sess.cfg is saved with the session, so this survives a broker restart.
-        sess.cfg["notify"] = {"command": cmd, "urgent": list(cfg.get("urgent", ["-u", "critical"]))}
+        sess.cfg["notify"] = {"command": cmd, "urgent": list(cfg.get("urgent", URGENT)), "custom": custom}
         out["mounts"].append([str(CLIENT), "/usr/local/bin/apod-notify", "ro"])
         out["context"].append("apod-notify [--urgent] TEXT sends the user a desktop notification on the host: "
                               "use it when you finish a long task or need their input.")
