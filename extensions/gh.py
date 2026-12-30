@@ -1446,11 +1446,10 @@ class GhProvider(Provider):
                 out["warnings"].append(f"the project's remote github.com/{r} isn't in scope (gh alone covers origin and "
                                        f"its forks): add --scope gh:{r} to work with it")
         # gh:@public: every pod's, like a project entry, unless the identity leaves it out; written
-        # in a scope, it's there anyway. Always at read, whatever level it was written with.
+        # in a scope, it's there anyway. Always at read, whatever level it was written with (fixed).
         if cfg.get("public", True) is not False:
             sess.set_entry("gh", PUBLIC, "read", implied=True)
         if PUBLIC in sess.entries("gh"):
-            sess.levels.setdefault("gh", {})[PUBLIC] = "read"
             out["context"].append(
                 "gh:@public is in scope: a public GitHub repository that no other gh: entry names is at read "
                 "(view, list, API and GraphQL reads, git fetches); private and internal ones aren't.")
@@ -1644,6 +1643,7 @@ scope_kind("gh", provider="gh", parse=_repo_value, remote=github_repo,
                    ("write", "open and edit PRs, push branches, sign commits", _gh(WRITE)),
                    ("maintain", "merge and review PRs, CI runs, push the default branch and tags", _gh(MAINTAIN))],
            default="write", project=project_repos, implied=lambda cfg: True, level=_public_level,
+           fixed={PUBLIC: "read"},
            help="gh:OWNER/REPO, gh:OWNER (every repository of OWNER); gh alone: the project's origin and its forks; "
                 "gh:@public: every public repository, at read (in every pod unless [gh] public = false)")
 scope_kind("gh-owner", provider="gh", parse=_gh_value,

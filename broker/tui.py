@@ -5,7 +5,8 @@ import re
 import elevate
 import herdr
 import settings
-from core import PATHS, BrokerError, client, fmt_scope, fmt_target, fmt_time, fmt_window, now
+from core import (PATHS, SCOPES, BrokerError, client, fmt_scope, fmt_target, fmt_time, fmt_window, now,
+                  parse_scope)
 
 TUI_VIEWS = ["requests", "sessions", "grants"]
 
@@ -328,15 +329,18 @@ def tui_buttons(view, item, mouse=True, marked=()):
             b.append(("x", "Dismiss"))
         b.append(("y", "Copy"))
     elif view == "sessions" and item and item.get("window"):
-        b = [("x", "Revoke")]
-    elif view == "sessions" and item and "value" in item:
-        b = [("x", "Remove")]
+        b = [("x", "Revoke"), ("a", "Add scope")]
+    elif view == "sessions" and item:
+        b = [("a", "Add scope")]
+        if "value" in item:
+            b += ([("e", "Change")] if item["kind"] != "granted" else []) + [("x", "Remove")]
     elif view == "grants" and item:
         b = [("x", "Remove")]
     return b + [("m", "Select text" if mouse else "Mouse on"), ("\t", "Next view"), ("q", "Quit")]
 
 
-FOOTER_FIRST = "awspdqxc *y\tm"  # which footer buttons stay when not all fit, the first first
+PROMPT_BUTTONS = [("\n", "Save"), ("\x1b", "Cancel")]  # the footer's while you write a scope entry
+FOOTER_FIRST = "\n\x1bawspdqexc *y\tm"  # which footer buttons stay when not all fit, the first first
 
 
 def footer_fit(buttons, width):
@@ -416,6 +420,94 @@ def edit_item(st, edit):
     return next(e for e in st["pending"] if e["id"] == edit[0])
 
 
+def scope_prompt(st, item, change=False):
+    """The prompt for a scope entry of the selected row's session: a new one, or (change) the
+    selected entry, to edit. None if the session is gone."""
+    sid = item.get("session") or item["id"]
+    s = next((s for s in st["sessions"] if s["id"] == sid), None)
+    if s is None:
+        return None
+    text, replace = "", None
+    if change:
+        kind, v = item["kind"], item["value"]
+        lv = (s.get("levels") or {}).get(kind, {}).get(v) if kind in SCOPES and SCOPES[kind].leveled else None
+        text, replace = fmt_scope(kind, v) + (f":{lv}" if lv else ""), [kind, v]
+    return {"session": sid, "name": s.get("name") or s["identity"], "project": s["project"],
+            "defaults": s.get("defaults") or {}, "replace": replace, "text": text, "pos": len(text), "error": ""}
+
+
+def edit_text(text, pos, k):
+    """TEXT and the cursor's place in it after key K (a curses key code, or a character that isn't
+    ASCII, see read_char): the usual line editing. Ctrl+W deletes back to the last separator, so a
+    level or a name at a time."""
+    import curses
+    if isinstance(k, str):
+        return text[:pos] + k + text[pos:], pos + len(k)
+    if k in (curses.KEY_LEFT, 2):
+        return text, max(0, pos - 1)
+    if k in (curses.KEY_RIGHT, 6):
+        return text, min(len(text), pos + 1)
+    if k in (curses.KEY_HOME, 1):
+        return text, 0
+    if k in (curses.KEY_END, 5):
+        return text, len(text)
+    if k in (curses.KEY_BACKSPACE, 8, 127):
+        return text[:max(0, pos - 1)] + text[pos:], max(0, pos - 1)
+    if k in (curses.KEY_DC, 4):
+        return text[:pos] + text[pos + 1:], pos
+    if k == 21:  # Ctrl+U
+        return text[pos:], 0
+    if k == 23:  # Ctrl+W
+        keep = re.sub(r"[^:/ ]*[:/ ]*$", "", text[:pos]) if text[:pos][-1:] in (":", "/", " ") else \
+            re.sub(r"[^:/ ]+$", "", text[:pos])
+        return keep + text[pos:], len(keep)
+    if 32 <= k < 127:
+        return text[:pos] + chr(k) + text[pos:], pos + 1
+    return text, pos
+
+
+def read_char(k, getch):
+    """Key K, or the character it starts: getch gives one that isn't ASCII (in a folder's name) as
+    its UTF-8 bytes, one at a time."""
+    more = 1 if 0xc2 <= k <= 0xdf else 2 if 0xe0 <= k <= 0xef else 3 if 0xf0 <= k <= 0xf4 else 0
+    if not more:
+        return k
+    c = bytes(b for b in [k] + [getch() for _ in range(more)] if 0 <= b < 256).decode(errors="replace")
+    return c if c.isprintable() else "\ufffd"
+
+
+def scope_hint(text, defaults):
+    """What to write next, or what the entry written so far means: the kinds, then the kind's values
+    and levels, the level it would be at marked. DEFAULTS: the session's level per kind."""
+    prefix = text.strip().partition(":")[0].lower()
+    k = SCOPES.get(prefix)
+    if ":" not in text or not k or not k.entry:
+        kinds = [p for p, x in SCOPES.items() if x.entry]
+        return "KIND:VALUE[:LEVEL], kinds: " + ", ".join([p for p in kinds if p.startswith(prefix)] or kinds)
+    if not k.leveled:
+        return f"{k.help or prefix + ':VALUE'} · no levels"
+    try:
+        _, v, lv = parse_scope(text)
+    except Exception:  # noqa: BLE001 (half written: an extension's parse may fail on it any way it likes)
+        v, lv = "", None
+    lv = k.fixed.get(v) or lv or defaults.get(prefix) or k.default
+    return "levels: " + ", ".join(f"[{x}]" if x == lv else x for x in k.levels) + f" · {k.help or prefix + ':VALUE'}"
+
+
+def prompt_lines(prompt, width):
+    """The prompt's lines, [(text, style)], and the cursor's (line, column). A long entry scrolls
+    sideways to keep the cursor in view."""
+    head = f"{'Change ' + fmt_scope(*prompt['replace']) + ' in' if prompt['replace'] else 'Add to the scope of'} " \
+           f"{prompt['name']} · {prompt['project']} (until its pod exits)"
+    room = max(1, width - 3)  # "> ", and the cursor after the last character
+    left = max(0, prompt["pos"] - room + 1)
+    last = (prompt["error"], "bad") if prompt["error"] else (scope_hint(prompt["text"], prompt["defaults"]), "dim")
+    import textwrap
+    more = textwrap.wrap(last[0], max(20, width - 2))[:3] or [""]
+    return [(head, "head"), ("> " + prompt["text"][left:left + room], "")] + [(x, last[1]) for x in more], \
+        (1, 2 + prompt["pos"] - left)
+
+
 def run(scr, style, status, wrong=""):
     """The TUI: `style` how it notifies (notify_style), `status` whether its terminal shows "needs
     you" (shows_status), `wrong` what's wrong with its settings, shown while nothing else is said."""
@@ -450,6 +542,7 @@ def run(scr, style, status, wrong=""):
     if status:
         poll["tui_status"] = True
     shown = None  # the status last written to the terminal
+    prompt = None  # the scope entry being written (scope_prompt): keys go to it
     press = curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED
     wheel_up = getattr(curses, "BUTTON4_PRESSED", 0)
     wheel_down = getattr(curses, "BUTTON5_PRESSED", 0)
@@ -540,6 +633,9 @@ def run(scr, style, status, wrong=""):
         room = max(6, h - 9 if privileged else (h - 5) // 2)
         detail = tui_detail(item, st, w, room) if view == "requests" and item else []
         whole = not privileged or detail == tui_detail(item, st, w)
+        cursor = None
+        if prompt:
+            detail, cursor = prompt_lines(prompt, w - 2)
         list_h = max(1, h - 5 - (len(detail) + 1 if detail else 0))
         for i, (key, text, style) in enumerate(tui_lines(sections, sel, tops, list_h)):
             attr = styles.get(style, 0)
@@ -553,10 +649,17 @@ def run(scr, style, status, wrong=""):
             y = h - 2 - len(detail)
             put(y - 1, 0, "─" * w, curses.A_DIM)
             for i, line in enumerate(detail):
-                put(y + i, 1, line, curses.A_BOLD if i == 0 else 0)
+                if prompt:
+                    put(y + i, 1, line[0], styles[line[1]])
+                else:
+                    put(y + i, 1, line, curses.A_BOLD if i == 0 else 0)
+            if cursor:
+                at = prompt["text"][prompt["pos"]:prompt["pos"] + 1] or " "
+                put(y + cursor[0], 1 + cursor[1], at, curses.A_REVERSE)
         marked_evs = [e for e in st["pending"] if e["id"] in marked] if st else []
-        buttons = [(key, f" {({chr(9): 'Tab', ' ': 'Space'}).get(key, key)} {label} ")
-                   for key, label in tui_buttons(view, item, mouse, marked_evs)]
+        names = {chr(9): "Tab", " ": "Space", "\n": "Enter", "\x1b": "Esc"}
+        buttons = [(key, f" {names.get(key, key)} {label} ")
+                   for key, label in (PROMPT_BUTTONS if prompt else tui_buttons(view, item, mouse, marked_evs))]
         x = 1
         for key, text in footer_fit(buttons, w - 2):
             put(h - 1, x, text, styles["button"] if key not in (chr(9), "q") else curses.A_DIM | curses.A_REVERSE)
@@ -578,7 +681,7 @@ def run(scr, style, status, wrong=""):
                 k = curses.KEY_DOWN
             elif bstate & press:
                 what = next((t for y, x0, x1, t in hits if y == my and x0 <= mx < x1), None)
-                if what is None:
+                if what is None or (prompt and what[0] != "key"):
                     continue
                 if what[0] == "view":
                     view, sel, tops = what[1], None, {}
@@ -592,6 +695,32 @@ def run(scr, style, status, wrong=""):
                 k = ord(what[1])
             else:
                 continue
+        if prompt:
+            # Everything typed or pasted meanwhile, without a poll and a redraw for each character.
+            scr.timeout(0)
+            while k not in (-1, 10, 13, 27, curses.KEY_ENTER, curses.KEY_MOUSE, curses.KEY_RESIZE):
+                prompt["text"], prompt["pos"] = edit_text(prompt["text"], prompt["pos"], read_char(k, scr.getch))
+                prompt["error"] = ""
+                k = scr.getch()
+            scr.timeout(1000)
+            if k in (10, 13, 27, curses.KEY_ENTER):
+                # The rest of a paste of several lines, or of Alt+a key (Esc, then the key): not keys
+                # for the list (x removes, q quits).
+                curses.flushinp()
+            if k == 27:
+                prompt = None
+            elif k in (10, 13, curses.KEY_ENTER) and prompt["text"].strip():
+                try:
+                    r = client("/scope/set", {"session": prompt["session"], "entry": prompt["text"],
+                                              "replace": prompt["replace"]})
+                    sel = ("e", prompt["session"], r["kind"], r["value"])
+                    msg, msg_t = f"{r['entry']} is in the scope of {prompt['name']}", now()
+                    prompt = None
+                except (OSError, BrokerError, ValueError) as e:  # what you wrote stays, to correct it
+                    prompt["error"] = str(e)
+                    if prompt["error"].startswith("unknown admin call"):
+                        prompt["error"] = "the running broker is from an older apod: run apod broker restart"
+            continue
         ch = chr(k) if 0 < k < 256 else ""
         try:
             if edit:
@@ -678,6 +807,8 @@ def run(scr, style, status, wrong=""):
             elif view == "sessions" and item and ch == "x" and item.get("window"):
                 client("/windows/revoke", {"id": item["id"]})
                 msg, msg_t = f"revoked ssh:{item['target']}: its connections are closed", now()
+            elif view == "sessions" and item and (ch == "a" or ch == "e" and item.get("kind", "granted") != "granted"):
+                prompt = scope_prompt(st, item, change=ch == "e")
             elif view == "sessions" and item and ch == "x" and "value" in item:
                 client("/scope/remove", item)
                 msg, msg_t = f"removed {item['value']} from session {item['session']}", now()

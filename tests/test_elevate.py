@@ -281,6 +281,21 @@ class ElevateTest(unittest.TestCase):
         self.admin("revoke", self.admin("windows").stdout.split()[0])
         self.finish(self.elevate(sess, "run", "ssh:qhost", "--", "id"), 1)
 
+    def test_changing_the_entry_to_another_host_ends_its_window(self):
+        """As taking the entry out does (the TUI's e, /scope/set)."""
+        sess = self.register("--elevate", "ssh:qhost=1m")
+        self.assertIn("qhost", self.admin("windows").stdout)
+
+        def change(entry, old):
+            body = {"session": sess["id"], "entry": entry, "replace": ["ssh", old]}
+            code = f"import sys; sys.path.insert(0, {str(HERE / 'broker')!r}); import core; core.client('/scope/set', {body!r})"
+            r = subprocess.run([sys.executable, "-c", code], env=self.env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        change(f"ssh:{ME}@qhost", f"{ME}@qhost")  # the same: nothing ends
+        self.assertIn("qhost", self.admin("windows").stdout)
+        change("ssh:other", f"{ME}@qhost")
+        self.assertEqual(self.admin("windows").stdout, "")
+
     def test_nothing_outlives_the_session_or_the_broker(self):
         sess = self.register("--elevate", "ssh:qhost=1m")
         run = self.elevate(sess, "run", "ssh:qhost", "--", "sleep", "61.5")

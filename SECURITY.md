@@ -261,7 +261,8 @@ The broker turns each request into actions and targets, and checks them before a
   adding `workflow` lets every pod with `write` on the account's repositories push workflow
   changes, and so reach their Actions secrets.
 - **You can withdraw approvals:** approvals for a session end with the pod, and you can remove a
-  scope entry or grant in the TUI. Approvals for an identity (scope entries with their levels, and
+  scope entry or grant in the TUI, or lower an entry's level (it adds and raises them too: only
+  you can, the pod has no access to the broker's admin socket). Approvals for an identity (scope entries with their levels, and
   actions) are kept in `~/.local/state/apod/broker/grants.json` and apply to that identity's later
   launches, its actions to its running pods too; `apod broker grants rm` removes one.
 

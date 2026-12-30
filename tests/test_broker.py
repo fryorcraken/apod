@@ -3279,6 +3279,162 @@ class BrokerTest(unittest.TestCase):
         self.admin("deny", eid)
         p.communicate(timeout=10)
 
+    def scope_set(self, sess, entry, replace=None):
+        return unix_post(str(self.P.admin_sock), "/scope/set", {"session": sess["id"], "entry": entry, "replace": replace})
+
+    def test_scope_of_a_running_session(self):
+        """/scope/set (the TUI's a and e): an entry added to a running session, at exactly the level
+        written, lower than before too, or in another's place; saved with the session, and only
+        for it. Refused: what the kind can't mean, and what only a launch can set up."""
+        sess = self.register("dev", ["gh:acme/widget"])
+        self.gh("pr", "view", "3", "-R", "other/secret", sess=sess, expect=1)
+        status, r = self.scope_set(sess, " gh:Other/Secret:read ")
+        self.assertEqual((status, r), (200, {"kind": "gh", "value": "other/secret", "entry": "gh:other/secret:read"}))
+        self.ran("pr", "view", "3", "-R", "other/secret", sess=sess)
+        self.assertIn("gh:other/secret read", self.gh("auth", "status", sess=sess).stdout)
+        r = self.gh("issue", "comment", "1", "-R", "other/secret", "--body", "x", sess=sess, expect=1)
+        self.assertIn("needs triage on gh:other/secret, which is read", r.stderr)
+        # Lowered, in its place.
+        order = list(self.levels(sess))
+        self.assertEqual(self.scope_set(sess, "gh:acme/widget:read", ["gh", "acme/widget"])[0], 200)
+        self.assertEqual(list(self.levels(sess)), order)
+        r = self.gh("pr", "create", "--title", "t", "--body", "b", sess=sess, expect=1)
+        self.assertIn("needs write on gh:acme/widget, which is read", r.stderr)
+        # Without a level: the session's default. Another value: the old entry goes.
+        self.assertEqual(self.scope_set(sess, "gh:acme/other", ["gh", "other/secret"])[1]["entry"], "gh:acme/other:write")
+        self.assertNotIn("gh:other/secret", self.levels(sess))
+        # An implied entry becomes a written one; gh:@public stays at read.
+        self.assertEqual(self.scope_set(sess, "gh:@public:maintain", ["gh", "@public"])[1]["entry"], "gh:@public:read")
+        self.assertEqual(self.levels(sess)["gh:@public"], "read")
+        saved = json.loads((self.P.sessions_state / f"{sess['id']}.json").read_text())
+        self.assertEqual(saved["levels"]["gh"]["acme/other"], "write")
+        self.assertNotIn("gh:acme/other", self.levels(self.sess))
+        before = self.levels(sess)
+        for entry, replace, why in (("gh:o/r:wrte", None, "gh has no level wrte"), ("nope:x", None, "no extension provides"),
+                                    ("gh", None, "gh alone is worked out at launch"),
+                                    (f"rad:{RID}", None, "the rad extension is off for this pod: nothing in scope"),
+                                    ("gh:o/r", ["gh", "gone/gone"], "gh:gone/gone is no longer in this session's scope")):
+            status, r = self.scope_set(sess, entry, replace)
+            self.assertEqual(status, 400, entry)
+            self.assertIn(why, r["error"])
+        self.assertIn("no session", self.scope_set({"id": "gone"}, "gh:o/r")[1]["error"])
+        self.assertEqual(self.levels(sess), before)
+
+    def test_tui_scope_prompt(self):
+        """The pieces of the TUI's scope prompt: buttons, line editing, hints."""
+        import curses
+        tui = self.tui()
+        s = {"id": "s1", "name": "", "identity": "me", "project": "/p", "levels": {"gh": {"o/r": "read"}}}
+        st = {"sessions": [s]}
+        entry = {"session": "s1", "kind": "gh", "value": "o/r"}
+        keys = lambda item: [k for k, _ in tui.tui_buttons("sessions", item)][:-3]
+        self.assertEqual(keys(s), ["a"])
+        self.assertEqual(keys(entry), ["a", "e", "x"])
+        self.assertEqual(keys(dict(entry, kind="granted")), ["a", "x"])
+        self.assertEqual(keys(None), [])
+        self.assertIsNone(tui.scope_prompt({"sessions": []}, entry))
+        self.assertEqual(tui.scope_prompt(st, s)["text"], "")
+        t = ("gh:o/r:read", 11)
+        for k, want in ((23, ("gh:o/r:", 7)), (ord("x"), ("gh:o/r:x", 8)), (127, ("gh:o/r:", 7)), (23, ("gh:o/", 5)),
+                        (curses.KEY_HOME, ("gh:o/", 0)), (curses.KEY_DC, ("h:o/", 0)), (curses.KEY_LEFT, ("h:o/", 0)),
+                        (curses.KEY_END, ("h:o/", 4)), (21, ("", 0)), (curses.KEY_UP, ("", 0))):
+            t = tui.edit_text(*t, k)
+            self.assertEqual(t, want)
+        # A character that isn't ASCII comes as its UTF-8 bytes.
+        rest = iter("é".encode()[1:])
+        self.assertEqual(tui.edit_text("/a:sign", 2, tui.read_char("é".encode()[0], lambda: next(rest))), ("/aé:sign", 3))
+        self.assertEqual(tui.read_char(ord("x"), None), ord("x"))
+        # A long entry scrolls sideways: the cursor stays in view.
+        p = dict(tui.scope_prompt(st, s), text="gh:" + "x" * 100, pos=103)
+        lines, (row, col) = tui.prompt_lines(p, 40)
+        self.assertLess(col, 40)
+        self.assertLessEqual(len(lines[row][0]), 40)
+        # With the extensions loaded, as the TUI has them (their own process: they register once).
+        code = textwrap.dedent(f"""\
+            import sys
+            sys.path.insert(0, {str(HERE / "broker")!r})
+            import core
+            core.load_extensions()
+            import tui
+            st = {{"sessions": [{s!r}]}}
+            assert tui.scope_prompt(st, {entry!r}, True)["text"] == "gh:o/r:read"
+            assert "gh, gh-owner" in tui.scope_hint("", {{}}), tui.scope_hint("", {{}})
+            for text, lv in (("gh:o/r", "triage"), ("gh:o/r:maintain", "maintain"), ("gh:@public:write", "read"),
+                             ("gh:o/r:wri", "triage")):
+                assert f"[{{lv}}]" in tui.scope_hint(text, {{"gh": "triage"}}), tui.scope_hint(text, {{"gh": "triage"}})
+            assert "no levels" in tui.scope_hint("ssh:nas", {{}})
+            # An extension's parse that fails on a half-written value doesn't end the TUI.
+            core.scope_kind("num", parse=int, levels=[("read", "", [])], default="read")
+            assert "[read]" in tui.scope_hint("num:x", {{}})
+            # A new value takes the old one's place; one that's there already keeps its own.
+            sess = core.Session({{"scope": {{"gh": ["a/a", "b/b", "c/c"]}}, "levels": {{"gh": {{"b/b": "maintain"}}}}}})
+            sess.put_entry("gh", "d/d", "read", ("gh", "b/b"))
+            assert sess.scope["gh"] == ["a/a", "d/d", "c/c"] and sess.levels["gh"] == {{"d/d": "read"}}
+            sess.put_entry("gh", "c/c", "triage", ("gh", "a/a"))
+            assert sess.scope["gh"] == ["d/d", "c/c"] and sess.levels["gh"]["c/c"] == "triage"
+            sess.put_entry("gh", "c/c", "read", ("gh", "c/c"))
+            assert sess.scope["gh"] == ["d/d", "c/c"] and sess.levels["gh"]["c/c"] == "read"
+            sess.put_entry("ssh", "nas", None, ("gh", "d/d"))
+            assert sess.scope == {{"gh": ["c/c"], "ssh": ["nas"]}}
+            # Lowering or replacing an entry ends what earlier requests left open: a one-off
+            # approval's window, and a fetch's later rounds.
+            sess = core.Session({{"id": "s", "scope": {{"gh": ["o/r", "o/x"]}}, "levels": {{"gh": {{"o/r": "triage", "o/x": "read"}}}}}})
+            for v in ("o/r", "o/x"):
+                sess.temp[("gh", v)] = (core.now() + 120, "write")
+            sess.put_entry("gh", "o/r", "read")
+            assert sess.level_of(("gh", "o/r")) == "read" and sess.level_of(("gh", "o/x")) == "write"
+            fetch = core.Request("github", "git fetch github.com/o/x")
+            core.EVENTS.append({{"session": "s", "request": fetch.display, "ts": core.now(), "decision": "allowed",
+                                "targets": [["gh", "o/x"]]}})
+            sess.put_entry("gh", "o/r", "write")
+            assert core.recently_allowed(sess, fetch)
+            sess.put_entry("gh", "o/y", "read", ("gh", "o/x"))
+            assert not core.recently_allowed(sess, fetch) and sess.level_of(("gh", "o/x")) is None
+            """)
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                           env=dict(os.environ, **self.layout_env))
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_tui_changes_scope(self):
+        """In the TUI's sessions view, a adds an entry to the selected session and e changes one."""
+        import fcntl
+        import pty
+        import select
+        import struct
+        import termios
+        sess = self.register("dev", ["gh:acme/widget"])
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 160, 0, 0))
+        ui = subprocess.Popen([sys.executable, BROKER, "ui"], stdin=slave, stdout=slave, stderr=slave,
+                              env=dict(self.env, TERM="xterm-256color", APOD_BROKER_NOTIFY="none"), start_new_session=True)
+        os.close(slave)
+        self.addCleanup(os.close, master)
+        self.addCleanup(ui.wait, 5)
+        self.addCleanup(ui.terminate)
+
+        def send_until(keys, text, timeout=5):
+            out, end = b"", time.time() + timeout
+            os.write(master, keys)
+            while time.time() < end and text not in out:
+                if select.select([master], [], [], 0.1)[0]:
+                    out += os.read(master, 65536)
+            self.assertIn(text, out)
+        send_until(b"2", b"Add scope")
+        # The last session is this one (the newest).
+        send_until(b"G", b"\x1b")
+        send_until(b"a", b"Add to the scope of")
+        send_until(b"gh:other/secret:wrte\r", b"gh has no level wrte")  # what's written stays, to correct
+        send_until(b"\x17read\rxxx", b"is in the scope of")  # the rest of a paste isn't keys for the list
+        self.assertEqual(self.levels(sess).get("gh:other/secret"), "read")
+        send_until(b"e", b"Change gh:other/secret in")  # the new entry is selected
+        send_until(b"\x17triage\r", b"triage is in the scope of")
+        self.assertEqual(self.levels(sess)["gh:other/secret"], "triage")
+        send_until(b"e", b"Change gh:other/secret in")
+        send_until(b"q\x1bx", b"Quit")  # q is text here; Esc (or Alt+x) cancels, and changes nothing
+        self.assertEqual(self.levels(sess)["gh:other/secret"], "triage")
+        os.write(master, b"q")
+        self.assertEqual(ui.wait(timeout=5), 0)
+
     def test_tui_with_only_the_bell_leaves_notify_send_on(self):
         """A TUI that only rings the bell (APOD_BROKER_NOTIFY=bell, or a terminal apod doesn't know)
         shows no desktop notification, so the broker still sends its own."""

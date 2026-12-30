@@ -1259,7 +1259,8 @@ BASH_DEFAULT_TIMEOUT_MS = "330000"   # 5m30s: a little more than the wait
   terminals that pass it on. With requests marked, `a`, `s`, `p` and `d` decide them all, whichever
   row is selected.
 - **View 2** lists sessions with their scope, each entry with its level, grants, and the open windows
-  on privileged hosts with the time left; `x` removes one (revokes a window). **View 3** lists the approvals saved for identities; `x` removes one.
+  on privileged hosts with the time left; `x` removes one (revokes a window), `a` and `e`
+  [add and change scope entries](#changing-a-running-pods-scope). **View 3** lists the approvals saved for identities; `x` removes one.
 - Tab or `1`–`3` switch views, `q` quits. The mouse works: click a tab, a row, or a footer button
   (each shows its key); the wheel scrolls.
 - To select text, hold Shift while you drag, or press `m` to hand the mouse to the terminal (`m`
@@ -1284,6 +1285,26 @@ BASH_DEFAULT_TIMEOUT_MS = "330000"   # 5m30s: a little more than the wait
   app's alert takes you to the TUI. While it's open, the broker doesn't mark the agent's
   terminal (see [History, resume and herdr](#history-resume-and-herdr)). `herdr = false` in `config.toml`'s
   `[terminal]` turns it off (`APOD_HERDR=0` for one run).
+
+<a id="changing-a-running-pods-scope"></a>**Changing a running pod's scope.** In the TUI's view 2,
+`a` adds an entry to the selected session, and `e` changes the selected one: its level, up or
+down, or what it names. Write it as for `--scope` (`gh:acme/widget:triage`); the kinds, then the
+kind's levels, show below, with the level it would get in brackets. Enter saves, Esc cancels.
+
+- It applies from the pod's next request, until the pod exits, and only to that session: for later
+  launches, put it in the identity's `scope`. A request already waiting still needs your answer.
+  The agent isn't told; `gh auth status` in the pod shows it.
+- A more specific entry still wins: with `gh:acme/widget:write` in the scope, lowering `gh:acme`
+  to `read` leaves the widget at `write`.
+- An entry for a [privileged host](#privileged-hosts-root-for-one-command-or-for-a-while) only lets the
+  pod ask, as at launch. Changing such an entry to another host ends its open windows, as `x` does.
+- An extension is set up when the pod starts. An entry for one that's off in this pod is refused:
+  relaunch, or `apod resume`, with `--scope`. So is a kind alone (`gh`, `rad`), which the launch
+  works out from the checkout.
+- For the same reason, what the launch prepared from the scope stays as it was: git doesn't start
+  signing by default in a repository you raise to `write` (`git commit -S` works), and the pod's
+  ssh has neither the host key nor the `User` of a host you add (it asks about the key; use
+  `ssh USER@HOST`, with `ssh:USER@HOST` in the scope).
 
 Requests and sessions show the agent session's name when it has one (Claude Code's `/rename`),
 else the identity. Approve by the actions and targets listed, not by the one-line summary, which

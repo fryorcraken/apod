@@ -230,7 +230,7 @@ class ScopeKind:
 
     def __init__(self, prefix, provider="", parse=None, covers=None, grant=None, label=None, entry=True, help="",
                  remote=None, levels=None, actions=None, default=None, setting=True, project=None, implied=None,
-                 levels_of=None, level=None, former_levels=()):
+                 levels_of=None, level=None, former_levels=(), fixed=None):
         self.prefix, self.provider, self.entry, self.help, self.remote = prefix, provider, entry, help, remote
         self._parse, self._covers, self._grant, self._label = parse, covers, grant, label
         # A kind without levels has one, unnamed: in scope allows its actions.
@@ -242,6 +242,7 @@ class ScopeKind:
         self.setting, self.project, self.implied = setting, project, implied
         self.levels_of, self.level = levels_of, level
         self.former_levels = [lv.lower() for lv in former_levels]
+        self.fixed = dict(fixed or {})
 
     @property
     def table(self):
@@ -279,7 +280,7 @@ LEVEL_ADDS = collections.defaultdict(list)  # prefix -> [(level, actions)], adde
 
 def scope_kind(prefix, *, parse=None, covers=None, grant=None, label=None, entry=True, help="", provider="",
                remote=None, levels=None, actions=None, default=None, setting=True, project=None, implied=None,
-               levels_of=None, level=None, former_levels=()):
+               levels_of=None, level=None, former_levels=(), fixed=None):
     """Declare a scope kind, written PREFIX:VALUE[:LEVEL] in an identity's scope list and --scope. A
     request's target (PREFIX, value) is in scope when an entry covers it: covers(entry, value),
     by default a shell-style pattern match, case-insensitive.
@@ -295,7 +296,8 @@ def scope_kind(prefix, *, parse=None, covers=None, grant=None, label=None, entry
     level(sess, value) -> a level or None: a target's level besides what the entries give (the
     only one for entry=False kinds, which aren't written in the scope). former_levels: levels the
     kind no longer has, still accepted in an entry and ignored (it then gets the kind's default),
-    so that identities and saved approvals written with them keep working.
+    so that identities and saved approvals written with them keep working. fixed: {value: level},
+    entries always at that level, whatever level they're written with (gh:@public, at read).
 
     parse(value) normalizes an entry as written; grant(value) -> (prefix, value) is the entry
     that approving a target for the session adds (default: the target itself); label(value) is
@@ -315,7 +317,8 @@ def scope_kind(prefix, *, parse=None, covers=None, grant=None, label=None, entry
     if levels and actions:
         raise BrokerError(f"scope kind {prefix}: a kind with levels lists its actions in them")
     SCOPES[prefix] = k = ScopeKind(prefix, provider, parse, covers, grant, label, entry, help, remote, levels,
-                                   actions, default, setting, project, implied, levels_of, level, former_levels)
+                                   actions, default, setting, project, implied, levels_of, level, former_levels,
+                                   fixed)
     for lv, acts in LEVEL_ADDS.pop(prefix, []):
         level_actions(prefix, lv, acts)
     return k
@@ -579,6 +582,7 @@ class Session:
         # The identity's additions to its role (identity.toml allow, deny).
         self.extra = {k: list((self.extra or {}).get(k, [])) for k in ("allow", "deny")}
         self.temp = {}  # (kind, value) -> (expiry, level), from a one-off approval that spans two requests
+        self.withdrawn = []  # (time, covers(target)) of entries removed or lowered (withdraw)
 
     def data(self):
         return {k: getattr(self, k) for k in self.FIELDS}
@@ -646,8 +650,8 @@ class Session:
         """Add a scope entry at a level (None: the session's default for its kind). An entry
         written (or approved) replaces a project entry the pod got without asking for it;
         otherwise the higher level stays."""
-        level = level or self.default_of(prefix)
         k = SCOPES.get(prefix)
+        level = (k.fixed.get(v) if k else None) or level or self.default_of(prefix)
         lst, key = self.scope.setdefault(prefix, []), f"{prefix}:{v}"
         if v in lst:
             was = key in self.implied
@@ -660,6 +664,34 @@ class Session:
             self.implied.append(key)
         elif not implied and key in self.implied:
             self.implied.remove(key)
+
+    def put_entry(self, prefix, v, level=None, replace=None):
+        """What the user writes for the running session: the entry at exactly that level (None: the
+        session's default for its kind), lower than it was too, in place of the entry REPLACE
+        ((prefix, value)) if given. Requests are judged without LOCK, meanwhile: the entry is never
+        missing (a broader one would count) nor at another level than the old or the new one."""
+        k = SCOPES.get(prefix)
+        old = replace if replace and replace[1] in self.scope.get(replace[0], []) else None
+        if old == (prefix, v):
+            old = None
+        lst = list(self.scope.get(prefix, []))
+        level = (k.fixed.get(v) if k else None) or level or self.default_of(prefix)
+        lowered = v in lst and k and k.rank(level) < k.rank(self.entry_level(prefix, v))
+        self.levels.setdefault(prefix, {})[v] = level
+        if f"{prefix}:{v}" in self.implied:
+            self.implied.remove(f"{prefix}:{v}")
+        if v in lst:
+            if old and old[0] == prefix:
+                lst.remove(old[1])
+        elif old and old[0] == prefix:
+            lst[lst.index(old[1])] = v  # in its place, so it doesn't move in the TUI
+        else:
+            lst.append(v)
+        self.scope[prefix] = lst
+        if lowered:
+            self.withdraw(prefix, v)
+        if old:
+            self.remove_entry(*old)
 
     def add_scope(self, t, level=None):
         """What approving target t for the session adds: its entry (the kind's grant), at a level."""
@@ -693,6 +725,17 @@ class Session:
         self.levels.get(prefix, {}).pop(v, None)
         if f"{prefix}:{v}" in self.implied:
             self.implied.remove(f"{prefix}:{v}")
+        self.withdraw(prefix, v)
+
+    def withdraw(self, prefix, v):
+        """The user removed or lowered an entry: what earlier requests on its targets left open for
+        the ones that follow them (temp, recently_allowed) ends too."""
+        k = SCOPES.get(prefix)
+
+        def covers(t):
+            return t[0] == prefix and (t[1] == v or k is not None and k.covers(v, t[1]))
+        self.temp = {t: x for t, x in self.temp.items() if not covers(t)}
+        self.withdrawn.append((now(), covers))
 
     def entries(self, prefix):
         """The session's scope entries of one kind."""
@@ -938,11 +981,14 @@ def allowed(sess, action, target=None):
 
 def recently_allowed(sess, req, within=600):
     """Whether the same request (by its display) went through for this session in the last
-    `within` seconds: for the follow-up rounds of one operation, checked and logged once."""
+    `within` seconds: for the follow-up rounds of one operation, checked and logged once. Not
+    one from before the user withdrew the entry its targets were in scope by."""
     with LOCK:
-        events = list(EVENTS)
+        events, withdrawn = list(EVENTS), list(sess.withdrawn)
     return any(e["session"] == sess.id and e["request"] == req.display and now() - e["ts"] < within
-               and e["decision"].startswith(("allowed", "approved")) for e in events)
+               and e["decision"].startswith(("allowed", "approved"))
+               and not any(e["ts"] <= at and any(covers(t) for t in e["targets"]) for at, covers in withdrawn)
+               for e in events)
 
 
 def live_session(session_id):
@@ -1259,6 +1305,35 @@ def decide(eid, how, time=None):
             p.decision = how
             p.done.set()
         return ev
+
+
+def set_scope(sid, entry, replace=None):
+    """Add a scope entry, as the user writes it (KIND:VALUE[:LEVEL]), to a running session, or change
+    its level; REPLACE ([kind, value]): the entry it takes the place of. For the session only, like
+    an approval for it. Returns the entry as stored. Refused: the kind alone (its project entry is
+    worked out at launch, from the checkout), and a kind whose extension is off for the pod, which
+    is only set up at launch (its mounts, git config, keys): the entry would do nothing."""
+    prefix, v, level = parse_scope(entry)
+    if not v:
+        raise BrokerError(f"scope entry {entry.strip()!r}: {prefix} alone is worked out at launch; name what to add "
+                          f"({SCOPES[prefix].help or prefix + ':VALUE'})")
+    with LOCK:
+        sess = SESSIONS.get(sid)
+        if sess is None:
+            raise BrokerError(f"no session {sid} (it ended?)")
+        name = SCOPES[prefix].provider
+        if name in PROVIDERS and name not in (sess.cfg.get("_providers") or []):
+            why = (sess.cfg.get("_off") or {}).get(name)
+            raise BrokerError(f"the {name} extension is off for this pod" + (f": {why}" if why else "") +
+                              f". It's set up at launch: relaunch, or apod resume, with --scope {entry.strip()}")
+        if replace and replace[1] not in sess.scope.get(replace[0], []):
+            raise BrokerError(f"{fmt_scope(*replace)} is no longer in this session's scope")
+        sess.put_entry(prefix, v, level, tuple(replace) if replace else None)
+        if replace and replace[0] == "ssh" and list(replace) != [prefix, v]:
+            elevate().scope_removed(sess.id, replace[1])  # its windows on a privileged target end, as with x
+        sess.save()
+        lv = f":{sess.entry_level(prefix, v)}" if SCOPES[prefix].leveled else ""
+    return {"kind": prefix, "value": v, "entry": fmt_scope(prefix, v) + lv}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1957,6 +2032,8 @@ def admin_call(path, body):
                 g["identities"].pop(body["identity"])
             save_grants(g)
         return {"ok": True}
+    if path == "/scope/set":  # {session, entry, replace: [kind, value] or none}
+        return set_scope(body["session"], body["entry"], body.get("replace"))
     if path == "/scope/remove":
         with LOCK:
             sess = SESSIONS[body["session"]]
