@@ -321,8 +321,9 @@ The broker turns each request into actions and targets, and checks them before a
   An agent in the pod can use or exfiltrate all of these.
 - **What root does in its time.** Approving a command or a window on a privileged host limits when a
   pod gets in, not what it does there: root can leave a key, a cron job or a process that outlives
-  the window. The broker closes a connection to such a host that it signed no login for after about
-  two minutes, but a pod with a key of its own can come back, or connect by its own network. Nor
+  the window. The broker closes a connection to such a host that it signed no login for, 30
+  seconds after a request's time to be approved (`[broker] ask_timeout`: two minutes in all by
+  default), but a pod with a key of its own can come back, or connect by its own network. Nor
   does it cover what doesn't use the broker's ssh: an `[ssh-agent]` key, or sessions on the host
   outside apod.
 - **What happens after an ssh login.** Once logged in to a host in scope, the agent can do
