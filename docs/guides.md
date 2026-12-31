@@ -622,8 +622,9 @@ A pod with no ssh host in its scope has no ssh, and no `apod-elevate`: relaunch 
 One that has ssh can ask for any listed target; the request says when it's not in the scope.
 
 **You approve** in `apod broker`: `a` for this command only, `w` for a window (type another time over
-the one shown, then Enter), `d` to deny. There's no session or identity choice, and these requests
-can't be marked and decided with others. Or from a shell: `apod broker allow ID` for the command,
+the one shown, then Enter), `d` or Esc to deny. Enter denies too, until you move the highlight to
+another button. You can allow it only while the terminal is large enough to show all of it. There's
+no session or identity choice, and these requests can't be marked and decided with others. Or from a shell: `apod broker allow ID` for the command,
 `apod broker allow ID --for 20m` for a window. The agent's reason is shown as its own words: trust the
 command, not the reason.
 
@@ -1254,6 +1255,13 @@ BASH_DEFAULT_TIMEOUT_MS = "330000"   # 5m30s: a little more than the wait
   request's actions, targets and reason below. The waiting ones stay at the top: each list scrolls
   on its own, under its heading. `a` allows once, `s` for the session, `p` for the identity, `d`
   denies; then the next waiting request is selected, so you can work down the list.
+- Or answer as in Claude Code and opencode: Enter presses the highlighted button (the one in
+  brackets), Left and Right move the highlight, Esc denies. It starts at "Allow once", or at
+  "Deny" for a [privileged host](#privileged-hosts-root-for-one-command-or-for-a-while), and goes
+  back there for each request. Enter and Esc only count once a request has been selected for half
+  a second, so one meant for a request that just went doesn't answer the next. Esc itself takes
+  half a second, to tell it from the start of an arrow key on a slow connection (`ESCDELAY`, in
+  milliseconds, changes that).
 - To decide several at once, mark them: Space marks the selected one (or unmarks it) and moves
   down, `*` marks every waiting request (or, with some marked, none), Ctrl+click marks one in
   terminals that pass it on. With requests marked, `a`, `s`, `p` and `d` decide them all, whichever
@@ -1261,7 +1269,7 @@ BASH_DEFAULT_TIMEOUT_MS = "330000"   # 5m30s: a little more than the wait
 - **View 2** lists sessions with their scope, each entry with its level, grants, and the open windows
   on privileged hosts with the time left; `x` removes one (revokes a window), `a` and `e`
   [add and change scope entries](#changing-a-running-pods-scope). **View 3** lists the approvals saved for identities; `x` removes one.
-- Tab or `1`–`3` switch views, `q` quits. The mouse works: click a tab, a row, or a footer button
+- Tab or `1`–`3` switch views, `q` quits (Esc doesn't). The mouse works: click a tab, a row, or a footer button
   (each shows its key); the wheel scrolls.
 - To select text, hold Shift while you drag, or press `m` to hand the mouse to the terminal (`m`
   again takes it back). `y` copies the selected request's details (OSC 52: kitty, foot, Ghostty,
