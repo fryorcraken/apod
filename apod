@@ -1198,8 +1198,19 @@ fi
 # the work log folder, at each session start (new: started or /clear; saved: resumed or compacted)
 # and each prompt (saved), and apod reads it (resume_watch).
 resume_on=
-if [ -n "$osc7577_token" ] && [ -n "${setting[terminal.osc7577]}" ] && [ "$agent" = claude ]; then
-  resume_on=1
+if [ -n "$osc7577_token" ] && [ -n "${setting[terminal.osc7577]}" ] && [ "$agent" = claude ]; then resume_on=1; fi
+# The same hook, in a Herdr app terminal: apod labels the terminal with Claude's session file, for
+# OpenHerdr to show it as a chat (see chat_label). Claude in the pod can't: it has neither the
+# terminal's id nor herdr-core's socket.
+in_herdr_app() {
+  # Not in a multiplexer run inside one (HC_TERMINAL_ID is still set there): the terminal shows that.
+  # Nor without the terminal (apod run by a script or an agent in it): what it shows isn't this Claude.
+  [ -t 0 ] && [ -n "${setting[terminal.herdr]}" ] && [ -n "${HC_TERMINAL_ID:-}" ] && [ "$agent" = claude ] &&
+    [ -z "${TMUX:-}${STY:-}${ZELLIJ:-}${HERDR_PANE_ID:-}" ]
+}
+herdr_core=
+if in_herdr_app; then herdr_core=$(PATH=$PATH:$HOME/.local/bin; command -v herdr-core || command -v hc) || true; fi
+if [ -n "$resume_on$herdr_core" ]; then
   read -r -d '' sessionhook <<'EOF' || true
 i=$(cat); case $i in *'"agent_id"'*) exit 0 ;; esac
 v() { printf '%s\n' "$i" | sed -n "s/.*\"$1\" *: *\"\([^\"]*\)\".*/\1/p" | head -n 1; }
@@ -1446,6 +1457,8 @@ cleanup() {
   [ -z "$agentpid" ] || kill "$agentpid" 2>/dev/null
   [ -z "${sock:-}" ] || rm -f "$sock"
   [ -z "$bsid" ] || python3 "$apoddir/apod-broker" unregister "$bsid" 2>/dev/null || true
+  # Last: herdr-core may take a while, and a second signal meanwhile ends this function.
+  [ -z "${labelled:-}" ] || { [ -z "${watchpid:-}" ] || wait "$watchpid" 2>/dev/null || true; chat_label; }
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
@@ -1465,10 +1478,9 @@ if [ -n "$usebroker" ]; then
   fi
   # In a Herdr app terminal (herdr-core): the broker writes the terminal's status (OSC 7501) as
   # blocked while a request waits, so it needs the terminal's device. Only for claude, which writes
-  # its own status, so the app shows it as before once the request is decided. Not in a multiplexer
-  # run inside one (HC_TERMINAL_ID is still set there), which keeps the sequence to itself.
-  if [ -n "${setting[terminal.herdr]}" ] && [ -n "${HC_TERMINAL_ID:-}" ] && [ "$agent" = claude ] &&
-     [ -z "${TMUX:-}${STY:-}${ZELLIJ:-}${HERDR_PANE_ID:-}" ] && ttydev=$(tty 2>/dev/null); then
+  # its own status, so the app shows it as before once the request is decided. Not in a multiplexer,
+  # which keeps the sequence to itself.
+  if in_herdr_app && ttydev=$(tty 2>/dev/null); then
     regargs+=(--status-tty "$ttydev" --status-agent "$agent")
   fi
   for s in "${scopes[@]}"; do regargs+=(--scope "$s"); done
@@ -1767,6 +1779,7 @@ osc7577() {  # osc7577 clear | osc7577 argv ARG...: send one report to the termi
 }
 resume_report() {  # resume_report SESSION new|saved
   local me a resume
+  [ -n "$resume_on" ] || return 0
   # apod itself: the name, if PATH finds this one under it (where the terminal runs the command,
   # PATH is the user's shell's); else this script's path.
   me=$(realpath "${BASH_SOURCE[0]}")
@@ -1784,21 +1797,57 @@ resume_report() {  # resume_report SESSION new|saved
   done
   osc7577 argv "${resume[@]}" || true
 }
+# OpenHerdr (a phone app for herdr) shows a Herdr app terminal as a chat when these labels name its
+# Claude's session file, which it reads on the host: the one in the identity's home.
+chat_file() {  # chat_file SESSION: its file, into REPLY
+  local dir=$phome/.claude/projects f file
+  # Written with the first message: until then, where Claude will put it, if it stays in $proj.
+  file=$dir/${proj//[^A-Za-z0-9]/-}/$1.jsonl
+  if [ ! -f "$file" ]; then
+    # The pod writes these folders: no link, nor a name with control characters.
+    for f in "$dir"/*/"$1.jsonl"; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      no_control "$f"; [ "$REPLY" = "$f" ] || continue
+      file=$f; break
+    done
+  fi
+  REPLY=$file
+}
+chatfile=  # the file the label names
+chat_label() {  # chat_label SESSION: label the terminal; without one, take the labels off
+  local kind='' file='' limit=()
+  [ -n "$herdr_core" ] || return 0
+  if [ -n "${1:-}" ]; then kind=claude; chat_file "$1"; file=$REPLY; fi
+  chatfile=$file
+  if command -v timeout >/dev/null; then limit=(timeout 2); fi  # macOS has none
+  [ -z "${HC_TERMINAL_SOCKET:-}" ] || local -x HC_SOCKET=$HC_TERMINAL_SOCKET
+  "${limit[@]}" "$herdr_core" label "$HC_TERMINAL_ID" \
+    "openherdr.session.kind=$kind" "openherdr.session.value=$file" >/dev/null 2>&1 || true
+}
 # In the background while the pod runs: report again each time the hook in the pod says Claude is in
 # another session, or that its session now has a message; and record a session apod hadn't recorded,
 # for apod resume. What the pod wrote is only taken if it is a session id and a state.
 watchpid=
 resume_watch() {
   trap - EXIT INT TERM HUP
-  local last="$session $sstate" known=" $session " sid st
+  local last="$session $sstate" known=" $session " sid=$session st
   while sleep "${APOD_OSC7577_POLL:-1}"; do  # seconds (the tests' is shorter)
-    read_session "$wdir/.apod-session" && [ "$REPLY" != "$last" ] || continue
+    if ! read_session "$wdir/.apod-session" || [ "$REPLY" = "$last" ]; then
+      # The file labelled isn't there yet: label again if Claude wrote it in another folder (it
+      # works in a worktree, or the project's path is too long for the folder's name).
+      [ -n "$chatfile" ] && [ ! -f "$chatfile" ] || continue
+      chat_file "$sid"; [ "$REPLY" != "$chatfile" ] || continue
+      trap 'exit 0' TERM; chat_label "$sid"; trap - TERM
+      continue
+    fi
     last=$REPLY; sid=${REPLY% *}; st=${REPLY#* }
     if [ "$st" = saved ] && [[ $known != *" $sid "* ]]; then known+="$sid "; record_launch "$sid"; fi
     resume_report "$sid" "$st"
+    # Stopped meanwhile: only once herdr-core is done, or its label could land after the last clear.
+    trap 'exit 0' TERM; chat_label "$sid"; trap - TERM
   done
 }
-# The pod (podman run ARGS...), then exit with its status. With resume_on: the report before, the
+# The pod (podman run ARGS...), then exit with its status. With the hook: the report before, the
 # watch while it runs, and once it has ended, a clear: the user ended it. When apod gets SIGHUP or
 # SIGTERM (the terminal going away, or apod stopped), the trap stops the pod and exits, with no
 # clear: the session is what the terminal should bring back. podman runs in the background (stdin
@@ -1806,17 +1855,18 @@ resume_watch() {
 podpid=
 run_pod() {
   local st=0
-  if [ -n "$resume_on" ]; then
-    [ -z "$sstate" ] || resume_report "$session" "$sstate"
+  labelled=1  # before the first label: a signal during it takes it off too
+  if [ -n "$resume_on$herdr_core" ]; then
+    [ -z "$sstate" ] || { resume_report "$session" "$sstate"; chat_label "$session"; }
     resume_watch & watchpid=$!
   fi
   "$@" 0<&0 & podpid=$!
   wait "$podpid" || st=$?
   podpid=
-  if [ -n "$resume_on" ]; then
+  if [ -n "$watchpid" ]; then
     kill "$watchpid" 2>/dev/null || true; wait "$watchpid" 2>/dev/null || true; watchpid=
-    osc7577 clear || true
   fi
+  [ -z "$resume_on" ] || osc7577 clear || true
   exit "$st"
 }
 
@@ -1841,11 +1891,11 @@ else
   cmdline=("$image" bash -lc "$unstop"'gh auth setup-git >/dev/null 2>&1 || true; exec "$@"' _ "${cmd[@]}" "$@")
 fi
 # The session of an earlier run in this work log: gone even if this run won't write its own (no
-# resume_on), or apod vnc and apod resume would take it for this pod's.
+# hook), or apod vnc and apod resume would take it for this pod's.
 rm -f "$wdir/.apod-session" 2>/dev/null || true
 if [ -z "$sshkey" ]; then
-  # (Not exec'd with resume_on: apod stays, to follow the session and clear the report.)
-  [ -n "$bsid" ] || [ -n "$resume_on" ] || exec "${run[@]}" "${cmdline[@]}"
+  # (Not exec'd with the hook: apod stays, to follow the session, then clear the report and labels.)
+  [ -n "$bsid" ] || [ -n "$resume_on$herdr_core" ] || exec "${run[@]}" "${cmdline[@]}"
   run_pod "${run[@]}" "${cmdline[@]}"
 fi
 

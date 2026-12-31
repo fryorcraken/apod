@@ -161,7 +161,7 @@ class Launcher:
             if s.env != "APOD_BROKER_ASK_TIMEOUT":
                 cls.env.pop(s.env, None)
         for k in list(cls.env):
-            if k in ("GH_REPO", "SSH_AUTH_SOCK", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HC_SCOPE", "HC_TERMINAL_ID", "APOD_IMAGE",
+            if k in ("GH_REPO", "SSH_AUTH_SOCK", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HC_SCOPE", "HC_TERMINAL_ID", "TMUX", "STY", "ZELLIJ", "APOD_IMAGE",
                      "OSC7577_TOKEN", "APOD_OSC7577") or k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_", "GIT_CONFIG")):
                 cls.env.pop(k)
         cls.addClassCleanup(lambda: subprocess.run([sys.executable, HERE / "apod-broker", "stop"], env=cls.env,
@@ -2147,6 +2147,91 @@ class ProgramResumeTest(Launcher, unittest.TestCase):
                          [plain, plain + ["--", "--resume", self.SID], plain, plain + ["--", "--resume", sid2], None])
         self.assertEqual([json.loads(l)["session"] for l in self.P.history.read_text().splitlines()],
                          [self.SID, sid2])
+
+    def labels(self, *args, events=(), expect=0, slow="", clearing="", **env):
+        """Run apod in a Herdr app terminal, with a stub herdr-core: what it was asked to do, in turn.
+        slow: shell commands it runs before it sets a label; clearing: before it takes one off."""
+        log = self.tmp / "hc.log"
+        log.unlink(missing_ok=True)
+        hc = self.bin / "herdr-core"
+        hc.write_text(f'#!/bin/sh\ncase "$*" in *kind=claude*) {slow or ":"} ;; *) {clearing or ":"} ;; esac\n'
+                      'echo "$HC_SOCKET $*" >> "$STUB_DIR/hc.log"\n')
+        hc.chmod(0o755)
+        self.addCleanup(lambda: hc.unlink(missing_ok=True))
+        env = {"HC_TERMINAL_ID": "t8w", "HC_TERMINAL_SOCKET": "/run/hc.sock", **self.hook_events(*events), **env}
+        reports, _ = self.run_in_terminal(*args, token=None, extra_env=env, expect=expect)
+        self.assertEqual(reports, [])  # no token: no OSC 7577
+        return log.read_text().splitlines() if log.exists() else []
+
+    def label(self, file=""):
+        return (f"/run/hc.sock label t8w openherdr.session.kind={'claude' if file else ''} "
+                f"openherdr.session.value={file}")
+
+    def test_a_herdr_app_terminal_is_labelled_with_the_session_file(self):
+        """For OpenHerdr's chat: the file on the host, which follows /clear, and no label once the pod
+        has ended; without OSC 7577, with a broker and without. A file already there is the one named,
+        whatever folder Claude keeps it in."""
+        sid2 = "00000000-0000-4000-8000-0000000000aa"
+        clear = {"session_id": sid2, "hook_event_name": "SessionStart", "source": "clear"}
+        slug = "".join(c if c.isascii() and c.isalnum() else "-" for c in str(self.proj))
+        for identity in ("bot", "nob", "key"):
+            with self.subTest(identity=identity):
+                projects = Path(self.P.identity(identity)["home"]) / ".claude/projects"
+                self.assertEqual(self.labels(identity, events=[clear]),
+                                 [self.label(f"{projects}/{slug}/{self.SID}.jsonl"),
+                                  self.label(f"{projects}/{slug}/{sid2}.jsonl"), self.label()])
+        saved = Path(self.P.identity("bot")["home"]) / f".claude/projects/-elsewhere/{sid2}.jsonl"
+        saved.parent.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, saved.parent)
+        saved.write_text("{}\n")
+        self.assertEqual(self.labels("bot", str(self.proj), "--", "--resume", sid2), [self.label(saved), self.label()])
+
+    def test_the_label_goes_when_apod_is_stopped(self):
+        self.assertEqual(self.labels("bot", STUB_KILL_PARENT="TERM", expect=130)[-1], self.label())
+
+    def test_a_slow_label_doesnt_outlast_the_pod(self):
+        """herdr-core still setting a label when the pod ends, or when apod is stopped as it launches:
+        the labels come off after it."""
+        clear = {"session_id": "00000000-0000-4000-8000-0000000000aa", "hook_event_name": "SessionStart", "source": "clear"}
+        got = self.labels("nob", events=[clear], slow="sleep 1")
+        self.assertEqual((len(got), got[-1]), (3, self.label()))
+        # The stub's parent is timeout, and its parent apod.
+        stop = "kill -TERM $(ps -o ppid= -p $PPID); sleep 0.5"
+        got = self.labels("nob", slow=stop, expect=130)
+        self.assertEqual((len(got), got[-1]), (2, self.label()))
+
+    def test_the_label_follows_a_file_written_elsewhere(self):
+        """Claude writes the file after the first label, in another folder than the project's (a
+        worktree): the label then names it. Not a link, nor a folder with a control character."""
+        projects = Path(self.P.identity("nob")["home"]) / ".claude/projects"
+        slug = "".join(c if c.isascii() and c.isalnum() else "-" for c in str(self.proj))
+        guess = self.label(f"{projects}/{slug}/{self.SID}.jsonl")
+        wait = {"session_id": "none", "hook_event_name": "UserPromptSubmit"}  # the pod runs a while
+        for folder, make, found in (("-a", "echo >", True), ("-b", "ln -sf /etc/passwd", False),
+                                    ("-c\x1b[31m", "echo >", False)):
+            with self.subTest(folder=folder):
+                file = projects / folder / f"{self.SID}.jsonl"
+                file.parent.mkdir(parents=True)
+                try:
+                    got = self.labels("nob", events=[wait, wait], slow=f"{make} '{file}'")
+                finally:
+                    shutil.rmtree(file.parent)
+                self.assertEqual(got, [guess, *([self.label(file)] if found else []), self.label()])
+
+    def test_the_label_goes_last(self):
+        """A second signal while herdr-core takes the labels off leaves no ssh-agent behind."""
+        got = self.labels("key", clearing='! ls "$APOD_RUNTIME_DIR"/ssh-*.sock || echo agent-left >> "$STUB_DIR/hc.log"')
+        self.assertEqual((len(got), got[-1]), (2, self.label()))
+
+    def test_no_label(self):
+        """Not for another agent, with APOD_HERDR=0, outside a Herdr app terminal, in a multiplexer
+        in one, nor without the terminal (run by a script or an agent in it)."""
+        for args, env in ((("nob", "-a", "bash"), {}), (("nob", "-a", "opencode"), {}), (("nob",), {"APOD_HERDR": "0"}),
+                          (("nob",), {"HC_TERMINAL_ID": ""}), (("nob",), {"TMUX": "/tmp/tmux-1000/default,1,0"})):
+            with self.subTest(args=args, env=env):
+                self.assertEqual(self.labels(*args, **env), [])
+        self.launch("nob", extra_env={"HC_TERMINAL_ID": "t8w"})
+        self.assertFalse((self.tmp / "hc.log").exists())
 
     def test_the_hook_tells_a_session_apod_didnt_know(self):
         """--continue: no report until the hook says which session Claude went on with."""

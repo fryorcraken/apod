@@ -1800,6 +1800,12 @@ in its panes:
   `apod broker ui` is open in a Herdr app terminal: that one says "needs you" in its own terminal
   instead, where you approve. It writes nothing else to the terminal, and only to a `/dev/pts`
   device of yours. `herdr = false` turns it off, as above.
+- **Chat on your phone with OpenHerdr.** [OpenHerdr](https://github.com/enzodevs/openherdr) shows
+  a Herdr app terminal as a chat when labels on it name the agent's session file. For a `claude`
+  pod, apod sets them (`openherdr.session.kind`, `openherdr.session.value`, with `herdr-core
+  label`): the file in the identity's home on the host. The hook below tells it which session
+  Claude is in, so they follow `/clear` and `/resume`, and apod takes them off when the pod ends.
+  The pod gets neither the terminal's id nor herdr-core's socket. `herdr = false` turns this off too.
 - **Recovery after a herdr restart or crash.** herdr restores container panes as plain shells in
   the right folder. Run `apod resume` there: apod recorded the tab each session was launched from
   (`HERDR_PANE_ID`, or `HC_SCOPE`), so it goes straight back to that tab's session while the tab
