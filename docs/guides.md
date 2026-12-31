@@ -1267,7 +1267,9 @@ BASH_DEFAULT_TIMEOUT_MS = "330000"   # 5m30s: a little more than the wait
   again takes it back). `y` copies the selected request's details (OSC 52: kitty, foot, Ghostty,
   WezTerm, iTerm2, Alacritty, tmux with `set-clipboard on`; not VTE terminals such as GNOME
   Terminal).
-- On a new waiting request it jumps to it (unless a waiting one is selected already), rings the
+- On a new waiting request it jumps to it, unless a waiting one is selected already: nothing takes
+  you off the one you're deciding, nor does a request GitHub refused. When that one is decided
+  elsewhere, or times out, the next waiting one is selected. For each new one it also rings the
   bell and asks the terminal for a desktop notification: `OSC 9` for Ghostty, iTerm2 and WezTerm,
   `OSC 99` for kitty, `OSC 777` for foot, rxvt and VTE terminals, else just the bell. Inside a multiplexer (herdr, tmux, screen, zellij)
   it rings only the bell: they pass the bell on, but keep notification sequences to themselves
@@ -1280,8 +1282,10 @@ BASH_DEFAULT_TIMEOUT_MS = "330000"   # 5m30s: a little more than the wait
   If no notification shows while the TUI is open, the terminal ignored the sequence it guessed:
   set `[broker] tui_notify`.
 - In a Herdr app terminal (`HC_TERMINAL_ID` set), the TUI also shows that terminal as "needs
-  you" (its OSC 7501 status, `app=apod-broker`) while any request waits, with the newest as the
-  message, and with no status otherwise (not idle, which the app would take for done); the
+  you" (its OSC 7501 status, `app=apod-broker`) while any request waits: `blocked`, with the
+  request that `a` and `d` decide as the message. While none waits but one GitHub refused
+  [needs you](#when-github-refuses-what-the-broker-allowed), it's `error`, with the cause: there's
+  nothing to allow. It has no status otherwise (not idle, which the app would take for done); the
   app's alert takes you to the TUI. While it's open, the broker doesn't mark the agent's
   terminal (see [History, resume and herdr](#history-resume-and-herdr)). `herdr = false` in `config.toml`'s
   `[terminal]` turns it off (`APOD_HERDR=0` for one run).
@@ -1347,8 +1351,9 @@ key isn't loaded in the broker's ssh-agent says to run `apod broker keys`.
   and to tell you. The row's details say the cause, the fix and where to run it; `c` copies the
   fix (the command alone), `x` dismisses it. It also leaves when the same session's next request
   of the same kind on that repository works (its next push of a branch, after you fixed the token), and
-  when the session ends. While there's one, the TUI's terminal shows "needs you" (in a Herdr app
-  terminal), and the agent's herdr pane is marked blocked, as for a request waiting for approval
+  when the session ends. While there's one and no request waits for approval, the status of the
+  TUI's terminal is an error with the cause (in a Herdr app terminal). The agent's herdr pane is
+  marked blocked, as for a request waiting for approval
   ([History, resume and herdr](#history-resume-and-herdr)); you get a desktop notification. From a
   shell: `apod broker pending` lists them, `apod broker dismiss ID` dismisses one.
 - **After a token fix**, the broker reads the account's token again on the next request (it
