@@ -3804,6 +3804,158 @@ class TuiTest(unittest.TestCase):
         self.ask("gh pr merge 3")
         ui.until(lambda: "gh pr merge 3" in ui.selected())
 
+    LEFT, RIGHT, DOWN = "\x1bOD", "\x1bOC", "\x1bOB"
+    RUN = {"kind": "run", "host": "nas", "target": "nas", "user": "root", "timeout": 60, "seconds": 20, "max": 60,
+           "command": "systemctl restart nginx", "why": "it hangs"}
+
+    def settled(self, ui, request):
+        """REQUEST is selected, and has been for as long as Enter and Esc need."""
+        ui.until(lambda: request in ui.selected())
+        ui.read(0.6)
+
+    def test_enter_and_esc_answer(self):
+        """Enter presses the highlighted button, which Left and Right move; Esc denies."""
+        ui = self.ui()
+        one = self.ask("gh pr merge 1", "one")
+        self.settled(ui, "gh pr merge 1")
+        ui.until("[a Allow once]")
+        ui.type("\r")
+        self.assertEqual(one(), "approved (once)")
+        ui.until("allowed once: gh pr merge 1")
+        two = self.ask("gh pr merge 2", "two")
+        self.settled(ui, "gh pr merge 2")
+        ui.type(self.LEFT, self.RIGHT, self.RIGHT, self.LEFT)  # it stops at the first one
+        ui.until("[s For session]")
+        self.assertIn(" a Allow once ", str(ui))
+        ui.type("\r")
+        self.assertEqual(two(), "approved (session)")
+        three = self.ask("gh pr merge 3", "three")
+        self.settled(ui, "gh pr merge 3")
+        ui.until("[a Allow once]")  # another request: the highlight is back where it starts
+        ui.type("\x1b")
+        self.assertEqual(three(), "denied by you")
+
+    def test_enter_decides_the_marked_ones(self):
+        ui = self.ui()
+        asked = [self.ask(f"gh pr merge {n}") for n in (1, 2, 3)]
+        ui.until("3 waiting")
+        ui.type(" ", " ")
+        ui.until("[a Allow 2 once]")
+        ui.read(0.6)
+        ui.type("\r")
+        self.assertEqual([d(1) for d in asked], ["approved (once)", "approved (once)", None])
+
+    def test_esc_with_nothing_waiting(self):
+        """Esc and Enter do nothing, and don't quit: q does."""
+        ui = self.ui()
+        self.ask("gh pr list", "read")
+        self.ask("git push", "read", up=self.REFUSED)
+        for keys in ("1", "2", "3"):
+            ui.type(keys + "\r", "\x1b")
+            ui.read(0.8)
+            ui.until("q quits")
+            self.assertIsNone(ui.p.poll())
+        ui.type("q")
+        self.assertEqual(ui.p.wait(5), 0)
+
+    def test_a_key_for_one_request_doesnt_answer_another(self):
+        """Enter and Esc count half a second after what they decide has changed: by a new request, by a
+        decision that moves on, by you."""
+        ui = self.ui()
+        for key in ("\r", "\x1b"):
+            with self.subTest(key=key):
+                one = self.ask("gh pr merge 1")
+                ui.until(lambda: "gh pr merge 1" in ui.selected())
+                ui.type(key)
+                self.assertIsNone(one(1.2))
+                ui.until("not decided")
+                two = self.ask("gh pr merge 2")
+                ui.until("2 waiting")
+                ui.type(self.DOWN + key)
+                self.settled(ui, "gh pr merge 2")
+                self.assertIsNone(two(0.6))
+                ui.type(key)
+                self.assertRegex(two(), "approved|denied")
+                self.settled(ui, "gh pr merge 1")
+                two = self.ask("gh pr merge 2")
+                ui.until("2 waiting")
+                ui.type("a" + key)  # a moves on to the second one
+                self.assertEqual(one(), "approved (once)")
+                self.assertIsNone(two(1.2))
+                self.admin("deny", self.admin("pending").stdout.split()[0])
+                two()
+
+    def test_an_arrow_key_isnt_esc(self):
+        """A key's sequence that arrives in pieces, as over a slow connection, one that curses doesn't know,
+        Alt+a key: none denies, and the rest of it isn't read as keys."""
+        ui = self.ui()
+        one, two = self.ask("gh pr merge 1"), self.ask("gh pr merge 2")
+        self.settled(ui, "gh pr merge 1")
+        ui.until("gh pr merge 2")
+        ui.type("\x1b", "O", "B", gap=0.3)
+        self.settled(ui, "gh pr merge 2")
+        for keys in (["\x1b[A"], ["\x1b[1;3A"], ["\x1bd"], ["\x1ba"], ["\x1b", "[", "D"], ["\x1b\x1b[A"]):
+            ui.type(*keys)
+            ui.read(0.8)
+            self.assertIn("gh pr merge 2", ui.selected(), keys)
+            self.assertEqual((one(0), two(0)), (None, None), keys)
+        ui.type("\x1b", "\x1b")  # Esc twice is Esc
+        self.assertEqual(two(), "denied by you")
+        self.assertIsNone(one(0.5))
+
+    def test_a_privileged_request_starts_at_deny(self):
+        ui = self.ui()
+        one = self.ask("run on nas", elevate=self.RUN)
+        self.settled(ui, "run on nas")
+        ui.until("[d Deny]")
+        ui.type("\r")
+        self.assertEqual(one(), "denied by you")
+        two = self.ask("run on nas again", elevate=self.RUN)
+        self.settled(ui, "run on nas again")
+        ui.type(self.LEFT, self.LEFT)
+        ui.until("[a This command only]")
+        ui.type("\r")
+        self.assertEqual(two(), "approved (once)")
+
+    def test_enter_doesnt_allow_what_doesnt_fit(self):
+        """A privileged request that doesn't show whole can be denied, not allowed."""
+        ui = self.ui(rows=14)
+        one = self.ask("run on nas", elevate=dict(self.RUN, command="echo " + "all of it has to show " * 40))
+        self.settled(ui, "run on nas")
+        for keys in ([self.LEFT, self.LEFT, "\r"], [self.RIGHT, "\r"]):  # this command only; any command, for a time
+            ui.type(*keys)
+            ui.until("it doesn't fit")
+            self.assertIsNone(one(0.3))
+        self.assertIsNone(ui.line("Enter approves"))
+        ui.type("\x1b")
+        self.assertEqual(one(), "denied by you")
+
+    def test_the_time_prompt(self):
+        """Enter approves the time, Esc goes back; what's typed there never reaches another request."""
+        ui = self.ui()
+        one = self.ask("run on nas", elevate=self.RUN)
+        self.settled(ui, "run on nas")
+        ui.type("w")
+        ui.until("Enter Approve")
+        ui.type("\x1b")
+        ui.until("[d Deny]")
+        self.assertIsNone(one(0.3))
+        ui.type("w", "\x7f\x7f\x7f45s")
+        ui.until("45s_")
+        ui.click("Enter Approve")
+        self.assertRegex(one(), r"approved \(window\)")
+        # The request goes while you type: the rest of it, s and Enter, isn't for the next one.
+        two, plain = self.ask("run on nas again", elevate=self.RUN), self.ask("gh pr merge 1")
+        ui.until(lambda: "run on nas again" in ui.selected())
+        ui.until("gh pr merge 1")
+        ui.type("w", "\x7f\x7f\x7f45")
+        self.admin("deny", self.admin("pending").stdout.split()[0])
+        self.assertEqual(two(), "denied by you")
+        ui.until("no longer waiting")
+        ui.type("s\r")
+        self.settled(ui, "gh pr merge 1")
+        self.assertIsNone(plain(0.5))
+
 
 class PackCommitsTest(unittest.TestCase):
     """gitwire.pack_commits: the commits in a push's thin pack, which tell a fast-forward from a force push."""

@@ -1,6 +1,7 @@
 """apod broker ui: a terminal UI over the broker's admin socket."""
 import os
 import re
+import time
 
 import elevate
 import herdr
@@ -111,6 +112,9 @@ def main():
     import curses
     style, status = notify_style(), shows_status()
     wrong = dict.fromkeys(setting(*s)[1] for s in (("broker", "tui_notify"), ("terminal", "herdr")))
+    # How long curses waits for the rest of an arrow key after its Esc, in ms: a slow connection's isn't
+    # an Esc, which denies. (Its default, a second, makes Esc itself slow.)
+    os.environ.setdefault("ESCDELAY", "500")
     try:
         curses.wrapper(run, style, status, "; ".join(w for w in wrong if w))
     finally:
@@ -301,28 +305,38 @@ def can_grant(e):
     return e["decision"].startswith(("rejected", "timed out", "denied by")) and bool(e["missing"] or e["out"] or e.get("raise"))
 
 
+def tui_decisions(item, marked=()):
+    """The buttons that decide the selected request while it waits, or the MARKED ones (their events),
+    whichever row is selected: [(key, label)], and which one Enter presses until you move the
+    highlight: Deny for a privileged request."""
+    if marked:
+        n, identities = len(marked), sorted({e.get("identity") or e.get("profile") or "" for e in marked})
+        return [("a", f"Allow {n} once"), ("s", f"{n} for session"),
+                ("p", f"{n} for identity {identities[0]}" if len(identities) == 1 else f"{n} for their identities"),
+                ("d", f"Deny {n}")], "a"
+    if not item or item["decision"] != "pending":
+        return [], None
+    if item.get("elevate"):
+        return ([("a", "This command only")] if item["elevate"]["kind"] == "run" else []) + \
+            [("w", f"Any, for {elevate.fmt_secs(item['elevate']['seconds'])}…"), ("d", "Deny")], "d"
+    return [("a", "Allow once"), ("s", "For session"), ("p", f"For identity {item['identity']}"), ("d", "Deny")], "a"
+
+
 def tui_buttons(view, item, mouse=True, marked=()):
     """The footer's buttons for a view and its selected row: [(key, label)]; each is clickable and
-    does what pressing its key does. With requests marked (MARKED: their events), a, s, p and d
-    decide them all, whichever row is selected."""
+    does what pressing its key does. First what decides (tui_decisions)."""
     b = []
     if view == "requests" and marked:
-        n, identities = len(marked), sorted({e.get("identity") or e.get("profile") or "" for e in marked})
-        b = [("a", f"Allow {n} once"), ("s", f"{n} for session"),
-             ("p", f"{n} for identity {identities[0]}" if len(identities) == 1 else f"{n} for their identities"),
-             ("d", f"Deny {n}")]
+        b, _ = tui_decisions(item, marked)
         if item and item["decision"] == "pending":
             b.append((" ", "Unmark" if item["id"] in {e["id"] for e in marked} else "Mark"))
         b.append(("*", "None"))
         if item:
             b.append(("y", "Copy"))
     elif view == "requests" and item:
-        if item["decision"] == "pending" and item.get("elevate"):
-            b = [("a", "This command only")] if item["elevate"]["kind"] == "run" else []
-            b += [("w", f"Any, for {elevate.fmt_secs(item['elevate']['seconds'])}…"), ("d", "Deny")]
-        elif item["decision"] == "pending":
-            b = [("a", "Allow once"), ("s", "For session"), ("p", f"For identity {item['identity']}"), ("d", "Deny"),
-                 (" ", "Mark"), ("*", "All")]
+        b, _ = tui_decisions(item)
+        if b and not item.get("elevate"):
+            b += [(" ", "Mark"), ("*", "All")]
         elif can_grant(item):
             b = [("s", "Grant for session"), ("p", f"Grant for identity {item['identity']}")]
         if (item.get("upstream") or {}).get("fix"):
@@ -342,7 +356,15 @@ def tui_buttons(view, item, mouse=True, marked=()):
 
 
 PROMPT_BUTTONS = [("\n", "Save"), ("\x1b", "Cancel")]  # the footer's while you write a scope entry
+TOO_SMALL = "it doesn't fit: make this terminal larger to see all of it before you allow it"
+EDIT_BUTTONS = [("\n", "Approve"), ("\x1b", "Go back")]  # and while you write a window's time
 FOOTER_FIRST = "\n\x1bawspdqexc *y\tm"  # which footer buttons stay when not all fit, the first first
+
+
+def button_text(key, label, chosen=False):
+    """A footer button; the highlighted one (CHOSEN) is in brackets, which show without colours too."""
+    name = {"\t": "Tab", " ": "Space", "\n": "Enter", "\x1b": "Esc"}.get(key, key)
+    return f"[{name} {label}]" if chosen else f" {name} {label} "
 
 
 def footer_fit(buttons, width):
@@ -418,13 +440,18 @@ def next_waiting(waiting, current, decided):
     return left[0] if left else None
 
 
+SETTLE = 0.5  # how long, in seconds, what Enter and Esc decide has to be on the screen before they do
+
+
 class Cursor:
     """Where you are in a view: the selected ROW's key; BROWSING: you moved it off the waiting requests
     yourself; the ids that WAIT and that GitHub REFUSED at the last poll, in the list's order (None
-    before the first)."""
+    before the first). And what Enter does there: the SUBJECT it decides (ids; None: nothing), the
+    highlighted button's key (CHOICE), and SINCE when they're on the screen (None: not drawn yet)."""
 
     def __init__(self):
         self.row, self.browsing, self.waiting, self.refused = None, False, None, None
+        self.subject = self.choice = self.since = None
 
     def on_waiting(self):
         return bool(self.row) and self.row[0] == "ev" and self.row[1] in (self.waiting or [])
@@ -470,9 +497,29 @@ class Cursor:
         return next((i for i in self.waiting if i in marked),
                     self.row[1] if self.on_waiting() else next(iter(self.waiting), None))
 
+    def look(self, subject, default):
+        """What Enter and Esc decide now. Something else than before: its DEFAULT button, from when it's drawn."""
+        if subject != self.subject:
+            self.subject, self.choice, self.since = subject, default, None
 
-def edit_item(st, edit):
-    return next(e for e in st["pending"] if e["id"] == edit[0])
+    def turn(self, keys, step):
+        """Move the highlight among the buttons KEYS."""
+        self.choice = keys[max(0, min(len(keys) - 1, keys.index(self.choice) + step))]
+
+    def drawn(self, at):
+        if self.since is None:
+            self.since = at
+
+    def unsettled(self, at):
+        """The seconds, at AT, until Enter and Esc decide: a key read before may have been for what was
+        there before."""
+        return max(0.0, self.since + SETTLE - at) if self.since is not None else SETTLE
+
+
+def with_more(getch):
+    """Whether the Esc just read is the start of Alt+a key or of a sequence curses doesn't know: takes the
+    rest of it (GETCH gives -1 at its end), so it isn't read as keys. Esc again is still Esc."""
+    return any([k != 27 for k in iter(getch, -1)])
 
 
 def scope_prompt(st, item, change=False):
@@ -590,7 +637,7 @@ def run(scr, style, status, wrong=""):
     view, cur, msg, msg_t, st, err = "requests", Cursor(), "", 0, None, None
     tops = {}  # each section's first row shown, by its heading's name or its index in the view
     marked = set()  # waiting requests' ids, which a, s, p and d decide together
-    edit = None  # [request id, text]: the time being typed for a window on a privileged target
+    edit = None  # [request id, text]: the time being typed for a window on a privileged target; keys go to it
     notify = None if style == "none" else style
     poll = {"tui_notifies": True} if desktop_notifies(notify) else {}
     if status:
@@ -610,6 +657,7 @@ def run(scr, style, status, wrong=""):
                 pass
 
     while True:
+        asked = time.monotonic()  # a key read below may be this old: typed while the broker was asked
         try:
             st, err = client("/state", poll, timeout=5), None
         except (OSError, BrokerError, ValueError) as e:
@@ -632,9 +680,7 @@ def run(scr, style, status, wrong=""):
         marked &= pend_ids
         # A privileged target's request is decided on its own, with its command in view.
         plain_ids = {e["id"] for e in st["pending"] if not e.get("elevate")} if st else set()
-        if edit and edit[0] not in pend_ids:
-            edit = None
-            msg, msg_t = "that request is no longer waiting", now()
+        editing = next((e for e in st["pending"] if e["id"] == edit[0]), None) if edit else None
         if status:
             # The broker gone: its requests are too, so no "needs you" for what was waiting.
             seq = status_seq(st["pending"] if st and not err else [], needs if not err else [], cur.named(marked))
@@ -645,6 +691,10 @@ def run(scr, style, status, wrong=""):
         keys = [r[0] for _, rows in sections for r in rows if r[0] is not None]
         cur.settle(keys)
         item = next((r[3] for _, rows in sections for r in rows if r[0] is not None and r[0] == cur.row), None)
+
+        marked_evs = [e for e in st["pending"] if e["id"] in marked] if st else []
+        decisions, default = tui_decisions(item, marked_evs) if view == "requests" and not edit else ([], None)
+        cur.look(([e["id"] for e in marked_evs] or [item["id"]]) if decisions else None, default)
 
         hits = []  # (y, x0, x1, what): what's under the mouse
         scr.erase()
@@ -664,14 +714,18 @@ def run(scr, style, status, wrong=""):
             x += len(label) + 1
         if err:
             put(2, 1, err, styles["bad"])
-        elif edit:
-            put(2, 1, f"any command on ssh:{edit_item(st, edit)['elevate']['target']} for: {edit[1]}_   "
-                      f"(Enter approves, at most {elevate.fmt_secs(edit_item(st, edit)['elevate']['max'])}; Esc goes back)",
+        elif editing:
+            put(2, 1, f"any command on ssh:{editing['elevate']['target']} for: {edit[1]}_   "
+                      f"(Enter approves, at most {elevate.fmt_secs(editing['elevate']['max'])}; Esc goes back)",
                 styles["pending"])
+        elif edit:  # the prompt stays, so what you're typing isn't keys for the next request
+            put(2, 1, "that request is no longer waiting: Esc goes back", styles["bad"])
         elif msg and now() - msg_t < 6:
             put(2, 1, msg, styles["grant"])
         elif wrong:
             put(2, 1, wrong, styles["bad"])
+        elif decisions:
+            put(2, 1, f"Enter: {dict(decisions)[cur.choice]} · Esc: {dict(decisions)['d']} · ←/→ choose", curses.A_DIM)
         # The detail pane gets at most half the room below the tabs, so the list always shows.
         # A privileged request's gets more: what's approved has to show whole.
         privileged = view == "requests" and item and item["decision"] == "pending" and item.get("elevate")
@@ -701,17 +755,20 @@ def run(scr, style, status, wrong=""):
             if cursor:
                 at = prompt["text"][prompt["pos"]:prompt["pos"] + 1] or " "
                 put(y + cursor[0], 1 + cursor[1], at, curses.A_REVERSE)
-        marked_evs = [e for e in st["pending"] if e["id"] in marked] if st else []
-        names = {chr(9): "Tab", " ": "Space", "\n": "Enter", "\x1b": "Esc"}
-        buttons = [(key, f" {names.get(key, key)} {label} ")
-                   for key, label in (PROMPT_BUTTONS if prompt else tui_buttons(view, item, mouse, marked_evs))]
+        chosen = cur.choice if decisions else None
+        buttons = [(key, button_text(key, label, key == chosen)) for key, label in
+                   (PROMPT_BUTTONS if prompt else EDIT_BUTTONS if edit else tui_buttons(view, item, mouse, marked_evs))]
         x = 1
         for key, text in footer_fit(buttons, w - 2):
-            put(h - 1, x, text, styles["button"] if key not in (chr(9), "q") else curses.A_DIM | curses.A_REVERSE)
+            put(h - 1, x, text, curses.A_DIM | curses.A_REVERSE if key in (chr(9), "q") else
+                styles["button"] | (curses.A_BOLD if key == chosen else 0))
             hits.append((h - 1, x, x + len(text), ("key", key)))
             x += len(text) + 1
         scr.refresh()
+        cur.drawn(time.monotonic())
 
+        left = cur.unsettled(time.monotonic()) if decisions else 0
+        scr.timeout(int(left * 1000) + 1 if left else 1000)
         k = scr.getch()
         if k == -1:
             continue
@@ -726,7 +783,7 @@ def run(scr, style, status, wrong=""):
                 k = curses.KEY_DOWN
             elif bstate & press:
                 what = next((t for y, x0, x1, t in hits if y == my and x0 <= mx < x1), None)
-                if what is None or (prompt and what[0] != "key"):
+                if what is None or ((prompt or edit) and what[0] != "key"):
                     continue
                 if what[0] == "view":
                     view, tops = what[1], {}
@@ -741,6 +798,10 @@ def run(scr, style, status, wrong=""):
                 k = ord(what[1])
             else:
                 continue
+        enter, esc = k in (10, 13, curses.KEY_ENTER), False
+        if k == 27:  # Alt+a key leaves a prompt as Esc does, but it doesn't deny
+            scr.timeout(50)
+            esc = not with_more(scr.getch)
         if prompt:
             # Everything typed or pasted meanwhile, without a poll and a redraw for each character.
             scr.timeout(0)
@@ -770,19 +831,28 @@ def run(scr, style, status, wrong=""):
         ch = chr(k) if 0 < k < 256 else ""
         try:
             if edit:
-                if ch in ("\n", "\r") or k == curses.KEY_ENTER:
+                if enter or k == 27:
+                    curses.flushinp()  # the rest of a paste: not keys for the list
                     (i, text), edit = edit, None
-                    ev = client("/decide", {"id": i, "how": "window", "time": text})
-                    msg, msg_t = f"allowed for {text}: {ev['request']}", now()
-                    cur.decided({i})
-                elif ch == "\x1b":
-                    edit = None
+                    if enter and editing and not whole:
+                        msg, msg_t = TOO_SMALL, now()
+                    elif enter and editing:
+                        ev = client("/decide", {"id": i, "how": "window", "time": text})
+                        msg, msg_t = f"allowed for {text}: {ev['request']}", now()
+                        cur.decided({i})
                 elif k in (curses.KEY_BACKSPACE, 127, 8):
                     edit[1] = edit[1][:-1]
                 elif ch.isalnum() and len(edit[1]) < 12:
                     edit[1] += ch
                 continue
-            if ch in ("q", "\x1b"):
+            if decisions and (enter or esc):
+                if cur.unsettled(asked):
+                    msg, msg_t = "not decided: that was only just selected. Look, then press it again", now()
+                    continue
+                ch = cur.choice if enter else "d"
+            elif esc:
+                msg, msg_t = "Esc denies the selected request while it waits; q quits", now()
+            if ch == "q":
                 return
             if ch == "\t" or k == curses.KEY_BTAB:
                 view, tops = TUI_VIEWS[(TUI_VIEWS.index(view) + (1 if ch == "\t" else -1)) % len(TUI_VIEWS)], {}
@@ -797,6 +867,8 @@ def run(scr, style, status, wrong=""):
                         curses.KEY_NPAGE: list_h, curses.KEY_PPAGE: -list_h}.get(k)
                 i = 0 if k in (curses.KEY_HOME, ord("g")) else len(keys) - 1 if k in (curses.KEY_END, ord("G")) else i + step
                 cur.move(keys[max(0, min(len(keys) - 1, i))])
+            elif k in (curses.KEY_LEFT, curses.KEY_RIGHT) and decisions:
+                cur.turn([key for key, _ in decisions], 1 if k == curses.KEY_RIGHT else -1)
             elif ch == "m":
                 # Mouse off: the terminal's own selection works again (so does Shift+drag, in most
                 # terminals, with the mouse on).
@@ -820,7 +892,7 @@ def run(scr, style, status, wrong=""):
             elif view == "requests" and ch == "*" and plain_ids:
                 marked = set() if marked else set(plain_ids)
             elif privileged and not marked and ch and ch in "aw" and not whole:
-                msg, msg_t = "it doesn't fit: make this terminal larger to see all of it before you allow it", now()
+                msg, msg_t = TOO_SMALL, now()
             elif privileged and not marked and ch == "w":
                 edit = [item["id"], elevate.fmt_secs(item["elevate"]["seconds"])]
             elif view == "requests" and ch and ch in "aspd" and (marked or item):
