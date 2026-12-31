@@ -1251,9 +1251,11 @@ BASH_DEFAULT_TIMEOUT_MS = "330000"   # 5m30s: a little more than the wait
 
 **The TUI.**
 
-- **View 1** lists waiting requests (with the seconds left) above recent ones, and the selected
+- **View 1** lists waiting requests (with the seconds left) above the decided ones, and the selected
   request's actions, targets and reason below. The waiting ones stay at the top: each list scrolls
-  on its own, under its heading. `a` allows once, `s` for the session, `p` for the identity, `d`
+  on its own, under its heading. Requests the scope allowed are only counted ("38 allowed by scope
+  hidden"), unless one then failed, and while a request waits only the last three decisions show:
+  `h` lists them all, and hides them again. `a` allows once, `s` for the session, `p` for the identity, `d`
   denies; then the next waiting request is selected, so you can work down the list.
 - Or answer as in Claude Code and opencode: Enter presses the highlighted button (the one in
   brackets), Left and Right move the highlight, Esc denies. It starts at "Allow once", or at
@@ -1328,7 +1330,7 @@ The scope allowing a request doesn't mean it works: GitHub (or Radicle, `gh`, th
 `ssh-keygen`) can still refuse it once the broker sends it on. The broker reads the answer as it
 relays it, and records how each request it let through went:
 
-- **Every failure shows.** In Recent requests, the row says `GitHub refused` or `gh failed` (in
+- **Every failure shows.** Under Decisions, the row says `GitHub refused` or `gh failed` (in
   red) instead of `allowed`, and its details add what happened and what the upstream said.
   `apod broker log` prints it after the request. Failures nobody recognises (a `gh pr view` of a
   branch without a pull request) stop there: what the upstream said is enough for the agent.

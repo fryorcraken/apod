@@ -595,8 +595,8 @@ an extension must not weaken.
   levels, its scope kinds.
 - `apod broker scopes`: the scope kinds with their levels and defaults, and which file each
   extension loaded from; `apod broker scopes KIND`: what each level allows.
-- `apod broker log -f`, or `apod broker` (the TUI): requests as they come, with their actions,
-  targets and decision.
+- `apod broker log -f`, or `apod broker` (the TUI; `h` lists the allowed ones too): requests as
+  they come, with their actions, targets and decision.
 - `apod broker pending`, `apod broker sessions`, `apod broker roles`.
 - In the pod, `curl --unix-socket "$APOD_BROKER_SOCK" http://x/whoami` (or `gh auth status`):
   the session's scope, each entry at its level, and providers, as the broker sees them.

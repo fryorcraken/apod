@@ -142,10 +142,32 @@ def notify_terminal(style, title, body):
             pass
 
 
-def tui_sections(view, st, marked=()):
+WORKED = {None, 0, *range(200, 255), *range(300, 400)}  # a request's exit: a command's, or (gh-api) an HTTP status
+
+
+def by_scope(e):
+    """Whether the scope let a request through and, as far as the broker knows, it worked."""
+    return e["decision"] == "allowed" and not e.get("upstream") and e.get("exit") in WORKED
+
+
+def tui_decided(events, waiting, history, sel):
+    """The decided requests to list, of EVENTS, the newest first, and their heading. Those the scope
+    allowed are only counted, and while something is WAITING only the last three show; with HISTORY, all
+    of them. The selected one (SEL, its key) stays."""
+    decided = [e for e in reversed(events) if e["decision"] != "pending"]
+    if history:
+        return decided, "Decisions · all shown (h)"
+    asked = [e for e in decided if not by_scope(e)]
+    shown = [e for n, e in enumerate(asked) if n < 3 or not waiting or ("ev", e["id"]) == sel]
+    scope, older = len(decided) - len(asked), len(asked) - len(shown)
+    hidden = [f"{older} older"] * bool(older) + [f"{scope} {'by' if older else 'allowed by'} scope"] * bool(scope)
+    return shown, "Decisions" + (f" · {', '.join(hidden)} hidden (h)" if hidden else "")
+
+
+def tui_sections(view, st, marked=(), history=False, sel=None):
     """A view's sections, each scrolled on its own under a heading that stays: [(heading, rows)];
     a row is (key, text, style, item), key None if it can't be selected. A waiting request in
-    MARKED (ids) shows a *."""
+    MARKED (ids) shows a *. HISTORY and SEL: see tui_decided."""
     rows = []
     if st is None:
         return [(None, rows)]
@@ -163,12 +185,13 @@ def tui_sections(view, st, marked=()):
             rows.append((("ev", e["id"]), f"{mark}{e['id']:>5} {left:>3}s  {who(e):<24} {e['request']}", "pending", e))
         if not pend:
             rows.append((None, "       nothing waiting", "dim", None))
-        for e in reversed([e for e in st["events"] if e["decision"] != "pending"]):
+        decided, head = tui_decided(st["events"], pend, history, sel)
+        for e in decided:
             label, style = tui_status(e)
             recent.append((("ev", e["id"]), f" {e['id']:>5} {fmt_time(e['ts'])[6:]}  {who(e):<24} "
                            f"{label:<17} {e['request']}", style, dict(e, needs=True) if e["id"] in ids else e))
         return ([(f"Needs you ({len(needs)})", blocked)] if needs else []) + \
-            [(f"Waiting for approval ({len(pend)})", rows), ("Recent requests", recent)]
+            [(f"Waiting for approval ({len(pend)})", rows), (head, recent)]
     elif view == "sessions":
         for s in st["sessions"]:
             login = ", ".join((s.get("accounts") or {}).values())
@@ -408,7 +431,7 @@ def tui_lines(sections, sel, tops, height):
         if lines:
             lines.append((None, "", "dim"))
         i = next((i for i, r in enumerate(rows) if r[0] is not None and r[0] == sel), None)
-        k = head.split(" (")[0] if head else n  # "Needs you" coming and going moves the others
+        k = re.split(r" \(| · ", head)[0] if head else n  # "Needs you" coming and going moves the others
         top = tops[k] = scroll(len(rows), i, tops.get(k, 0), size)
         if head:
             more = f"  · {top + 1}–{top + size} of {len(rows)}" if len(rows) > size else ""
@@ -636,6 +659,7 @@ def run(scr, style, status, wrong=""):
                       head=curses.color_pair(4) | curses.A_BOLD)
     view, cur, msg, msg_t, st, err = "requests", Cursor(), "", 0, None, None
     tops = {}  # each section's first row shown, by its heading's name or its index in the view
+    history = False  # list every decision (tui_decided)
     marked = set()  # waiting requests' ids, which a, s, p and d decide together
     edit = None  # [request id, text]: the time being typed for a window on a privileged target; keys go to it
     notify = None if style == "none" else style
@@ -687,7 +711,7 @@ def run(scr, style, status, wrong=""):
             if seq != shown:
                 write_terminal(seq)
                 shown = seq
-        sections = tui_sections(view, st, marked)
+        sections = tui_sections(view, st, marked, history, cur.row)
         keys = [r[0] for _, rows in sections for r in rows if r[0] is not None]
         cur.settle(keys)
         item = next((r[3] for _, rows in sections for r in rows if r[0] is not None and r[0] == cur.row), None)
@@ -744,6 +768,8 @@ def run(scr, style, status, wrong=""):
             put(3 + i, 1, text, attr)
             if key is not None:
                 hits.append((3 + i, 0, w, ("row", key)))
+            elif "(h)" in text:
+                hits.append((3 + i, 0, w, ("key", "h")))
         if detail:
             y = h - 2 - len(detail)
             put(y - 1, 0, "─" * w, curses.A_DIM)
@@ -875,6 +901,8 @@ def run(scr, style, status, wrong=""):
                 mouse = not mouse
                 curses.mousemask(curses.ALL_MOUSE_EVENTS if mouse else 0)
                 msg, msg_t = ("mouse on" if mouse else "mouse off: select text with the mouse; m to turn it back on"), now()
+            elif view == "requests" and ch == "h":
+                history = not history
             elif view == "requests" and item and ch == "c" and (item.get("upstream") or {}).get("fix"):
                 os.write(1, copy_seq(item["upstream"]["fix"]).encode())
                 msg, msg_t = "copied the fix to the clipboard (if the terminal allows OSC 52)", now()
