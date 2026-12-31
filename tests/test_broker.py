@@ -2411,8 +2411,13 @@ class BrokerTest(unittest.TestCase):
         self.assertIn(("x", "Dismiss"), buttons)
         self.assertIn(("y", "Copy"), buttons)
         self.assertEqual(tui.footer_fit(buttons, 500), buttons)
-        self.assertIn(b"state=blocked:app=apod-broker", tui.status_seq([], [ev]))
-        self.assertIn("is blocked by GitHub", base64.b64decode(tui.status_seq([], [ev]).split(b"msg=")[1][:-2]).decode())
+        # Its status: an error, not a permission to give; what waits comes first, and isn't counted with it.
+        status = tui.status_seq([], [ev])
+        self.assertIn(b"state=error:app=apod-broker:msg=", status)
+        self.assertIn("is blocked by GitHub", base64.b64decode(status.split(b"msg=")[1][:-2]).decode())
+        status = tui.status_seq([dict(ev, id=1, request="gh a"), dict(ev, id=2, request="gh b")], [ev], 2)
+        self.assertIn(b"state=blocked:app=apod-broker:kind=permission:msg=", status)
+        self.assertTrue(base64.b64decode(status.split(b"msg=")[1][:-2]).decode().endswith("asks: gh b (+1 more)"))
         # Dismissed (or fixed): it leaves "Needs you"; the request still shows what happened.
         st["needs"] = []
         sec = tui.tui_sections("requests", st)
@@ -3456,6 +3461,348 @@ class BrokerTest(unittest.TestCase):
             ui.terminate()
             ui.wait(timeout=5)
             os.close(master)
+
+
+# An extension whose requests are the test's: their text, whether the scope allows them (the action),
+# a privileged target's details, and how they went.
+ASKER_EXT = textwrap.dedent('''
+    import json
+    from core import Request, check, outcome, provider, read_body
+
+    def handle(h, sess, method):
+        b = json.loads(read_body(h))
+        req = Request("asker", b["request"])
+        req.actions = ["asker:" + b["action"]]
+        ok, ev = check(sess, req, extra={"elevate": b["elevate"]} if b["elevate"] else None)
+        if ok:
+            outcome(sess, ev, b["up"])
+        return h.send_json({"decision": ev["decision"]})
+
+    class Asker:
+        name = "asker"
+        routes = [("POST", "/ask", handle)]
+        needs_target = False
+
+        def configure(self, sess, cfg, reg, out):
+            return True
+
+    provider(Asker())
+''')
+
+
+class Screen:
+    """What a terminal shows of the bytes it gets: as much of xterm as curses uses."""
+    TOKEN = re.compile(r"\x1b\[([0-?]*)[ -/]*([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -/][0-~]|\x1b[0-Z\\^-~]|[^\x1b]")
+
+    def __init__(self, cols, rows):
+        self.cols, self.rows = cols, rows
+        self.cells = [self.blank() for _ in range(rows)]
+        self.x = self.y = self.top = 0
+        self.bottom, self.reverse, self.left, self.last = rows - 1, False, "", " "
+
+    def blank(self):
+        return [(" ", False)] * self.cols
+
+    def feed(self, text):
+        text, i = self.left + text, 0
+        while m := self.TOKEN.match(text, i):
+            i = m.end()
+            if m[2]:
+                self.csi(m[2], [int(n or 0) for n in m[1].split(";")] if re.fullmatch("[0-9;]*", m[1]) else None)
+            elif m[0] == "\r":
+                self.x = 0
+            elif m[0] == "\b":
+                self.x = max(0, min(self.x, self.cols - 1) - 1)
+            elif m[0] in ("\n", "\x1bD"):
+                self.down()
+            elif m[0] == "\x1bM":
+                if self.y == self.top:
+                    self.scroll(self.top, -1)
+                else:
+                    self.y -= 1
+            elif m[0] >= " ":
+                self.put(m[0])
+        self.left = text[i:]
+
+    def put(self, c):
+        if self.x == self.cols:
+            self.x = 0
+            self.down()
+        self.cells[self.y][self.x] = (c, self.reverse)
+        self.x, self.last = self.x + 1, c
+
+    def down(self):
+        if self.y == self.bottom:
+            self.scroll(self.top, 1)
+        else:
+            self.y += 1
+
+    def scroll(self, at, n):
+        """Take N lines out at AT and add as many at the region's end, or the other way (N < 0)."""
+        for _ in range(abs(n)):
+            self.cells.insert(self.bottom if n > 0 else at, self.cells.pop(at if n > 0 else self.bottom) and self.blank())
+
+    def csi(self, c, a):
+        if a is None:  # a private mode: none changes what the tests look at
+            return
+        n, line = a[0] or 1, self.cells[self.y]
+        x = self.x = min(self.x, self.cols - 1)
+        if c == "H":
+            self.y, self.x = min(n, self.rows) - 1, min((a + [1])[1] or 1, self.cols) - 1
+        elif c in "AB":
+            self.y = max(0, min(self.rows - 1, self.y + (n if c == "B" else -n)))
+        elif c in "CD":
+            self.x = max(0, min(self.cols - 1, x + (n if c == "C" else -n)))
+        elif c == "G":
+            self.x = n - 1
+        elif c == "d":
+            self.y = n - 1
+        elif c == "J":
+            line[x:] = self.blank()[x:]
+            self.cells[self.y + 1:] = [self.blank() for _ in self.cells[self.y + 1:]]
+        elif c == "K":
+            line[:] = line[:x] + self.blank()[x:] if a[0] == 0 else self.blank()[:x + 1] + line[x + 1:]
+        elif c == "X":
+            line[x:x + n] = self.blank()[x:x + n]
+        elif c == "P":
+            line[:] = (line[:x] + line[x + n:] + self.blank())[:self.cols]
+        elif c == "@":
+            line[:] = (line[:x] + self.blank()[:n] + line[x:])[:self.cols]
+        elif c in "LM":
+            self.scroll(self.y, n if c == "M" else -n)
+        elif c in "ST":
+            self.scroll(self.top, n if c == "S" else -n)
+        elif c == "b":
+            for _ in range(n):
+                self.put(self.last)
+        elif c == "r":
+            self.top, self.bottom, self.x, self.y = n - 1, ((a + [0])[1] or self.rows) - 1, 0, 0
+        elif c == "m":
+            for v in a:
+                self.reverse = v == 7 or (self.reverse and v not in (0, 27))
+
+    def lines(self):
+        return ["".join(c for c, _ in line).rstrip() for line in self.cells]
+
+
+class UI:
+    """apod broker ui on a terminal of COLS by ROWS, used as you would: its screen, keys and clicks."""
+
+    def __init__(self, env, cols, rows):
+        import codecs
+        import fcntl
+        import pty
+        import termios
+        self.fd, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        self.p = subprocess.Popen([sys.executable, BROKER, "ui"], stdin=slave, stdout=slave, stderr=slave,
+                                  env=dict(env, TERM="xterm-256color"), start_new_session=True)
+        os.close(slave)
+        self.screen, self.raw, self.decode = Screen(cols, rows), "", codecs.getincrementaldecoder("utf-8")().decode
+
+    def read(self, seconds=0.0):
+        """Take in what it draws, for SECONDS, and to the end of it: a redraw arrives in pieces."""
+        import select
+        end = time.monotonic() + seconds
+        while select.select([self.fd], [], [], max(0.05, end - time.monotonic()))[0]:
+            try:
+                text = self.decode(os.read(self.fd, 65536))
+            except OSError:  # it quit
+                break
+            self.raw += text
+            self.screen.feed(text)
+
+    def until(self, what, timeout=8):
+        """Wait for WHAT: a text on the screen, or a check that's true (something else than None or False)."""
+        check = (lambda: self.line(what) is not None) if isinstance(what, str) else what
+        end = time.monotonic() + timeout
+        self.read()  # what it drew since: not a match on an old screen
+        while not (v := check()):
+            if time.monotonic() > end:
+                raise AssertionError(f"no {what if isinstance(what, str) else 'such screen'} on:\n" + str(self))
+            self.read(0.05)
+        return v
+
+    def __str__(self):
+        return "\n".join(f"|{line.ljust(self.screen.cols)}|" for line in self.screen.lines())
+
+    def line(self, text):
+        """The first line with TEXT, or None."""
+        return next((line for line in self.screen.lines() if text in line), None)
+
+    def selected(self):
+        """The selected row: the one in reverse all the way, below the title."""
+        return next((line for line, cells in zip(self.screen.lines()[2:], self.screen.cells[2:])
+                     if all(r for _, r in cells[1:-1])), "")
+
+    def type(self, *parts, gap=0.2):
+        """Send PARTS, GAP seconds apart."""
+        for i, part in enumerate(parts):
+            if i:
+                self.read(gap)
+            os.write(self.fd, part.encode())
+
+    def click(self, text):
+        y, line = next((y, line) for y, line in enumerate(self.screen.lines()) if text in line)
+        x = line.index(text)
+        self.type(f"\x1b[<0;{x + 1};{y + 1}M\x1b[<0;{x + 1};{y + 1}m")
+
+    def status(self):
+        """Its last OSC 7501 report: (state, kind, message)."""
+        seqs = re.findall(r"\x1b\]7501;([^\x1b]*)\x1b\\", self.raw)
+        f = dict(x.split("=", 1) for x in seqs[-1].split(":")) if seqs else {}
+        return f.get("state"), f.get("kind"), base64.b64decode(f.get("msg", "")).decode()
+
+    def close(self):
+        if self.p.poll() is None:
+            self.p.kill()
+        self.p.wait()
+        os.close(self.fd)
+
+
+class TuiTest(unittest.TestCase):
+    """apod broker ui on a terminal, with requests of a test extension's (ASKER_EXT)."""
+    REFUSED = {"by": "GitHub", "pod_can_fix": False, "cause": "the token lacks a scope", "fix": "gh auth refresh"}
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="apod-ui-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        for d in ("home", "proj/.git", "bin", "config/extensions"):
+            (self.tmp / d).mkdir(parents=True)
+        (self.tmp / "run").mkdir(mode=0o700)
+        (self.tmp / "config/extensions/asker.py").write_text(ASKER_EXT)
+        (self.tmp / "bin/notify-send").write_text(f"#!/bin/sh\nprintf '%s|' \"$@\" >> {self.tmp}/notified\n")
+        (self.tmp / "bin/notify-send").chmod(0o755)
+        self.env = host_env(
+            HOME=str(self.tmp / "home"), APOD_BROKER_ASK_TIMEOUT="60", APOD_CONFIG_DIR=str(self.tmp / "config"),
+            APOD_DATA_DIR=str(self.tmp / "data"), APOD_STATE_DIR=str(self.tmp / "state"),
+            XDG_RUNTIME_DIR=str(self.tmp / "run"), PATH=f"{self.tmp / 'bin'}:{os.environ['PATH']}")
+        self.broker = subprocess.Popen([sys.executable, BROKER, "serve"], env=self.env,
+                                       stderr=open(self.tmp / "broker.log", "w"))
+        self.addCleanup(self.broker.wait)
+        self.addCleanup(self.broker.kill)
+        for _ in range(100):
+            if self.admin("pending").returncode == 0:
+                break
+            time.sleep(0.05)
+        (self.tmp / "p.toml").write_text('allow = ["asker:read"]\n[git]\nname = "A"\nemail = "a@example.com"\n')
+        r = self.admin("register", "--identity", "test", "--identity-file", str(self.tmp / "p.toml"),
+                       "--project", str(self.tmp / "proj"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.sock = str(Path(json.loads(r.stdout)["dir"]) / "broker.sock")
+
+    def admin(self, *args):
+        return subprocess.run([sys.executable, BROKER, *args], env=self.env, capture_output=True, text=True)
+
+    def ui(self, cols=100, rows=30, app=False, **env):
+        """The UI; APP: in a terminal that shows its status (OSC 7501)."""
+        ui = UI(dict(self.env, APOD_BROKER_NOTIFY="none", **({"HC_TERMINAL_ID": "t8w"} if app else {}), **env), cols, rows)
+        self.addCleanup(ui.close)
+        ui.until("Requests")
+        return ui
+
+    def ask(self, request, action="ask", elevate=None, up=None):
+        """A request from the pod: a function that waits for how it was decided. One that waits for you: once
+        it does."""
+        got = []
+
+        def post():
+            try:
+                got.append(unix_post(self.sock, "/ask", {"request": request, "action": action, "elevate": elevate,
+                                                         "up": up})[1]["decision"])
+            except (OSError, ValueError, KeyError):  # the test ended
+                pass
+        t = threading.Thread(target=post, daemon=True)
+        t.start()
+        end = time.monotonic() + 5
+        while not got and request not in self.admin("pending").stdout and time.monotonic() < end:
+            time.sleep(0.02)
+
+        def decision(timeout=5):
+            t.join(timeout)
+            return got[0] if got else None
+        return decision
+
+    def test_a_refused_request_leaves_the_selection(self):
+        """A request that GitHub refused never takes the selection from one that waits, whichever came
+        first: a and d stay on what's selected."""
+        for first in ("waits", "refused"):
+            with self.subTest(first=first):
+                ui = self.ui()
+                if first == "refused":
+                    self.ask(f"git push {first}", "read", up=self.REFUSED)
+                    ui.until(lambda: "git push" in ui.selected())
+                merge = self.ask(f"gh pr merge {first}")
+                ui.until(lambda: "gh pr merge" in ui.selected())
+                self.ask(f"gh pr edit {first}", "read", up=dict(self.REFUSED, cause=f"another, {first}"))
+                ui.until("Needs you (")
+                ui.until(f"gh pr edit {first}")
+                self.assertIn("gh pr merge", ui.selected())
+                ui.type("a")
+                self.assertEqual(merge(), "approved (once)")
+                ui.type("q")
+        # Opened with one of each there: on the one that waits.
+        merge = self.ask("gh pr merge 41")
+        ui = self.ui()
+        ui.until("Needs you (")
+        self.assertIn("gh pr merge 41", ui.selected())
+
+    def test_the_status_names_what_a_decision_acts_on(self):
+        """The terminal's status: the request that a and d decide, not the newest."""
+        ui = self.ui(app=True)
+        one = self.ask("gh pr merge 1")
+        ui.until(lambda: ui.status()[2] == "test asks: gh pr merge 1")
+        self.ask("gh pr merge 2")
+        ui.until("gh pr merge 2")
+        self.assertEqual(ui.status(), ("blocked", "permission", "test asks: gh pr merge 1 (+1 more)"))
+        ui.type("a")
+        self.assertEqual(one(), "approved (once)")
+        ui.until(lambda: ui.status() == ("blocked", "permission", "test asks: gh pr merge 2"))
+        # In another view too: the one that's selected when you come back.
+        ui.type("2")
+        self.ask("gh pr merge 3")
+        ui.until("2 waiting")
+        ui.until(lambda: "(+1 more)" in ui.status()[2])
+        self.assertIn("gh pr merge 2", ui.status()[2])
+
+    def test_a_refused_request_still_reaches_you(self):
+        """There's nothing to allow, so its status is an error, once nothing waits for an answer; and the
+        broker still sends its desktop notification."""
+        ui = self.ui(app=True)
+        ui.until(lambda: ui.status()[0] == "clear")
+        self.ask("git push", "read", up=self.REFUSED)
+        refused = ("error", None, "test is blocked by GitHub: the token lacks a scope")
+        ui.until(lambda: ui.status() == refused)
+        self.assertIn("test is blocked by GitHub|the token lacks a scope\nfix: gh auth refresh", (self.tmp / "notified").read_text())
+        merge = self.ask("gh pr merge 1")
+        ui.until(lambda: ui.status() == ("blocked", "permission", "test asks: gh pr merge 1"))
+        ui.type("d")
+        self.assertEqual(merge(), "denied by you")
+        ui.until(lambda: ui.status() == refused)
+        ui.click("BLOCKED by GitHub")
+        ui.until("x Dismiss")
+        ui.type("x")
+        ui.until(lambda: ui.status()[0] == "clear")
+
+    def test_the_selection_moves_on_unless_you_moved_it(self):
+        """The selected request decided elsewhere (or timed out): on to the next one that waits. Not from a
+        decided one you went to, until a new one waits; a refused one doesn't count."""
+        ui = self.ui()
+        self.ask("gh pr merge 1")
+        ui.until(lambda: "gh pr merge 1" in ui.selected())
+        self.ask("gh pr merge 2")
+        ui.until("gh pr merge 2")
+        self.assertIn("gh pr merge 1", ui.selected())
+        self.admin("deny", self.admin("pending").stdout.split()[0])
+        ui.until(lambda: "gh pr merge 2" in ui.selected())
+        ui.type("G")
+        ui.until(lambda: "denied by you" in ui.selected())
+        self.ask("git push", "read", up=self.REFUSED)
+        ui.until("Needs you (1)")
+        ui.read(1.5)  # a poll or two
+        self.assertIn("denied by you", ui.selected())
+        self.ask("gh pr merge 3")
+        ui.until(lambda: "gh pr merge 3" in ui.selected())
 
 
 class PackCommitsTest(unittest.TestCase):

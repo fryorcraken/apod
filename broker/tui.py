@@ -79,23 +79,25 @@ STATUS_APP = {"app": "apod-broker"}
 STATUS_CLEAR = b"\x1b]7501;state=clear\x1b\\"
 
 
-def status_seq(pending, needs=()):
-    """The TUI's own status: blocked while requests wait or something needs you (a request GitHub
-    refused for a reason only you can fix), the newest waiting one (else the newest refused one)
-    as the message; else none. Not idle: the app takes blocked to idle, unseen, as done, and
-    would alert for it."""
+def status_seq(pending, needs=(), named=None):
+    """The TUI's own status. While requests wait: blocked on your permission, its message the one a
+    and d decide (NAMED, its id; else the first). Else, while something needs you (a request GitHub
+    refused for a reason only you can fix): error, with the newest; not blocked, there's nothing to
+    allow or deny. Else none. Not idle: the app takes blocked to idle, unseen, as done, and would
+    alert for it."""
     if not pending and not needs:
         return STATUS_CLEAR
-    n = len(pending) + len(needs)
+    n = len(pending or needs)
     more = f" (+{n - 1} more)" if n > 1 else ""
     if pending:
-        e = max(pending, key=lambda e: e["ts"])
-        msg = f"{e.get('name') or e['identity']} asks: {e['request']}{more}"
+        e = next((e for e in pending if e["id"] == named), pending[0])
+        state, kind, msg = "blocked", "permission", f"asks: {e['request']}"
     else:
         e = max(needs, key=lambda e: e["ts"])
         up = e.get("upstream") or {}
-        msg = f"{e.get('name') or e['identity']} is blocked by {up.get('by')}: {up.get('cause') or e['request']}{more}"
-    return herdr.status_report(STATUS_APP, "blocked", kind="permission", msg=herdr._text(msg)[:200])
+        state, kind, msg = "error", None, f"is blocked by {up.get('by')}: {up.get('cause') or e['request']}"
+    msg = f"{e.get('name') or e['identity']} {msg}{more}"
+    return herdr.status_report(STATUS_APP, state, kind=kind, msg=herdr._text(msg)[:200])
 
 
 def write_terminal(seq):
@@ -416,6 +418,59 @@ def next_waiting(waiting, current, decided):
     return left[0] if left else None
 
 
+class Cursor:
+    """Where you are in a view: the selected ROW's key; BROWSING: you moved it off the waiting requests
+    yourself; the ids that WAIT and that GitHub REFUSED at the last poll, in the list's order (None
+    before the first)."""
+
+    def __init__(self):
+        self.row, self.browsing, self.waiting, self.refused = None, False, None, None
+
+    def on_waiting(self):
+        return bool(self.row) and self.row[0] == "ev" and self.row[1] in (self.waiting or [])
+
+    def move(self, row):
+        """You selected ROW (None: the view's first)."""
+        self.row = row
+        self.browsing = row is not None and not self.on_waiting()
+
+    def poll(self, waiting, refused, follow):
+        """What waits and what's refused now; the ids of each that are new. FOLLOW (the requests view
+        is open): a waiting request keeps the selection. Otherwise it goes to the next one that
+        waits, or, if you're browsing, only to a new one; to a refused one while none waits."""
+        new = [i for i in waiting if i not in self.waiting] if self.waiting is not None else []
+        new_refused = [i for i in refused if i not in self.refused] if self.refused is not None else []
+        before, self.waiting, self.refused = self.waiting or [], waiting, refused
+        if follow and not self.on_waiting():
+            if waiting and self.browsing and new:
+                self.move(("ev", min(new)))
+            elif waiting and not self.browsing:
+                gone = set(before) - set(waiting)
+                self.move(("ev", next_waiting(before, self.row[1] if self.row else None, gone) or waiting[0]))
+            elif not waiting and new_refused:
+                self.row, self.browsing = ("need", min(new_refused)), False
+        return new, new_refused
+
+    def settle(self, rows):
+        """The selected row is one of ROWS (the view's keys): if it's gone, a waiting request, else the first."""
+        if self.row not in rows:
+            self.row = next((r for r in rows if r[0] == "ev" and r[1] in self.waiting), rows[0] if rows else None)
+            self.browsing = False
+
+    def decided(self, ids):
+        """You decided IDS: on to the next one waiting, so you can work down the list; with none left,
+        or after a grant on a recent request, the decided one stays selected, to show how it went."""
+        nxt = next_waiting(self.waiting, self.row[1] if self.on_waiting() else None, ids)
+        if nxt is not None:
+            self.move(("ev", nxt))
+
+    def named(self, marked=()):
+        """The id of the request a and d decide first: a MARKED one, else the selected one if it
+        waits, else the one selected next."""
+        return next((i for i in self.waiting if i in marked),
+                    self.row[1] if self.on_waiting() else next(iter(self.waiting), None))
+
+
 def edit_item(st, edit):
     return next(e for e in st["pending"] if e["id"] == edit[0])
 
@@ -532,8 +587,7 @@ def run(scr, style, status, wrong=""):
         styles.update(ok=curses.color_pair(1), bad=curses.color_pair(2),
                       pending=curses.color_pair(3) | curses.A_BOLD, grant=curses.color_pair(4),
                       head=curses.color_pair(4) | curses.A_BOLD)
-    view, sel, msg, msg_t, seen, st, err = "requests", None, "", 0, None, None, None
-    seen_needs = None
+    view, cur, msg, msg_t, st, err = "requests", Cursor(), "", 0, None, None
     tops = {}  # each section's first row shown, by its heading's name or its index in the view
     marked = set()  # waiting requests' ids, which a, s, p and d decide together
     edit = None  # [request id, text]: the time being typed for a window on a privileged target
@@ -562,27 +616,19 @@ def run(scr, style, status, wrong=""):
             err = f"broker not reachable: {e}"
         pend_ids = {e["id"] for e in st["pending"]} if st else set()
         needs = (st.get("needs") or []) if st else []
-        need_ids = {e["id"] for e in needs}
-        if seen is not None and pend_ids - seen:
-            if notify:
-                curses.beep()
-                e = next(e for e in st["pending"] if e["id"] == min(pend_ids - seen))
-                notify_terminal(notify, f"apod broker: {e.get('name') or e['identity']} asks", e["request"])
-            # Not while a waiting request is selected: that would pull you off the one you're
-            # deciding (or working down the list).
-            if view == "requests" and not (sel and sel[0] == "ev" and sel[1] in seen & pend_ids):
-                sel = ("ev", min(pend_ids - seen))
+        new, new_needs = cur.poll([e["id"] for e in st["pending"]] if st else [], [e["id"] for e in needs],
+                                  view == "requests")
+        if notify and new:
+            curses.beep()
+            e = next(e for e in st["pending"] if e["id"] == min(new))
+            notify_terminal(notify, f"apod broker: {e.get('name') or e['identity']} asks", e["request"])
         # Its own notification even when a request starts waiting at the same time.
-        if seen_needs is not None and need_ids - seen_needs:
-            if notify:
-                curses.beep()
-                e = next(e for e in needs if e["id"] == min(need_ids - seen_needs))
-                up = e["upstream"]
-                notify_terminal(notify, f"apod broker: {e.get('name') or e['identity']} is blocked by {up['by']}",
-                                up.get("cause") or e["request"])
-            if view == "requests" and not (seen is not None and pend_ids - seen):  # what waits, selected first
-                sel = ("need", min(need_ids - seen_needs))
-        seen, seen_needs = pend_ids, need_ids
+        if notify and new_needs:
+            curses.beep()
+            e = next(e for e in needs if e["id"] == min(new_needs))
+            up = e["upstream"]
+            notify_terminal(notify, f"apod broker: {e.get('name') or e['identity']} is blocked by {up['by']}",
+                            up.get("cause") or e["request"])
         marked &= pend_ids
         # A privileged target's request is decided on its own, with its command in view.
         plain_ids = {e["id"] for e in st["pending"] if not e.get("elevate")} if st else set()
@@ -591,15 +637,14 @@ def run(scr, style, status, wrong=""):
             msg, msg_t = "that request is no longer waiting", now()
         if status:
             # The broker gone: its requests are too, so no "needs you" for what was waiting.
-            seq = status_seq(st["pending"] if st and not err else [], needs if not err else [])
+            seq = status_seq(st["pending"] if st and not err else [], needs if not err else [], cur.named(marked))
             if seq != shown:
                 write_terminal(seq)
                 shown = seq
         sections = tui_sections(view, st, marked)
         keys = [r[0] for _, rows in sections for r in rows if r[0] is not None]
-        if sel not in keys:
-            sel = keys[0] if keys else None
-        item = next((r[3] for _, rows in sections for r in rows if r[0] is not None and r[0] == sel), None)
+        cur.settle(keys)
+        item = next((r[3] for _, rows in sections for r in rows if r[0] is not None and r[0] == cur.row), None)
 
         hits = []  # (y, x0, x1, what): what's under the mouse
         scr.erase()
@@ -637,9 +682,9 @@ def run(scr, style, status, wrong=""):
         if prompt:
             detail, cursor = prompt_lines(prompt, w - 2)
         list_h = max(1, h - 5 - (len(detail) + 1 if detail else 0))
-        for i, (key, text, style) in enumerate(tui_lines(sections, sel, tops, list_h)):
+        for i, (key, text, style) in enumerate(tui_lines(sections, cur.row, tops, list_h)):
             attr = styles.get(style, 0)
-            if key is not None and key == sel:
+            if key is not None and key == cur.row:
                 attr |= curses.A_REVERSE
                 text = text.ljust(w - 2)
             put(3 + i, 1, text, attr)
@@ -684,13 +729,14 @@ def run(scr, style, status, wrong=""):
                 if what is None or (prompt and what[0] != "key"):
                     continue
                 if what[0] == "view":
-                    view, sel, tops = what[1], None, {}
+                    view, tops = what[1], {}
+                    cur.move(None)
                     continue
                 if what[0] == "row":
-                    sel = what[1]
+                    cur.move(what[1])
                     # Ctrl+click marks a waiting request, or unmarks it.
-                    if bstate & getattr(curses, "BUTTON_CTRL", 0) and sel[0] == "ev" and sel[1] in plain_ids:
-                        marked ^= {sel[1]}
+                    if bstate & getattr(curses, "BUTTON_CTRL", 0) and what[1][0] == "ev" and what[1][1] in plain_ids:
+                        marked ^= {what[1][1]}
                     continue
                 k = ord(what[1])
             else:
@@ -713,7 +759,7 @@ def run(scr, style, status, wrong=""):
                 try:
                     r = client("/scope/set", {"session": prompt["session"], "entry": prompt["text"],
                                               "replace": prompt["replace"]})
-                    sel = ("e", prompt["session"], r["kind"], r["value"])
+                    cur.move(("e", prompt["session"], r["kind"], r["value"]))
                     msg, msg_t = f"{r['entry']} is in the scope of {prompt['name']}", now()
                     prompt = None
                 except (OSError, BrokerError, ValueError) as e:  # what you wrote stays, to correct it
@@ -728,8 +774,7 @@ def run(scr, style, status, wrong=""):
                     (i, text), edit = edit, None
                     ev = client("/decide", {"id": i, "how": "window", "time": text})
                     msg, msg_t = f"allowed for {text}: {ev['request']}", now()
-                    nxt = next_waiting([k[1] for k in keys if k[1] in pend_ids], i, {i})
-                    sel = ("ev", nxt) if nxt is not None else sel
+                    cur.decided({i})
                 elif ch == "\x1b":
                     edit = None
                 elif k in (curses.KEY_BACKSPACE, 127, 8):
@@ -740,17 +785,18 @@ def run(scr, style, status, wrong=""):
             if ch in ("q", "\x1b"):
                 return
             if ch == "\t" or k == curses.KEY_BTAB:
-                view = TUI_VIEWS[(TUI_VIEWS.index(view) + (1 if ch == "\t" else -1)) % len(TUI_VIEWS)]
-                sel, tops = None, {}
+                view, tops = TUI_VIEWS[(TUI_VIEWS.index(view) + (1 if ch == "\t" else -1)) % len(TUI_VIEWS)], {}
+                cur.move(None)
             elif ch in ("1", "2", "3"):
-                view, sel, tops = TUI_VIEWS[int(ch) - 1], None, {}
+                view, tops = TUI_VIEWS[int(ch) - 1], {}
+                cur.move(None)
             elif k in (curses.KEY_DOWN, ord("j"), curses.KEY_UP, ord("k"), curses.KEY_NPAGE, curses.KEY_PPAGE,
                        curses.KEY_HOME, curses.KEY_END, ord("g"), ord("G")) and keys:
-                i = keys.index(sel) if sel in keys else 0
+                i = keys.index(cur.row)
                 step = {curses.KEY_DOWN: 1, ord("j"): 1, curses.KEY_UP: -1, ord("k"): -1,
                         curses.KEY_NPAGE: list_h, curses.KEY_PPAGE: -list_h}.get(k)
                 i = 0 if k in (curses.KEY_HOME, ord("g")) else len(keys) - 1 if k in (curses.KEY_END, ord("G")) else i + step
-                sel = keys[max(0, min(len(keys) - 1, i))]
+                cur.move(keys[max(0, min(len(keys) - 1, i))])
             elif ch == "m":
                 # Mouse off: the terminal's own selection works again (so does Shift+drag, in most
                 # terminals, with the mouse on).
@@ -768,9 +814,9 @@ def run(scr, style, status, wrong=""):
                 msg, msg_t = f"copied #{item['id']} to the clipboard (if the terminal allows OSC 52)", now()
             elif view == "requests" and ch == " " and item and item["id"] in plain_ids:
                 marked ^= {item["id"]}
-                nxt = keys[min(keys.index(sel) + 1, len(keys) - 1)]
+                nxt = keys[min(keys.index(cur.row) + 1, len(keys) - 1)]
                 if nxt[1] in pend_ids:  # down to the next one waiting, to mark several in a row
-                    sel = nxt
+                    cur.move(nxt)
             elif view == "requests" and ch == "*" and plain_ids:
                 marked = set() if marked else set(plain_ids)
             elif privileged and not marked and ch and ch in "aw" and not whole:
@@ -779,8 +825,7 @@ def run(scr, style, status, wrong=""):
                 edit = [item["id"], elevate.fmt_secs(item["elevate"]["seconds"])]
             elif view == "requests" and ch and ch in "aspd" and (marked or item):
                 how = {"a": "once", "s": "session", "p": "identity", "d": "deny"}[ch]
-                waiting = [k[1] for k in keys if k[1] in pend_ids]
-                ids = [i for i in waiting if i in marked] if marked else [item["id"]]
+                ids = [i for i in cur.waiting if i in marked] if marked else [item["id"]]
                 done, errors = [], []
                 for i in ids:
                     try:
@@ -798,12 +843,7 @@ def run(scr, style, status, wrong=""):
                 msg_t = now()
                 decided = {e["id"] for e in done}
                 marked -= decided
-                # On to the next one waiting, so you can work down the list; with none left, or
-                # after a grant on a recent request, the decided one stays selected, to show how
-                # it went.
-                nxt = next_waiting(waiting, sel[1] if sel and sel[0] == "ev" else None, decided)
-                if nxt is not None:
-                    sel = ("ev", nxt)
+                cur.decided(decided)
             elif view == "sessions" and item and ch == "x" and item.get("window"):
                 client("/windows/revoke", {"id": item["id"]})
                 msg, msg_t = f"revoked ssh:{item['target']}: its connections are closed", now()
