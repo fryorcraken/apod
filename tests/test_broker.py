@@ -1098,14 +1098,15 @@ class BrokerTest(unittest.TestCase):
         buttons = [(k, f" {k} {label} ") for k, label in tui.tui_buttons("requests", ev(1))]
         self.assertEqual([k for k, _ in tui.footer_fit(buttons, 70)], ["a", "s", "p", "d", "q"])
         self.assertEqual(tui.footer_fit(buttons, 999), buttons)
-        # Waiting and recent requests: two sections, each under its heading, each scrolled on its
-        # own. The waiting ones get the room they need up to half, more if few are recent.
+        # Waiting and decided requests: two sections, each under its heading, each scrolled on its
+        # own. The waiting ones get the room they need up to half, more if few are decided.
         recent = [dict(ev(i), decision="denied") for i in range(10, 40)]
-        sec = tui.tui_sections("requests", dict(st, events=recent))
-        self.assertEqual([(h, len(r)) for h, r in sec], [("Waiting for approval (2)", 2), ("Recent requests", 30)])
+        sec = tui.tui_sections("requests", dict(st, events=recent), history=True)
+        self.assertEqual([(h, len(r)) for h, r in sec],
+                         [("Waiting for approval (2)", 2), ("Decisions · all shown (h)", 30)])
         self.assertEqual(tui.section_heights(sec, 20), [2, 15])  # 20 - 2 headings - the blank line
         many = [ev(i) for i in range(1, 40)]
-        self.assertEqual(tui.section_heights(tui.tui_sections("requests", dict(st, pending=many, events=recent)), 20),
+        self.assertEqual(tui.section_heights(tui.tui_sections("requests", dict(st, pending=many, events=recent), history=True), 20),
                          [8, 9])
         self.assertEqual(tui.section_heights(tui.tui_sections("requests", dict(st, pending=many)), 20), [17, 0])
         self.assertEqual(tui.section_heights(tui.tui_sections("requests", dict(st, pending=[])), 20), [1, 16])
@@ -1115,7 +1116,7 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(tui.scroll(3, None, 2, 10), 0)
         # A short terminal: the selected row always shows, in its section, under its heading if
         # there's room for that.
-        sec = tui.tui_sections("requests", dict(st, events=recent))
+        sec = tui.tui_sections("requests", dict(st, events=recent), history=True)
         for height in range(1, 8):
             for sel in (("ev", 2), ("ev", 25)):
                 with self.subTest(height=height, sel=sel):
@@ -1123,6 +1124,25 @@ class BrokerTest(unittest.TestCase):
                     self.assertLessEqual(len(lines), height)
                     self.assertIn(sel, [l[0] for l in lines])
                     self.assertEqual(lines[0][2] == "head", height >= 2)
+
+    def test_tui_counts_what_the_scope_allowed(self):
+        """The decided requests: those the scope allowed are counted, not listed, unless one failed then;
+        while something waits, only the last three show, and the selected one."""
+        tui = self.tui()
+        ev = lambda i, decision="allowed", **kw: dict({"id": i, "decision": decision, "exit": 0}, **kw)
+        shown = lambda *a: ([e["id"] for e in tui.tui_decided(*a)[0]], tui.tui_decided(*a)[1])
+        events = [ev(1), ev(2, exit=200), ev(3, exit=None), ev(4, "pending"), ev(5, "denied by you")]
+        self.assertEqual(shown(events, [], False, None), ([5], "Decisions · 3 allowed by scope hidden (h)"))
+        self.assertEqual(shown(events, [], True, None), ([5, 3, 2, 1], "Decisions · all shown (h)"))
+        self.assertEqual(shown(events[3:], [], False, None), ([5], "Decisions"))
+        # Allowed, then it failed: GitHub refused it, gh failed, a command's exit, an HTTP status.
+        failed = [ev(6, upstream={"by": "gh"}), ev(7, exit=1), ev(8, exit=255), ev(9, exit=-9), ev(10, exit=404)]
+        self.assertEqual(shown(events + failed, [], False, None)[0], [10, 9, 8, 7, 6, 5])
+        self.assertEqual(shown(events + failed, [ev(4)], False, None),
+                         ([10, 9, 8], "Decisions · 3 older, 3 by scope hidden (h)"))
+        self.assertEqual(shown(events + failed, [ev(4)], False, ("ev", 5))[0], [10, 9, 8, 5])
+        # A window's start and what ran in it aren't the scope's.
+        self.assertEqual(shown([ev(1, "allowed (20s left)"), ev(2, "started")], [], False, None)[0], [2, 1])
 
     def test_gh_help_in_either_layout(self):
         # The broker learns gh's flags from its --help, and gh 2.104 changed how it lists booleans. In
@@ -2393,7 +2413,7 @@ class BrokerTest(unittest.TestCase):
         st = {"sessions": [{"id": "s1", "name": "[nanoclaw] dev"}], "pending": [], "needs": [ev], "events": [ev],
               "grants": {}, "ask_timeout": 90}
         sec = tui.tui_sections("requests", st)
-        self.assertEqual([head for head, _ in sec], ["Needs you (1)", "Waiting for approval (0)", "Recent requests"])
+        self.assertEqual([head for head, _ in sec], ["Needs you (1)", "Waiting for approval (0)", "Decisions"])
         key, text, style, item = sec[0][1][0]
         self.assertEqual((key, style), (("need", 6870), "bad"))
         self.assertRegex(text, r"6870 +\[nanoclaw\] dev +BLOCKED by GitHub +git push --force github.com/marclawclaw")
@@ -2421,7 +2441,7 @@ class BrokerTest(unittest.TestCase):
         # Dismissed (or fixed): it leaves "Needs you"; the request still shows what happened.
         st["needs"] = []
         sec = tui.tui_sections("requests", st)
-        self.assertEqual([head for head, _ in sec], ["Waiting for approval (0)", "Recent requests"])
+        self.assertEqual([head for head, _ in sec], ["Waiting for approval (0)", "Decisions"])
         rows = [r for _, rs in sec for r in rs]
         item = next(r[3] for r in rows if r[0] == ("ev", 6870))
         self.assertNotIn(("x", "Dismiss"), tui.tui_buttons("requests", item))
@@ -2433,7 +2453,7 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("gh said: HTTP 422", lines)
         # Above waiting and recent, "Needs you" gets what it needs up to a third; they share the rest.
         row = lambda n: [(("ev", i), f"row {i}", "", None) for i in range(n)]
-        three = [("Needs you (2)", row(2)), ("Waiting", row(1)), ("Recent requests", row(30))]
+        three = [("Needs you (2)", row(2)), ("Waiting", row(1)), ("Decisions", row(30))]
         self.assertEqual(tui.section_heights(three, 20), [2, 1, 12])  # 20 - 3 headings - 2 blank lines
         self.assertEqual(tui.section_heights([(three[0][0], row(10))] + three[1:], 20), [5, 1, 9])
         lines = tui.tui_lines(three, None, {}, 20)
@@ -3955,6 +3975,31 @@ class TuiTest(unittest.TestCase):
         ui.type("s\r")
         self.settled(ui, "gh pr merge 1")
         self.assertIsNone(plain(0.5))
+
+    def test_a_short_history(self):
+        """What the scope allowed is counted, not listed; while a request waits, the last three decisions
+        show. h, or a click on the heading, shows all of them."""
+        for n in range(5):
+            self.ask(f"gh pr list {n}", "read")
+        self.ask("gh pr checks", "read", up={"by": "gh", "detail": "exit 8"})
+        for n in range(4):
+            denied = self.ask(f"gh pr merge {n}")
+            self.admin("deny", self.admin("pending").stdout.split()[0])
+            denied()
+        ui = self.ui()
+        ui.until("Decisions · 5 allowed by scope hidden (h)")
+        self.assertIsNone(ui.line("gh pr list"))
+        self.assertIn("gh failed", ui.line("gh pr checks"))
+        self.assertIn("gh pr merge 0", str(ui))
+        self.ask("gh pr merge 9")
+        ui.until("Decisions · 2 older, 5 by scope hidden (h)")
+        self.assertEqual([n for n in range(4) if ui.line(f"gh pr merge {n}")], [1, 2, 3])
+        ui.type("h")
+        ui.until("Decisions · all shown (h)")
+        self.assertIn("allowed", ui.line("gh pr list 0"))
+        self.assertIn("gh pr merge 9", ui.selected())
+        ui.click("all shown (h)")
+        ui.until("Decisions · 2 older, 5 by scope hidden (h)")
 
 
 class PackCommitsTest(unittest.TestCase):

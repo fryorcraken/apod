@@ -251,7 +251,8 @@ The broker turns each request into actions and targets, and checks them before a
 - **Every request is logged** to `~/.local/state/apod/broker/log.jsonl`: what was asked, the actions and
   targets and the decision; for one that went ahead and then failed (GitHub refused it, gh
   exited with an error), a later record with what the upstream said and why.
-- **You can follow it live:** in `apod broker` (the TUI), or with `apod broker log -f`.
+- **You can follow it live:** with `apod broker log -f`, or in `apod broker` (the TUI), where `h`
+  lists the requests the scope allowed too.
 - **What the broker says about a failure is partly the pod's.** When GitHub refuses an allowed
   request, the broker explains it from GitHub's answer, which echoes names, paths and GraphQL
   strings the pod chose. So it suggests adding a scope to the account's token only when the
