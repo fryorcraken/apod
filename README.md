@@ -190,8 +190,9 @@ Everything the broker does for a pod is an extension, each with its own guide:
 - **gh:** `gh` in the pod, run by the broker as a host `gh` account
   ([GitHub](docs/guides.md#github)).
 - **github:** git fetch and push to github.com remotes, with that account's token.
-- **rad:** git fetch and push to `rad://` remotes, as the host's Radicle identity; off until
-  `[rad] autodetect = true` ([Radicle](docs/guides.md#radicle)).
+- **rad:** git fetch and push to `rad://` remotes, and `rad` to read issues, patches and CI
+  results and to comment, as the host's Radicle identity; off until `[rad] autodetect = true`
+  ([Radicle](docs/guides.md#radicle)).
 - **git-sign:** commit and tag signatures with a key the broker holds
   ([Signing commits](docs/guides.md#signing-commits)).
 - **ssh:** logins to the hosts in scope with the broker's agent ([ssh](docs/guides.md#ssh)); root,

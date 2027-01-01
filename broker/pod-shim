@@ -2,6 +2,7 @@
 """The pod's side of the apod broker, one script under several names (mounted in /usr/local/bin):
 
   gh                 sends gh commands to the broker, which runs the real gh on the host
+  rad                sends rad commands to the broker, which runs the host's rad
   apod-git-forward   serves git's github.com and rad:// remotes on 127.0.0.1 (a random port and a
                      path secret) and relays them to the broker
   apod-sign          git's gpg.ssh.program: the broker signs commits and tags (-Y sign); verifying
@@ -36,6 +37,20 @@ class UnixHTTP(http.client.HTTPConnection):
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.connect(SOCK)
+
+
+def print_reply(r):
+    """Print the output the broker sends, a JSON object per line: the command's exit status."""
+    code = 1
+    for line in r:
+        msg = json.loads(line)
+        if msg["t"] == "exit":
+            code = msg["code"]
+        else:
+            stream = sys.stdout.buffer if msg["t"] == "out" else sys.stderr.buffer
+            stream.write(base64.b64decode(msg["d"]))
+            stream.flush()
+    return code
 
 
 def git(*args):
@@ -701,6 +716,31 @@ def sign(argv):
 
 
 # ---------------------------------------------------------------------------------------------
+# rad: issues, patches and CI results
+
+def rad_repo():
+    """The Radicle repository of the current folder: its rad remote's, else its first rad:// one's."""
+    urls = dict(line.split(" ", 1) for line in (git("config", "--get-regexp", r"^remote\..*\.url$") or "").splitlines())
+    for u in [urls.get("remote.rad.url", ""), *urls.values()]:
+        m = re.match(r"rad://(z\w+)", u)
+        if m:
+            return m.group(1)
+    return None
+
+
+def rad(argv):
+    if argv[:2] == ["job", "show"]:  # HEAD, a branch: the pod's git knows them
+        argv = argv[:2] + [a if a.startswith("-") else git("rev-parse", "--verify", "-q", a + "^{commit}") or a
+                           for a in argv[2:]]
+    c = UnixHTTP()
+    c.request("POST", "/rad", json.dumps({"argv": argv, "repo": rad_repo()}), {"Content-Type": "application/json"})
+    r = c.getresponse()
+    if r.status != 200:
+        sys.exit(f"rad (apod): the broker answered {r.status}: {r.read().decode(errors='replace').strip()}")
+    return print_reply(r)
+
+
+# ---------------------------------------------------------------------------------------------
 # apod-ssh-connect: ssh's ProxyCommand
 
 def ssh_connect(argv):
@@ -814,16 +854,7 @@ def elevate(argv):
     r = c.getresponse()
     if r.status != 200:
         sys.exit(f"apod-elevate: the broker answered {r.status}: {r.read().decode(errors='replace').strip()}")
-    code = 1
-    for line in r:
-        msg = json.loads(line)
-        if msg["t"] == "exit":
-            code = msg["code"]
-        else:
-            stream = sys.stdout.buffer if msg["t"] == "out" else sys.stderr.buffer
-            stream.write(base64.b64decode(msg["d"]))
-            stream.flush()
-    return code
+    return print_reply(r)
 
 
 if __name__ == "__main__":
@@ -834,10 +865,10 @@ if __name__ == "__main__":
         sys.exit(sign(sys.argv[1:]))
     elif name == "apod-ssh-connect":
         sys.exit(ssh_connect(sys.argv[1:]))
-    elif name == "apod-elevate":
+    elif name in ("rad", "apod-elevate"):
         try:
-            sys.exit(elevate(sys.argv[1:]))
+            sys.exit((rad if name == "rad" else elevate)(sys.argv[1:]))
         except OSError as e:
-            sys.exit(f"apod-elevate: can't reach the apod broker at {SOCK}: {e}")
+            sys.exit(f"{name}: can't reach the apod broker at {SOCK}: {e}")
     else:
         sys.exit(gh(sys.argv[1:]))

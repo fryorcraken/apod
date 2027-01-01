@@ -348,8 +348,10 @@ loaded.
 - **`gh-search`**, no levels: gh `search issues`, `search prs`, `search code`,
   `search commits`, `search repos`, where it's in scope. A `gh` entry at `read` or above also
   allows them where it reads.
-- **`rad`**, default `write` (`[rad] default_level`): `read`: rad `fetch`;
-  `write`: rad `push branch`, `push patch`, `push force`, git-sign `commit`, `tag`;
+- **`rad`**, default `write` (`[rad] default_level`): `read`: rad `fetch`,
+  `issue list`, `issue show`, `patch list`, `patch show`, `patch diff`, `cob show`, `job list`,
+  `job show`; `write`: rad `push branch`, `push patch`, `push force`, `issue comment`, `patch
+  comment`, git-sign `commit`, `tag`;
   `maintain`: rad `push default-branch`, `push tag`, `push delete`.
 - **`ssh`**, no levels: `ssh:connect`, `ssh:login`, to the hosts in scope. (An entry written with
   the former levels, `ssh:HOST:login` or `:connect`, is read as `ssh:HOST`.)
@@ -407,6 +409,9 @@ extension binds it to); the other targets need only be in scope ([guide](guides.
   fetch of a GitHub repository outside the scope that GitHub answers 404 for (no such
   repository, or the account can't see it) is refused at once, without asking, and shown as
   `git fetch github.com/OWNER/REPO (not found as LOGIN)`.
+- **rad** (the command): by the command's two words, `rad:issue comment`; its target is the
+  `--repo` or the folder's `rad://` remote. A command or a flag the broker doesn't know is refused
+  at once, without asking.
 - **git-sign**: `git-sign:commit`, `git-sign:tag`; `git-sign:as other` when the author, committer or tagger isn't
   the identity's identity; `git-sign:other` for anything that isn't a commit or tag. The target is the
   repository, by the remote the branch pushes to, else its folder (`git-local:`): signing is

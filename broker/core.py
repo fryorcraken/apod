@@ -1221,7 +1221,7 @@ def agent_refusal(text, by):
     """A failure to sign with a key of the broker's ssh-agent because it isn't loaded (its lifetime
     ended, or the broker started again): an outcome only the user can fix, or None."""
     if re.search(r"[Cc]ouldn't find key in agent|[Cc]ouldn't get agent socket|communication with agent failed|"
-                 r"key (?:was )?not (?:found|loaded) in (?:the )?(?:ssh-)?agent", text or ""):
+                 r"(?:key|Identity \S+) (?:was )?not (?:found|loaded) in (?:the )?(?:ssh-)?agent", text or ""):
         return {"by": by, "refused": "key-not-loaded", "where": "host", "pod_can_fix": False,
                 "cause": "the key isn't loaded in the broker's ssh-agent (its lifetime ended, or the broker restarted)",
                 "fix": "apod broker keys", "then": "tell the agent to retry it"}

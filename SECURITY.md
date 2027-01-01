@@ -243,6 +243,9 @@ The broker turns each request into actions and targets, and checks them before a
   not their values.
 - **Radicle pushes land in a staging repository the broker owns,** with hooks disabled, and the
   broker pushes on from there. Nothing from the pod's repository (hooks, config) runs on the host.
+- **`rad` in the pod** runs the host's `rad` only for a fixed list of commands and flags, in a command
+  line the broker writes: IDs must be hex digits, and there's no flag that names a file, opens an
+  editor, or edits or deletes a comment. Reading never uses the Radicle key.
 - **Fetches** are served from the host's Radicle storage, limited to the repository asked for, or
   proxied to GitHub.
 
@@ -333,8 +336,10 @@ The broker turns each request into actions and targets, and checks them before a
 - **What signatures mean.** A commit signed by the broker's key says that a pod using that key
   made it, not that you reviewed it. If "Verified" on GitHub should mean "reviewed by a human",
   use a separate signing key for pods.
-- **Radicle identity.** Pushes go out as the host's Radicle identity unless `[rad] home` points at
-  a separate one, so a pod's patches look like yours.
+- **Radicle identity.** Pushes and comments go out as the host's Radicle identity unless `[rad]
+  home` points at a separate one, so a pod's patches and comments look like yours.
+- **Who published a CI result.** `rad job` shows what nodes signed, and any node whose changes yours
+  accepts can sign one. apod doesn't decide which to trust: compare the `node_id`.
 - **Reads within the scope, and of public repositories.** `read` allows broad reads, such as
   `api GET /repos/{repo}/*`, and every level allows fetching. Every public GitHub repository is
   at `read` too (`gh:@public`, in every pod's scope unless `[gh] public = false`): the pod reads
