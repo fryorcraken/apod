@@ -10,6 +10,7 @@ from core import (PATHS, SCOPES, BrokerError, client, fmt_scope, fmt_target, fmt
                   parse_scope)
 
 TUI_VIEWS = ["requests", "sessions", "grants"]
+NARROW = 80  # columns: below it, the lists' own columns shrink and the footer takes several rows
 
 
 def setting(table, key):
@@ -164,32 +165,54 @@ def tui_decided(events, waiting, history, sel):
     return shown, "Decisions" + (f" · {', '.join(hidden)} hidden (h)" if hidden else "")
 
 
-def tui_sections(view, st, marked=(), history=False, sel=None):
+def cut(text, width):
+    """TEXT in WIDTH columns at most, with a … if some of it is missing."""
+    return text if len(text) <= width else text[:max(0, width - 1)] + "…"
+
+
+def tui_title(st, marked, width):
+    """The top line: how many sessions, requests that wait... In a narrow terminal the sessions come last:
+    what waits has to show."""
+    parts = [f"{len(st['sessions'])} session(s)", f"{len(st['pending'])} waiting"] + \
+        ([f"{len(st['needs'])} blocked"] if st.get("needs") else []) + \
+        ([f"{len(st['windows'])} privileged window(s)"] if st.get("windows") else []) + \
+        ([f"{len(marked)} marked"] if marked else []) + [f"requests wait {st['ask_timeout']}s"]
+    if width < NARROW:
+        parts.append(parts.pop(0))
+    return " apod broker " + "".join(f"· {p} " for p in parts)
+
+
+def tui_sections(view, st, marked=(), history=False, sel=None, width=NARROW):
     """A view's sections, each scrolled on its own under a heading that stays: [(heading, rows)];
     a row is (key, text, style, item), key None if it can't be selected. A waiting request in
-    MARKED (ids) shows a *. HISTORY and SEL: see tui_decided."""
+    MARKED (ids) shows a *. HISTORY and SEL: see tui_decided. In a narrow terminal (WIDTH) a request's
+    row leaves out what its details say too, for its text to show."""
     rows = []
     if st is None:
         return [(None, rows)]
     names = {x["id"]: x.get("name") for x in st["sessions"]}
     who = lambda e: (names.get(e["session"]) or e.get("name") or e.get("identity") or e.get("profile") or "")[:24]
+    narrow, short = width < NARROW, max(6, (width - 32) // 2)  # a narrow terminal's columns for who asks
     if view == "requests":
         needs = st.get("needs") or []
         ids = {e["id"] for e in needs}
-        blocked = [(("need", e["id"]), f" {e['id']:>5}  {who(e):<24} {'BLOCKED by ' + e['upstream']['by']:<20} "
-                    f"{e['request']}", "bad", dict(e, needs=True)) for e in needs]
+        blocked = [(("need", e["id"]), (f" {e['id']:>3} {cut('BLOCKED by ' + e['upstream']['by'], 17):<17} " if narrow else
+                                        f" {e['id']:>5}  {who(e):<24} {'BLOCKED by ' + e['upstream']['by']:<20} ")
+                    + e["request"], "bad", dict(e, needs=True)) for e in needs]
         pend, recent = st["pending"], []
         for e in pend:
             left = max(0, int(e["ts"] + st["ask_timeout"] - now()))
             mark = "*" if e["id"] in marked else " "
-            rows.append((("ev", e["id"]), f"{mark}{e['id']:>5} {left:>3}s  {who(e):<24} {e['request']}", "pending", e))
+            rows.append((("ev", e["id"]), (f"{mark}{e['id']:>3} {left:>3}s {cut(who(e), short):<{short}} " if narrow else
+                                           f"{mark}{e['id']:>5} {left:>3}s  {who(e):<24} ") + e["request"], "pending", e))
         if not pend:
             rows.append((None, "       nothing waiting", "dim", None))
         decided, head = tui_decided(st["events"], pend, history, sel)
         for e in decided:
             label, style = tui_status(e)
-            recent.append((("ev", e["id"]), f" {e['id']:>5} {fmt_time(e['ts'])[6:]}  {who(e):<24} "
-                           f"{label:<17} {e['request']}", style, dict(e, needs=True) if e["id"] in ids else e))
+            recent.append((("ev", e["id"]), (f" {e['id']:>3} {cut(label, 14):<14} " if narrow else
+                                             f" {e['id']:>5} {fmt_time(e['ts'])[6:]}  {who(e):<24} {label:<17} ")
+                           + e["request"], style, dict(e, needs=True) if e["id"] in ids else e))
         return ([(f"Needs you ({len(needs)})", blocked)] if needs else []) + \
             [(f"Waiting for approval ({len(pend)})", rows), (head, recent)]
     elif view == "sessions":
@@ -261,7 +284,7 @@ def tui_detail(e, st, width, height=None):
         for i, f in enumerate(fields):
             if keep[i] < len(f):
                 fields[i] = f[:keep[i] - 1] + [f[keep[i] - 1][:max(0, width - 4)] + " …"]
-    return [line for f in fields for line in f]
+    return [line for f in fields for line in f][:height]
 
 
 def copy_seq(text):
@@ -384,21 +407,56 @@ EDIT_BUTTONS = [("\n", "Approve"), ("\x1b", "Go back")]  # and while you write a
 FOOTER_FIRST = "\n\x1bawspdqexc *y\tm"  # which footer buttons stay when not all fit, the first first
 
 
-def button_text(key, label, chosen=False):
-    """A footer button; the highlighted one (CHOSEN) is in brackets, which show without colours too."""
-    name = {"\t": "Tab", " ": "Space", "\n": "Enter", "\x1b": "Esc"}.get(key, key)
-    return f"[{name} {label}]" if chosen else f" {name} {label} "
+def button_text(key, label, chosen, width):
+    """A footer button, in WIDTH at most; the highlighted one (CHOSEN) is in brackets, which show without
+    colours too."""
+    text = cut({"\t": "Tab", " ": "Space", "\n": "Enter", "\x1b": "Esc"}.get(key, key) + " " + label, width - 2)
+    return f"[{text}]" if chosen else f" {text} "
 
 
-def footer_fit(buttons, width):
-    """The footer's buttons, [(key, text)], that fit in WIDTH (with a space after each): the
-    decisions first, then Quit, then the rest; in their order."""
-    keep, room = set(), width
+def footer_rows(buttons, width):
+    """The footer's buttons, [(key, text)], on as many rows of WIDTH as they take (with a space after each)."""
+    rows, room = [], 0
+    for b in buttons:
+        if not rows or len(b[1]) + 1 > room:
+            rows.append([])
+            room = width
+        rows[-1].append(b)
+        room -= len(b[1]) + 1
+    return rows
+
+
+def footer_fit(buttons, width, rows=1):
+    """The footer's rows, ROWS at most: the buttons that fit in them, the decisions first, then Quit,
+    then the rest; in their order."""
+    keep = []
     for n in sorted(range(len(buttons)), key=lambda n: FOOTER_FIRST.index(buttons[n][0])):
-        if len(buttons[n][1]) + 1 <= room:
-            keep.add(n)
-            room -= len(buttons[n][1]) + 1
-    return [b for n, b in enumerate(buttons) if n in keep]
+        fit = footer_rows([buttons[i] for i in sorted(keep + [n])], width)
+        if len(fit) <= rows and all(sum(len(text) + 1 for _, text in row) <= width for row in fit):
+            keep.append(n)
+    return footer_rows([buttons[i] for i in sorted(keep)], width)
+
+
+ROOMY = 20  # lines for the list and the details, from which on the footer's rows have a blank one between them
+
+
+def tui_layout(height, width, buttons, need, whole, privileged=False):
+    """How a terminal's lines are shared: (the footer's rows, how far apart they are, the list's lines, the
+    detail pane's). The list NEEDs so many to show whole, the details WHOLE. Three lines are the title's,
+    the tabs' and the message's, one is blank above the footer: a row at NARROW columns and more, else as
+    many as the buttons take, while 7 lines are left for the rest (two for the decisions, in any case).
+    The details get at most half the room, more if the list doesn't need it, so the list always shows. A
+    PRIVILEGED request's get more, and the footer's rows if it takes them: what's approved has to show
+    whole."""
+    most = 1 if width >= NARROW or height < 7 else max(2, height - 11)
+    for rows, gap in ((most, 2), (most, 1), (min(2, most), 1)):
+        footer = footer_fit(buttons, width - 2, rows)
+        body = height - 5 - (len(footer) - 1) * gap
+        room = min(max(6, body - 4 if privileged else body // 2, body - 1 - need), body - 2)
+        if (gap == 1 or body >= ROOMY) and (room >= whole or not privileged):
+            break
+    shown = min(whole, room) if room >= 3 else 0
+    return footer, gap, max(1, body - (shown + 1 if shown else 0)), shown
 
 
 def section_heights(sections, height):
@@ -419,11 +477,12 @@ def section_heights(sections, height):
 def tui_lines(sections, sel, tops, height):
     """The list's HEIGHT lines at most, (key, text, style): each section's heading and the part of
     it that shows, scrolled so the selected row (SEL) does. TOPS: each section's first row shown,
-    by its heading's name (or its index), updated. Too short for both sections, a heading and a row each: the selected
-    row's section only; for its heading and a row: no heading."""
+    by its heading's name (or its index), updated. Too short for all sections, a heading and a row each: without
+    the last ones the selected row isn't in; for its heading and a row: no heading."""
     shown = list(enumerate(sections))
-    if len(shown) > 1 and height < 3 * len(shown) - 1:
-        shown = [x for x in shown if any(r[0] is not None and r[0] == sel for r in x[1][1])] or shown[:1]
+    while len(shown) > 1 and height < 3 * len(shown) - 1:
+        other = [x for x in shown if not any(r[0] is not None and r[0] == sel for r in x[1][1])]
+        shown.remove(other[-1])
     if height < 2:
         shown = [(n, (None, rows)) for n, (_, rows) in shown]
     lines = []
@@ -711,7 +770,8 @@ def run(scr, style, status, wrong=""):
             if seq != shown:
                 write_terminal(seq)
                 shown = seq
-        sections = tui_sections(view, st, marked, history, cur.row)
+        h, w = scr.getmaxyx()
+        sections = tui_sections(view, st, marked, history, cur.row, w)
         keys = [r[0] for _, rows in sections for r in rows if r[0] is not None]
         cur.settle(keys)
         item = next((r[3] for _, rows in sections for r in rows if r[0] is not None and r[0] == cur.row), None)
@@ -722,14 +782,7 @@ def run(scr, style, status, wrong=""):
 
         hits = []  # (y, x0, x1, what): what's under the mouse
         scr.erase()
-        h, w = scr.getmaxyx()
-        title = " apod broker "
-        if st:
-            title += f"· {len(st['sessions'])} session(s) · {len(st['pending'])} waiting " + \
-                (f"· {len(st['needs'])} blocked " if st.get("needs") else "") + \
-                (f"· {len(st['windows'])} privileged window(s) " if st.get("windows") else "") + \
-                (f"· {len(marked)} marked " if marked else "") + f"· requests wait {st['ask_timeout']}s "
-        put(0, 0, title.ljust(w), curses.A_REVERSE)
+        put(0, 0, (tui_title(st, marked, w) if st else " apod broker ").ljust(w), curses.A_REVERSE)
         x = 1
         for i, v in enumerate(TUI_VIEWS):
             label = f" {i + 1} {v.capitalize()} "
@@ -738,6 +791,8 @@ def run(scr, style, status, wrong=""):
             x += len(label) + 1
         if err:
             put(2, 1, err, styles["bad"])
+        elif editing and w < NARROW:
+            put(2, 1, f"any command for: {edit[1]}_ (at most {elevate.fmt_secs(editing['elevate']['max'])})", styles["pending"])
         elif editing:
             put(2, 1, f"any command on ssh:{editing['elevate']['target']} for: {edit[1]}_   "
                       f"(Enter approves, at most {elevate.fmt_secs(editing['elevate']['max'])}; Esc goes back)",
@@ -750,16 +805,19 @@ def run(scr, style, status, wrong=""):
             put(2, 1, wrong, styles["bad"])
         elif decisions:
             put(2, 1, f"Enter: {dict(decisions)[cur.choice]} · Esc: {dict(decisions)['d']} · ←/→ choose", curses.A_DIM)
-        # The detail pane gets at most half the room below the tabs, so the list always shows.
-        # A privileged request's gets more: what's approved has to show whole.
+        chosen = cur.choice if decisions else None
+        buttons = [(key, button_text(key, label, key == chosen, w - 3)) for key, label in
+                   (PROMPT_BUTTONS if prompt else EDIT_BUTTONS if edit else tui_buttons(view, item, mouse, marked_evs))]
         privileged = view == "requests" and item and item["decision"] == "pending" and item.get("elevate")
-        room = max(6, h - 9 if privileged else (h - 5) // 2)
-        detail = tui_detail(item, st, w, room) if view == "requests" and item else []
-        whole = not privileged or detail == tui_detail(item, st, w)
-        cursor = None
+        detail, cursor = tui_detail(item, st, w) if view == "requests" and item else [], None
         if prompt:
             detail, cursor = prompt_lines(prompt, w - 2)
-        list_h = max(1, h - 5 - (len(detail) + 1 if detail else 0))
+        need = sum(len(rows) + bool(head) for head, rows in sections) + len(sections) - 1
+        footer, gap, list_h, room = tui_layout(h, w, buttons, need, len(detail), privileged)
+        whole = not privileged or (room == len(detail) and w >= 22)  # tui_detail's lines are 20 wide at least
+        if room < len(detail):
+            detail = detail[:max(2, room)] if prompt else tui_detail(item, st, w, room)
+        below = (len(footer) - 1) * gap + 1  # the footer's lines
         for i, (key, text, style) in enumerate(tui_lines(sections, cur.row, tops, list_h)):
             attr = styles.get(style, 0)
             if key is not None and key == cur.row:
@@ -771,7 +829,7 @@ def run(scr, style, status, wrong=""):
             elif "(h)" in text:
                 hits.append((3 + i, 0, w, ("key", "h")))
         if detail:
-            y = h - 2 - len(detail)
+            y = h - below - 1 - len(detail)
             put(y - 1, 0, "─" * w, curses.A_DIM)
             for i, line in enumerate(detail):
                 if prompt:
@@ -781,15 +839,13 @@ def run(scr, style, status, wrong=""):
             if cursor:
                 at = prompt["text"][prompt["pos"]:prompt["pos"] + 1] or " "
                 put(y + cursor[0], 1 + cursor[1], at, curses.A_REVERSE)
-        chosen = cur.choice if decisions else None
-        buttons = [(key, button_text(key, label, key == chosen)) for key, label in
-                   (PROMPT_BUTTONS if prompt else EDIT_BUTTONS if edit else tui_buttons(view, item, mouse, marked_evs))]
-        x = 1
-        for key, text in footer_fit(buttons, w - 2):
-            put(h - 1, x, text, curses.A_DIM | curses.A_REVERSE if key in (chr(9), "q") else
-                styles["button"] | (curses.A_BOLD if key == chosen else 0))
-            hits.append((h - 1, x, x + len(text), ("key", key)))
-            x += len(text) + 1
+        for y, row in zip(range(h - below, h, gap), footer):
+            x = 1
+            for key, text in row:
+                put(y, x, text, curses.A_DIM | curses.A_REVERSE if key in (chr(9), "q") else
+                    styles["button"] | (curses.A_BOLD if key == chosen else 0))
+                hits.append((y, x, x + len(text), ("key", key)))
+                x += len(text) + 1
         scr.refresh()
         cur.drawn(time.monotonic())
 

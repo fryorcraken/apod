@@ -1273,6 +1273,9 @@ BASH_DEFAULT_TIMEOUT_MS = "330000"   # 5m30s: a little more than the wait
   [add and change scope entries](#changing-a-running-pods-scope). **View 3** lists the approvals saved for identities; `x` removes one.
 - Tab or `1`–`3` switch views, `q` quits (Esc doesn't). The mouse works: click a tab, a row, or a footer button
   (each shows its key); the wheel scrolls.
+- It fits a narrow split: below 80 columns a request's row drops the columns its details repeat, and
+  the footer's buttons go on several rows. In a very short one, the buttons that decide a request
+  stay when not all fit; every key works either way.
 - To select text, hold Shift while you drag, or press `m` to hand the mouse to the terminal (`m`
   again takes it back). `y` copies the selected request's details (OSC 52: kitty, foot, Ghostty,
   WezTerm, iTerm2, Alacritty, tmux with `set-clipboard on`; not VTE terminals such as GNOME
