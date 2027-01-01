@@ -1096,8 +1096,22 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(dict(tui.tui_buttons("requests", ev(1)))["*"], "All")
         # A narrow footer keeps the decisions and Quit, in their order.
         buttons = [(k, f" {k} {label} ") for k, label in tui.tui_buttons("requests", ev(1))]
-        self.assertEqual([k for k, _ in tui.footer_fit(buttons, 70)], ["a", "s", "p", "d", "q"])
-        self.assertEqual(tui.footer_fit(buttons, 999), buttons)
+        keys = lambda *a: ["".join(k for k, _ in row) for row in tui.footer_fit(buttons, *a)]
+        self.assertEqual(keys(70), ["aspdq"])
+        self.assertEqual(tui.footer_fit(buttons, 999), [buttons])
+        # On several rows: all of them if they fit, else the decisions and Quit before the rest.
+        self.assertEqual(keys(46, 9), ["as", "pd *", "ym\t", "q"])
+        self.assertEqual(keys(46, 2), ["as", "pd*q"])
+        self.assertEqual(keys(46, 1), ["asd"])
+        # The rest of the terminal: the details get half the room, or what the list leaves.
+        layout = lambda *a: ([len(row) for row in tui.tui_layout(*a)[0]], *tui.tui_layout(*a)[1:])
+        self.assertEqual(layout(30, 200, buttons, 40, 20), ([10], 2, 12, 12))
+        self.assertEqual(layout(30, 200, buttons, 5, 16), ([10], 2, 8, 16))
+        self.assertEqual(layout(24, 48, buttons, 6, 9), ([2, 4, 3, 1], 1, 6, 9))
+        self.assertEqual(layout(34, 48, buttons, 6, 9), ([2, 4, 3, 1], 2, 13, 9))  # room for a blank line between them
+        # What a privileged request asks for shows whole, if need be with fewer buttons.
+        self.assertEqual(layout(24, 48, buttons, 6, 12, True), ([2, 4, 3, 1], 1, 3, 12))
+        self.assertEqual(layout(24, 48, buttons, 6, 14, True), ([2, 4], 1, 3, 14))
         # Waiting and decided requests: two sections, each under its heading, each scrolled on its
         # own. The waiting ones get the room they need up to half, more if few are decided.
         recent = [dict(ev(i), decision="denied") for i in range(10, 40)]
@@ -2430,7 +2444,7 @@ class BrokerTest(unittest.TestCase):
         self.assertIn(("c", "Copy fix"), buttons)
         self.assertIn(("x", "Dismiss"), buttons)
         self.assertIn(("y", "Copy"), buttons)
-        self.assertEqual(tui.footer_fit(buttons, 500), buttons)
+        self.assertEqual(tui.footer_fit(buttons, 500), [buttons])
         # Its status: an error, not a permission to give; what waits comes first, and isn't counted with it.
         status = tui.status_seq([], [ev])
         self.assertIn(b"state=error:app=apod-broker:msg=", status)
@@ -2458,6 +2472,10 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(tui.section_heights([(three[0][0], row(10))] + three[1:], 20), [5, 1, 9])
         lines = tui.tui_lines(three, None, {}, 20)
         self.assertEqual(len(lines), 20)
+        # Too short for all three: without the last one the selected row isn't in.
+        heads = lambda sel, height: [l[1].split(" ")[0] for l in tui.tui_lines(three, sel, {}, height) if l[2] == "head"]
+        three[1] = ("Waiting", [(("ev", 99), "row", "", None)])
+        self.assertEqual([heads(("ev", 99), h) for h in (8, 7, 4)], [["Needs", "Waiting", "Decisions"], ["Needs", "Waiting"], ["Waiting"]])
         self.assertEqual([l[1] for l in lines if l[2] == "head"][0], "Needs you (2)")
         self.assertEqual(tui.tui_status(ev2), ("gh failed", "bad"))
         self.assertEqual(tui.tui_buttons("requests", ev2)[0], ("y", "Copy"))
@@ -3949,6 +3967,13 @@ class TuiTest(unittest.TestCase):
         self.assertIsNone(ui.line("Enter approves"))
         ui.type("\x1b")
         self.assertEqual(one(), "denied by you")
+        # Too narrow for its lines, however high.
+        two = self.ask("run on nas", elevate=self.RUN)
+        ui = self.ui(20, 60)
+        ui.until("[d Deny]")
+        ui.type(self.LEFT + self.LEFT + "a")
+        ui.until("it doesn't fit")
+        self.assertIsNone(two(0.3))
 
     def test_the_time_prompt(self):
         """Enter approves the time, Esc goes back; what's typed there never reaches another request."""
@@ -4000,6 +4025,76 @@ class TuiTest(unittest.TestCase):
         self.assertIn("gh pr merge 9", ui.selected())
         ui.click("all shown (h)")
         ui.until("Decisions · 2 older, 5 by scope hidden (h)")
+
+    def test_a_narrow_terminal(self):
+        """48 columns: the request's text and every button show, on several rows, and each button is where
+        you click it."""
+        self.ask("gh pr list", "read")
+        self.ask("git push", "read", up=self.REFUSED)
+        ui = self.ui(48, 34)
+        one = self.ask("gh pr merge 41", "one")
+        ui.until(lambda: "gh pr merge 41" in ui.selected())
+        self.assertIn(" 1 waiting ", ui.screen.lines()[0])
+        self.assertRegex(ui.line("BLOCKED"), r"^ +2 BLOCKED by GitHub git push$")
+        buttons = ("[a Allow once]", "s For session", "p For identity test", "d Deny", "Space Mark", "* All", "y Copy",
+                   "m Select text", "Tab Next view", "q Quit")
+        for text in buttons:
+            self.assertIsNotNone(ui.line(text), f"{text}\n{ui}")
+        ui.click("p For identity test")
+        self.assertEqual(one(), "approved (identity)")
+        ui.until(lambda: re.match(r" +3 approved \(ide… gh pr merge 41", ui.selected()))
+        two = self.ask("gh pr merge 42", "two")
+        ui.until(lambda: "gh pr merge 42" in ui.selected())
+        ui.click("d Deny")
+        self.assertEqual(two(), "denied by you")
+        ui.click("2 Sessions")
+        ui.until("a Add scope")
+        ui.click("Tab Next view")
+        ui.until("asker:one")
+
+    def test_a_wide_terminal(self):
+        """100 columns: a row of buttons, and the request's row as wide as its columns."""
+        ui = self.ui()
+        self.ask("gh pr merge 41")
+        self.assertRegex(ui.until(ui.selected), r"^ {6}1 +\d+s  test {21}gh pr merge 41$")
+        self.assertEqual(ui.screen.lines()[-1], " [a Allow once]  s For session   p For identity test   d Deny   "
+                                                "Space Mark   * All   q Quit")
+
+    def test_short_terminals(self):
+        """Whatever the size: the count of what waits, the selected request, and the buttons that decide it."""
+        asked = [self.ask(f"gh pr merge {n}") for n in range(5)]
+        for cols, rows, buttons in ((48, 24, "asp"), (48, 12, "asp"), (48, 8, "asp"), (48, 6, "as"), (30, 10, "as"),
+                                    (100, 10, "asp"), (100, 6, "asp")):
+            with self.subTest(cols=cols, rows=rows):
+                ui = self.ui(cols, rows)
+                ui.until("d Deny")
+                self.assertIn(f" {len(asked)} waiting ", ui.screen.lines()[0])
+                for key, label in zip("asp", ("Allow once", "For session", "For identity")):
+                    self.assertEqual(ui.line(f"{key} {label}") is not None, key in buttons, ui)
+                self.assertIn("gh pr merge", ui.selected())
+                self.assertIn("2 Sessions", str(ui))
+                ui.click("d Deny")
+                self.assertEqual(asked.pop(0)(), "denied by you")
+                ui.type("q")
+                asked.append(self.ask("gh pr merge 9"))
+
+    def test_a_privileged_request_in_a_narrow_terminal(self):
+        """It shows whole, with the buttons that decide it, or it can't be allowed."""
+        ui = self.ui(48, 24)
+        self.ask("run on nas", elevate=dict(self.RUN, command="echo " + "to show " * 12))
+        self.settled(ui, "run on nas")
+        for text in ("a This command only", "w Any, for 20s…", "[d Deny]", "the agent says: it hangs", "waiting, "):
+            self.assertIsNotNone(ui.line(text), f"{text}\n{ui}")
+        ui.type("w")
+        ui.until("any command for: 20s_ (at most 1m)")
+        ui.click("Esc Go back")
+        long = self.ask("run on nas again", elevate=dict(self.RUN, command="echo " + "to show " * 90))
+        ui.until("run on nas again")
+        ui.type(self.DOWN)
+        self.settled(ui, "run on nas again")
+        ui.type(self.LEFT, self.LEFT, "\r")
+        ui.until("it doesn't fit: make this terminal larger")
+        self.assertIsNone(long(0.3))
 
 
 class PackCommitsTest(unittest.TestCase):
