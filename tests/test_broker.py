@@ -3411,6 +3411,12 @@ class BrokerTest(unittest.TestCase):
         r = rad("job", "show", untested)
         self.assertEqual((r.returncode, json.loads(r.stdout)["count"]), (0, 0))
         self.assertIn("no CI job here", r.stderr)
+        # Any node the host's follows can publish a job: one that makes no sense doesn't hide the others.
+        for n, bad in enumerate([op(NID, 1, Request={}), op(NID, 1), "null", json.dumps({"author": NID, "actions": [{}]})]):
+            oid = g("commit-tree", tree, "-p", tested, "-m", f"bad {n}")
+            g("update-ref", f"refs/namespaces/{NID}/refs/cobs/xyz.radworks.job/{oid}", oid)
+            (self.tmp / "rad-cob" / f"{oid}.log").write_text(bad + "\n")
+        self.assertEqual(status(), [(NID2, "failed")])
 
     def desktop_notified(self, text, timeout=3):
         """Whether the broker ran notify-send for a request with text (it runs in the background)."""
