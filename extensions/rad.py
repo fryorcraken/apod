@@ -191,7 +191,9 @@ def handle(h, sess, method):
         if nid:
             extra["GIT_NAMESPACE"] = nid
         return send_backend(h, backend(h, cfg["storage"], f"/{rid}/{endpoint}", body, extra))
-    if nid and nid != cfg["nid"]:
+    # A clone the user made pushes to their own namespace (its pushurl is rad://RID/NID). With a
+    # separate [rad] home that isn't the pods': what the pod pushes there goes to the pods' namespace.
+    if nid and nid not in (cfg["nid"], cfg.get("user_nid")):
         return send_text(h, f"can't push to another peer's namespace ({nid}); push to rad://{rid}")
     if method == "GET":
         if not sess.in_scope(("rad", rid)):
@@ -519,6 +521,9 @@ class RadProvider(Provider):
                 return False
         storage = str(expand(cfg.get("storage") or Path(home) / "storage"))
         sess.cfg["rad"] = {"home": home, "nid": nid, "storage": storage}
+        own = str(expand(os.environ.get("RAD_HOME") or "~/.radicle"))
+        if home != own and shutil.which("rad"):
+            sess.cfg["rad"]["user_nid"] = node_id(own)
         key = cfg.get("key") or (str(Path(home) / "keys/radicle") if (Path(home) / "keys/radicle.pub").exists() else None)
         if key:
             try:

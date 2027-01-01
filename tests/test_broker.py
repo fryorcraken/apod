@@ -3249,6 +3249,28 @@ class BrokerTest(unittest.TestCase):
         return sess, lambda *args, cwd=here: subprocess.run([sys.executable, shim, *args], cwd=cwd, env=env,
                                                             capture_output=True, text=True)
 
+    def test_rad_separate_key_in_the_users_clone(self):
+        # rad clone and rad init give a clone a pushurl with the user's node ID. A pod with a key of its
+        # own ([rad] home) pushes from it to its own namespace; to any other node's, it can't.
+        other, clone = "z6MkmYucoULbq2YyKLoCgCNptGGLqkxEDhR5xxthiJiTcJMf", self.tmp / "radusers"
+        own = self.tmp / "home/.radicle"
+        own.mkdir(exist_ok=True)
+        (own / "nid").write_text(NID2)
+        self.addCleanup(shutil.rmtree, own)
+        toml = f'[rad]\nautodetect = true\nnid = "{NID}"\nstorage = "{self.tmp}/radstore"\nhome = "{self.tmp}/radhome"\n'
+        e = self.git_env(self.register("dev", [], toml=toml, remotes=[f"rad://{RID}"]))
+        run = lambda *a: subprocess.run(["git", "-C", clone, *a], env=e, capture_output=True, text=True)
+        subprocess.run(["git", "clone", "-q", "-o", "rad", f"rad://{RID}", clone], env=e, check=True)
+        run("remote", "set-url", "--push", "rad", f"rad://{RID}/{NID2}")
+        run("commit", "-q", "--allow-empty", "-m", "by a pod")
+        r = run("push", "rad", "HEAD:refs/heads/by-a-pod")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        landed = subprocess.run(["git", "-C", self.onward, "rev-parse", f"refs/namespaces/{NID}/refs/heads/by-a-pod"],
+                                capture_output=True, text=True).stdout
+        self.assertEqual(landed, run("rev-parse", "HEAD").stdout)
+        run("remote", "set-url", "--push", "rad", f"rad://{RID}/{other}")
+        self.assertIn("can't push to another peer's namespace", run("push", "rad", "HEAD:refs/heads/x").stderr)
+
     def rad_ran(self):
         f = self.tmp / "rad-ran"
         return [json.loads(line) for line in f.read_text().splitlines()] if f.exists() else []
