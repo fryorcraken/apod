@@ -377,7 +377,7 @@ def job_state(job, ops):
     for op in ops:
         runs = nodes.setdefault(op["author"], {})
         for action in op["actions"]:
-            kind, a = next(iter(action.items()))
+            [(kind, a)] = action.items()
             if kind == "Request":
                 oid = oid or a["oid"]
             elif kind == "Run":
@@ -385,6 +385,8 @@ def job_state(job, ops):
                                             "timestamp": op["timestamp"]})
             elif kind == "Finished" and a["uuid"] in runs:
                 runs[a["uuid"]].update(status=a["reason"].lower(), timestamp=op["timestamp"])
+    if not isinstance(oid, str):
+        raise ValueError("a job without a commit")
     return {"job_id": job, "oid": oid,
             "runs": [{"node_id": n, "runs": list(runs.values())} for n, runs in nodes.items() if runs]}
 
@@ -403,7 +405,10 @@ def read_jobs(sess, rid, commit=None):
         if commit and not any(c.startswith(commit) for c in of):
             continue
         ops = read_cob(sess, rid, "log", JOB, f"--object={job}", "--format=json")  # newest first
-        jobs.append(job_state(job, [json.loads(line) for line in reversed(ops)]))
+        try:
+            jobs.append(job_state(job, [json.loads(line) for line in reversed(ops)]))
+        except (ValueError, LookupError, TypeError, AttributeError):
+            pass  # not what CI writes: any node that this one follows can publish a job
     return [j for j in jobs if not commit or j["oid"].startswith(commit)]
 
 
