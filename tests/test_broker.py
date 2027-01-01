@@ -412,6 +412,36 @@ def make_gh_api_certs(d):
     return True
 
 
+FAKE_RAD = textwrap.dedent("""\
+    #!/usr/bin/env python3
+    # A stand-in for the host's rad: records its arguments and environment in $FAKE_RAD_ONWARD/../rad-ran,
+    # and answers rad cob from the real output saved in rad-cob/. A message "locked" finds no key.
+    import json, os, sys
+    tmp, argv = os.path.dirname(os.environ["FAKE_RAD_ONWARD"]), sys.argv[1:]
+    with open(tmp + "/rad-ran", "a") as f:
+        f.write(json.dumps({"argv": argv, "home": os.environ.get("RAD_HOME"), "agent": os.environ.get("SSH_AUTH_SOCK")}) + "\\n")
+    opts = [a.partition("=")[::2] for a in argv if a.startswith("--")]
+    if "--message=locked" in argv:
+        print("✗ Error: Identity z6MkfmgSHRM4496zWsk8ymD5vbUqzG9XgSiBVFmPHHvCQHXA not found in agent.")
+        sys.exit(1)
+    if argv == ["self", "--nid"]:
+        nid = os.environ["RAD_HOME"] + "/nid"
+        print(open(nid).read() if os.path.exists(nid) else "")
+    elif argv[0] != "cob":
+        print("ran", *argv)
+    elif argv[1] == "list":
+        print("\\n".join(sorted(f for f in os.listdir(tmp + "/rad-cob") if len(f) == 40)))
+    else:
+        for name in [v for k, v in opts if k == "--object"]:
+            found = [f for f in sorted(os.listdir(tmp + "/rad-cob")) if f.startswith(name)]
+            if not found:
+                print(f"✗ Error: revspec '{name}' not found")
+                sys.exit(1)
+            sys.stdout.write(open(f"{tmp}/rad-cob/{found[0]}").read())
+    """)
+NID2 = "z6MkfmgSHRM4496zWsk8ymD5vbUqzG9XgSiBVFmPHHvCQHXA"
+
+
 class BrokerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -430,6 +460,9 @@ class BrokerTest(unittest.TestCase):
         (bin_ / "gh").chmod(0o755)
         (bin_ / "git-remote-rad").write_text(FAKE_REMOTE_RAD)
         (bin_ / "git-remote-rad").chmod(0o755)
+        (bin_ / "rad").write_text(FAKE_RAD)
+        (bin_ / "rad").chmod(0o755)
+        (cls.tmp / "rad-cob").mkdir()
         for name in ("apod-git-forward", "apod-sign", "apod-ssh-connect"):
             os.symlink(SHIM, bin_ / name)
         # The user's extensions: one with a scope kind of its own, one that replaces the shipped
@@ -3199,6 +3232,163 @@ class BrokerTest(unittest.TestCase):
         new = subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], env=e, capture_output=True, text=True).stdout.strip()
         self.assertEqual(onward("refs/heads/topic"), new)
         self.assertIn(f"git push --force rad:{RID} refs/heads/topic", self.admin("log", "-n", "3").stdout)
+
+    def rad_pod(self, role="dev"):
+        """A pod with Radicle, and its rad: rad(*args) -> the finished process, run in a clone."""
+        toml = f'[rad]\nautodetect = true\nnid = "{NID}"\nstorage = "{self.tmp}/radstore"\nhome = "{self.tmp}/radhome"\n'
+        sess = self.register(role, [], toml=toml, remotes=[f"rad://{RID}"])
+        here = self.tmp / "radhere"
+        if not here.exists():
+            subprocess.run(["git", "init", "-q", here], check=True)
+            subprocess.run(["git", "-C", here, "remote", "add", "rad", f"rad://{RID}"], check=True)
+        shim = self.tmp / "podbin/rad"
+        if not shim.exists():
+            shim.parent.mkdir(exist_ok=True)
+            shim.symlink_to(SHIM)
+        env = self.pod_env(sess)
+        return sess, lambda *args, cwd=here: subprocess.run([sys.executable, shim, *args], cwd=cwd, env=env,
+                                                            capture_output=True, text=True)
+
+    def rad_ran(self):
+        f = self.tmp / "rad-ran"
+        return [json.loads(line) for line in f.read_text().splitlines()] if f.exists() else []
+
+    def test_rad_commands_run_on_the_host(self):
+        sess, rad = self.rad_pod()
+        self.assertIn([str(SHIM), "/usr/local/bin/rad", "ro"], sess["mounts"])
+        self.assertIn("rad is a shim", sess["context"])
+        issue, comment = "a" * 40, "b" * 40
+        r = rad("issue", "comment", issue, "-m", "--edit=x\nsecond line", "--reply-to", comment)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ran = self.rad_ran()[-1]
+        # The message stays one argument of its own flag, whatever it starts with.
+        self.assertEqual(ran["argv"], ["issue", "comment", issue, "--message=--edit=x\nsecond line",
+                                       f"--reply-to={comment}", f"--repo=rad:{RID}"])
+        self.assertEqual(ran["home"], f"{self.tmp}/radhome")
+        self.assertEqual(ran["agent"], sess["agent"])
+        self.assertIn("ran issue comment", r.stdout)
+        # -r is the repository, but rad patch's revision.
+        rad("patch", "diff", "abcdef1", "-r", comment)
+        self.assertEqual(self.rad_ran()[-1]["argv"], ["patch", "diff", "abcdef1", f"--revision={comment}", f"--repo=rad:{RID}"])
+        rad("patch")
+        self.assertEqual(self.rad_ran()[-1]["argv"], ["patch", "list", f"--repo=rad:{RID}"])
+        # Without a rad:// remote in the folder, the repository has to be named.
+        self.assertIn("--repo RID", rad("patch", "list", cwd=self.tmp).stderr)
+        self.assertEqual(rad("patch", "list", "--repo", f"rad:{RID}", cwd=self.tmp).returncode, 0)
+
+    def test_rad_refuses_what_it_does_not_know(self):
+        _, rad = self.rad_pod("maintainer")
+        before, oid = len(self.rad_ran()), "a" * 40
+        for args, said in (
+                (("issue", "delete", oid), "isn't available"), (("auth",), "isn't available"),
+                (("node", "stop"), "isn't available"), (("cob", "update"), "isn't available"),
+                # Someone else's words under the same key: the user's own comments.
+                (("issue", "comment", oid, "-m", "x", "--edit", oid), "--edit"),
+                (("patch", "comment", oid, "-m", "x", "--redact", oid), "--redact"),
+                (("issue", "comment", oid), "--message is missing"),
+                (("issue", "comment", oid, "-m", " "), "isn't a value"),
+                (("patch", "show", "--help-me", oid), "--help-me"),
+                (("patch", "show", "../x"), "isn't the patch ID"),
+                (("patch", "show", "--", "--repo=zother"), "isn't the patch ID"),
+                (("patch", "show"), "give one patch ID"), (("patch", "show", oid, oid), "give one patch ID"),
+                (("patch", "list", "--repo", "../../x"), "isn't a value"),
+                (("cob", "show", "-t", "xyz.radicle.id", "-o", oid), "isn't a value")):
+            r = rad(*args)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn(said, r.stderr, args)
+        self.assertEqual(len(self.rad_ran()), before)
+        self.assertIn("rad issue comment ISSUE", rad("--help").stdout)
+
+    def test_rad_levels_and_scope(self):
+        sess, rad = self.rad_pod("reader")
+        self.assertEqual(rad("patch", "list").returncode, 0)
+        before = len(self.rad_ran())
+        r = rad("issue", "comment", "a" * 40, "-m", "hi")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("needs your approval (rad:issue comment needs write", r.stderr)
+        other = "z42hL2jL4XNk6K8oHQaSWfMgCL7ji"
+        r = rad("patch", "list", "--repo", other)
+        self.assertIn(f"out of this session's scope: rad:{other}", r.stderr)
+        self.assertEqual(len(self.rad_ran()), before)
+        # In scope, but not in the identity's storage: says so, with what fixes it, for rad and git alike.
+        toml = f'[rad]\nenabled = true\nnid = "{NID}"\nstorage = "{self.tmp}/radstore"\nhome = "{self.tmp}/radhome"\n'
+        sess = self.register("dev", [f"rad:{other}"], toml=toml)
+        fix = f"RAD_HOME={self.tmp}/radhome rad seed rad:{other}"
+        r = subprocess.run([sys.executable, self.tmp / "podbin/rad", "patch", "list", "--repo", other],
+                           env=self.pod_env(sess), capture_output=True, text=True)
+        self.assertIn(fix, r.stderr)
+        r = subprocess.run(["git", "ls-remote", f"rad://{other}"], env=self.git_env(sess), capture_output=True, text=True)
+        self.assertIn(fix, r.stderr)
+
+    def test_rad_locked_key(self):
+        _, rad = self.rad_pod()
+        r = rad("issue", "comment", "a" * 40, "-m", "locked")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not found in agent", r.stdout)
+        self.assertIn("apod broker keys", r.stderr)
+        item = next(line.split()[0] for line in self.admin("pending").stdout.splitlines() if "-m locked" in line)
+        self.assertEqual(self.admin("dismiss", item).returncode, 0)  # "needs you" would reach the TUI's tests
+
+    def test_rad_issues_from_cob(self):
+        # Issues as rad 0.25's rad cob show prints them.
+        text = lambda author, body, ts, **kw: {"author": author, "reactions": [], "resolved": False, "body": body,
+                                               "edits": [{"author": author, "timestamp": ts, "body": body, "embeds": []}], **kw}
+        a, b, c1, c2, c3 = "75f3" + "0" * 36, "6a41" + "0" * 36, "1" * 40, "2" * 40, "3" * 40
+        (self.tmp / "rad-cob" / a).write_text(json.dumps(
+            {"assignees": [], "title": "Flux capacitor", "state": {"status": "open"}, "labels": ["bug"], "thread": {"comments": {
+                c2: text(NID2, "Second", 1798791318000, replyTo=c1), a: text(NID, "More power", 1798791109000),
+                c1: text(NID, "First", 1798791263000, replyTo=a), c3: None}, "timeline": [a, c1, c3, c2]}}) + "\n")
+        (self.tmp / "rad-cob" / b).write_text(json.dumps(
+            {"assignees": [], "title": "Done", "state": {"status": "closed", "reason": "solved"}, "labels": [],
+             "thread": {"comments": {b: text(NID, "x", 1798791109000)}, "timeline": [b]}}) + "\n")
+        _, rad = self.rad_pod("reader")
+        self.assertEqual(rad("issue").stdout, f"75f3000  open  Flux capacitor [bug]  (comments: 2, by {NID})\n")
+        self.assertEqual(rad("issue", "list", "--solved").stdout, f"6a41000  solved  Done  (comments: 0, by {NID})\n")
+        self.assertEqual(len(rad("issue", "list", "--all").stdout.splitlines()), 2)
+        self.assertEqual(rad("issue", "show", "75f3000").stdout, textwrap.dedent(f"""\
+            Flux capacitor
+            issue {a}, open, by {NID} 2027-01-01 08:11 UTC
+            labels: bug
+
+            More power
+
+            --- comment {c1} by {NID} 2027-01-01 08:14 UTC
+            First
+
+            --- comment {c2} by {NID2} 2027-01-01 08:15 UTC, in reply to {c1}
+            Second
+            """))
+        r = rad("issue", "show", "deadbeef")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("'deadbeef' not found", r.stderr)
+
+    def test_rad_job_results(self):
+        # A job in storage: a ref to its first change, which has the commit as a parent; and its
+        # operations as rad 0.25's rad cob log --format=json prints them, newest first.
+        store = self.tmp / "radstore" / RID
+        g = lambda *a: subprocess.run(["git", "-C", store, "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                      capture_output=True, text=True, check=True).stdout.strip()
+        tree = g("rev-parse", "master^{tree}")
+        tested, untested = g("commit-tree", tree, "-m", "tested"), g("commit-tree", tree, "-m", "untested")
+        job = g("commit-tree", tree, "-p", tested, "-m", "job")
+        g("update-ref", f"refs/namespaces/{NID2}/refs/cobs/xyz.radworks.job/{job}", job)
+        op = lambda author, ts, **action: json.dumps({"id": job, "actions": [action], "author": author, "timestamp": ts,
+                                                      "parents": [], "related": [], "identity": "0" * 40})
+        cob = self.tmp / "rad-cob" / f"{job}.log"
+        run = {"uuid": "10e2bcf7", "log": "https://ci.example/log"}
+        ops = [op(NID, 3, Finished={"reason": "Succeeded", "uuid": "10e2bcf7"}),  # another node's run: not its to finish
+               op(NID2, 2, Run=run), op(NID2, 1, Request={"oid": tested})]
+        cob.write_text("\n".join(ops) + "\n")
+        _, rad = self.rad_pod("reader")
+        status = lambda: [(n["node_id"], r["status"]) for j in json.loads(rad("job", "show", tested[:8]).stdout)["jobs"]
+                          for n in j["runs"] for r in n["runs"]]
+        self.assertEqual(status(), [(NID2, "started")])
+        cob.write_text("\n".join([op(NID2, 4, Finished={"reason": "Failed", "uuid": "10e2bcf7"}), *ops]) + "\n")
+        self.assertEqual(status(), [(NID2, "failed")])
+        self.assertEqual(json.loads(rad("job", "list").stdout)["jobs"][0]["oid"], tested)
+        r = rad("job", "show", untested)
+        self.assertEqual((r.returncode, json.loads(r.stdout)["count"]), (0, 0))
+        self.assertIn("no CI job here", r.stderr)
 
     def desktop_notified(self, text, timeout=3):
         """Whether the broker ran notify-send for a request with text (it runs in the background)."""

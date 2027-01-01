@@ -48,18 +48,18 @@ edit the file afterwards for the rest.
 
 Everything the broker does for a pod is an extension. These ship with apod:
 
-| Extension   | In the pod                                                                            | Set up with                                                                    |
-| ----------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `gh`        | `gh` is a shim; the broker runs the real `gh` as the host account the identity names. | `[gh] user`: [GitHub](#github)                                                 |
-| `github`    | git's github.com remotes go through the broker, with that account's token.            | `[gh] user`                                                                    |
-| `rad`       | `rad://` remotes go through the broker, which pushes as the host's Radicle identity.  | `[rad] autodetect` or `enabled`: [Radicle](#radicle)                           |
-| `git-sign`  | git signs commits and tags with a key the broker holds.                               | `[git-sign] key`: [Signing commits](#signing-commits)                          |
-| `ssh`       | `ssh HOST` logs in with the broker's agent, to the hosts in scope, through the host.  | an `[ssh]` key, and hosts in scope: [SSH](#ssh)                                |
-| `notify`    | `apod-notify TEXT` sends you a desktop notification.                                  | `[notify] enabled`: [Notifications](#notifications)                            |
-| `gh-api`    | `https://api.github.com` goes through the broker (Claude Code's PR status).           | `[gh-api] enabled`: [GitHub API from the pod](#github-api-from-the-pod)        |
-| `clipboard` | Ctrl+V pastes images from the host's clipboard (never its text).                      | `[clipboard] enabled`: [Pasting images](#pasting-images)                       |
-| `nix`       | `nix` is the host's: its store, read-only, and its daemon, as an untrusted Nix user.  | `[nix] enabled`, and `nix:store` in `allow`: [Nix](#nix)                       |
-| `display`   | A Wayland display of the pod's own, which you watch and use with `apod vnc`.          | `[display] enabled`, and sway and wayvnc in the image: [A display](#a-display) |
+| Extension   | In the pod                                                                                      | Set up with                                                                    |
+| ----------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `gh`        | `gh` is a shim; the broker runs the real `gh` as the host account the identity names.           | `[gh] user`: [GitHub](#github)                                                 |
+| `github`    | git's github.com remotes go through the broker, with that account's token.                      | `[gh] user`                                                                    |
+| `rad`       | `rad://` remotes, and `rad` for issues, patches and CI results, as the host's Radicle identity. | `[rad] autodetect` or `enabled`: [Radicle](#radicle)                           |
+| `git-sign`  | git signs commits and tags with a key the broker holds.                                         | `[git-sign] key`: [Signing commits](#signing-commits)                          |
+| `ssh`       | `ssh HOST` logs in with the broker's agent, to the hosts in scope, through the host.            | an `[ssh]` key, and hosts in scope: [SSH](#ssh)                                |
+| `notify`    | `apod-notify TEXT` sends you a desktop notification.                                            | `[notify] enabled`: [Notifications](#notifications)                            |
+| `gh-api`    | `https://api.github.com` goes through the broker (Claude Code's PR status).                     | `[gh-api] enabled`: [GitHub API from the pod](#github-api-from-the-pod)        |
+| `clipboard` | Ctrl+V pastes images from the host's clipboard (never its text).                                | `[clipboard] enabled`: [Pasting images](#pasting-images)                       |
+| `nix`       | `nix` is the host's: its store, read-only, and its daemon, as an untrusted Nix user.            | `[nix] enabled`, and `nix:store` in `allow`: [Nix](#nix)                       |
+| `display`   | A Wayland display of the pod's own, which you watch and use with `apod vnc`.                    | `[display] enabled`, and sway and wayvnc in the image: [A display](#a-display) |
 
 **Loaded, then on per pod.** The broker loads every extension when it starts: each one
 registers its actions, its kinds of target and its routes, and that's all. Whether it does
@@ -340,9 +340,25 @@ only the session's ssh keys). Nothing from the pod's repository runs on the host
 lands in a staging repository the broker owns, its ref updates are checked against the scope and
 its levels, then the broker pushes them on with the host's `git-remote-rad`.
 
-There's no `rad` command in the pod, unlike `gh`: only `git fetch` and `git push` to `rad://`
-remotes, and patches through `git push rad HEAD:refs/patches -o patch.message="..."`. `rad
-patch`, `rad issue` and `rad sync` aren't available.
+A pod opens and updates patches through git: `git push rad HEAD:refs/patches -o
+patch.message="..."`. For the rest, `rad` in the pod is a shim, as `gh` is: the broker checks the
+command and runs the host's `rad`. It takes these commands, and refuses the others:
+
+| In the pod                                                           | What it does                                                                                       |
+| -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `rad issue list`, `rad issue show ISSUE`                             | Issues, and one issue with its comments.                                                           |
+| `rad patch list`, `rad patch show PATCH`, `rad patch diff PATCH`     | Patches, one patch (`-v`: with the comments on its latest revision), its diff.                     |
+| `rad cob show -t xyz.radicle.patch -o PATCH`                         | Everything in a patch as JSON: each revision's comments, the reviews. `xyz.radicle.issue` as well. |
+| `rad issue comment ISSUE -m TEXT`, `rad patch comment PATCH -m TEXT` | Comments; `--reply-to COMMENT` answers one.                                                        |
+| `rad job show COMMIT`, `rad job list`                                | The results Radicle CI published, as JSON.                                                         |
+
+The repository is the folder's `rad://` remote, or `--repo RID`; `rad --help` lists the flags. A
+pod can't edit or delete a comment, since one signed with your key may be yours.
+
+**CI results.** `rad job show HEAD` prints each run with its `status` (`started`, `succeeded` or
+`failed`) and the `node_id` that signed it. Any node whose changes your node accepts can publish a
+result, so compare `node_id` with your CI's. Your node accepts the CI's results after `rad follow
+NODE_ID`.
 
 **When it's on.** For a pod whose identity has `[rad] autodetect` or `enabled`, when a Radicle
 repository is in its scope (the folder's `rad://` remote with `autodetect`, or a `rad:RID` or
@@ -351,25 +367,28 @@ it's off, and the pod is told why.
 
 **The key.** When it's on and a Radicle repository's level may push (`write`, the default), the
 launch asks for the identity's key passphrase (the one from `rad auth`), unless the broker's
-agent already holds it. At `read` it isn't asked: fetching doesn't use the key. An empty line skips it:
-the pod starts, and Radicle pushes fail. A loaded key stays for the key TTL (default `4h`; `[keys] ttl` in `config.toml`).
+agent already holds it. At `read` it isn't asked: reading doesn't use the key. An empty line skips
+it: the pod starts, and Radicle pushes and comments fail. A loaded key stays for the key TTL
+(default `4h`; `[keys] ttl` in `config.toml`).
 
 **Levels** (`rad:RID:LEVEL`, `rad::LEVEL` for the project's remotes; default `write`):
 
-| Level      | Radicle                                                                  |
-| ---------- | ------------------------------------------------------------------------ |
-| `read`     | `fetch`, which every level allows                                        |
-| `write`    | also `push branch`, `push force`, `push patch`; signing commits and tags |
-| `maintain` | also `push default-branch`, `push tag`, `push delete`                    |
+| Level      | Radicle                                                                                                                                     |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read`     | `fetch`, which every level allows; `issue list`, `issue show`, `patch list`, `patch show`, `patch diff`, `cob show`, `job list`, `job show` |
+| `write`    | also `push branch`, `push force`, `push patch`, `issue comment`, `patch comment`; signing commits and tags                                  |
+| `maintain` | also `push default-branch`, `push tag`, `push delete`                                                                                       |
 
 A push of another ref (`push other-ref`) is in no level: it waits for you unless the identity's
 `allow` has it. The `reader`, `pm` and `ops` roles set `rad` to `read`, `maintainer` to
 `maintain`.
 
 **Which key.** Pushes are signed with the host's Radicle identity, `~/.radicle` (or
-`$RAD_HOME`): your own key, so a pod's pushes and patches look like yours, and as a delegate of
-the repository its pushes can be canonical (which is why the default branch is `maintain`'s,
-not `write`'s). A dedicated
+`$RAD_HOME`): your own key, so a pod's pushes, patches and comments look like yours, and as a
+delegate of the repository its pushes can be canonical (which is why the default branch is
+`maintain`'s, not `write`'s).
+
+A dedicated
 identity for pods should work but hasn't been tested:
 
 ```toml
@@ -1067,9 +1086,9 @@ does the [reference](reference.md#scope-kinds)):
   adds, edits, archives and creates items, and adds issues and PRs to boards; `admin` creates
   fields, templates, copies and links.
 - **`gh-search:`** has no levels: in scope, searching there goes through.
-- **`rad:`**, a Radicle repository; default `write`: `read` fetches; `write` pushes
-  branches and patches (force too) and signs; `maintain` pushes the default branch and tags, and
-  deletes refs ([Radicle](#radicle)).
+- **`rad:`**, a Radicle repository; default `write`: `read` fetches, and reads issues, patches
+  and CI results; `write` pushes branches and patches (force too), comments and signs;
+  `maintain` pushes the default branch and tags, and deletes refs ([Radicle](#radicle)).
 - **`ssh:`**, a host, has no levels: in scope, the pod connects to it through the host and logs
   in, a shell there ([SSH](#ssh)).
 - **`git-local:`**, a repository with no GitHub or Radicle remote, by its folder; default
