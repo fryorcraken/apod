@@ -1304,7 +1304,10 @@ BASH_DEFAULT_TIMEOUT_MS = "330000"   # 5m30s: a little more than the wait
   row is selected.
 - **View 2** lists sessions with their scope, each entry with its level, grants, and the open windows
   on privileged hosts with the time left; `x` removes one (revokes a window), `a` and `e`
-  [add and change scope entries](#changing-a-running-pods-scope). **View 3** lists the approvals saved for identities; `x` removes one.
+  [add and change scope entries](#changing-a-running-pods-scope). `/` filters the sessions by name as
+  you type (one without a name goes by its identity; several words must all be in it, in any order):
+  the arrows move in what's left, Enter keeps the filter and gives the keys back to the list, Esc shows
+  all sessions again. **View 3** lists the approvals saved for identities; `x` removes one.
 - Tab or `1`–`3` switch views, `q` quits (Esc doesn't). The mouse works: click a tab, a row, or a footer button
   (each shows its key); the wheel scrolls.
 - It fits a narrow split: below 80 columns a request's row drops the columns its details repeat, and

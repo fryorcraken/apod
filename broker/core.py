@@ -827,7 +827,9 @@ class Session:
 
     def title(self):
         """The agent session's name (Claude Code's /rename), from the newest transcript for the
-        project in the identity's home that's been written since this pod started."""
+        project in the identity's home that's been written since this pod started. The pod writes that
+        file, so the name may be anything: one that isn't text is ignored, and control characters
+        (and half characters, which can't be printed) are spaces."""
         home, proj = self.cfg.get("_home"), self.project
         if not home or not proj:
             return ""
@@ -855,8 +857,9 @@ class Session:
                     r = json.loads(line)
                 except ValueError:
                     continue
-                if r.get("type") == "custom-title" and r.get("customTitle"):
-                    name = r["customTitle"]
+                title = r.get("customTitle") if isinstance(r, dict) and r.get("type") == "custom-title" else None
+                if isinstance(title, str) and title:
+                    name = "".join(c if c.isprintable() else " " for c in title).strip()
         cache[str(f)] = (off + end, name)
         return name
 

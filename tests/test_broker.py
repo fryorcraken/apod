@@ -801,6 +801,12 @@ class BrokerTest(unittest.TestCase):
         with (d / "s1.jsonl").open("a") as f:
             f.write('{"type":"custom-title","customTitle":"renamed","sessionId":"s1"}\n')
         self.assertEqual({s["id"]: s.get("name") for s in self.state()["sessions"]}[sess["id"]], "renamed")
+        # The pod writes that file: what isn't a name is ignored, and a name is only printable text.
+        for line, want in (('{"type":"custom-title","customTitle":5}', "renamed"), ('["custom-title"]', "renamed"),
+                           ('{"type":"custom-title","customTitle":"a\\u0000b\\ud800\\u001b[2J"}', "a b  [2J")):
+            with (d / "s1.jsonl").open("a") as f:
+                f.write(line + "\n")
+            self.assertEqual({s["id"]: s.get("name") for s in self.state()["sessions"]}[sess["id"]], want)
 
     def state(self):
         with socket.socket(socket.AF_UNIX) as s:
@@ -3589,10 +3595,10 @@ class BrokerTest(unittest.TestCase):
         st = {"sessions": [s]}
         entry = {"session": "s1", "kind": "gh", "value": "o/r"}
         keys = lambda item: [k for k, _ in tui.tui_buttons("sessions", item)][:-3]
-        self.assertEqual(keys(s), ["a"])
-        self.assertEqual(keys(entry), ["a", "e", "x"])
-        self.assertEqual(keys(dict(entry, kind="granted")), ["a", "x"])
-        self.assertEqual(keys(None), [])
+        self.assertEqual(keys(s), ["a", "/"])
+        self.assertEqual(keys(entry), ["a", "e", "x", "/"])
+        self.assertEqual(keys(dict(entry, kind="granted")), ["a", "x", "/"])
+        self.assertEqual(keys(None), ["/"])  # no session, or none the filter matches
         self.assertIsNone(tui.scope_prompt({"sessions": []}, entry))
         self.assertEqual(tui.scope_prompt(st, s)["text"], "")
         t = ("gh:o/r:read", 11)
@@ -3655,6 +3661,25 @@ class BrokerTest(unittest.TestCase):
         p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                            env=dict(os.environ, **self.layout_env))
         self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_tui_filters_sessions(self):
+        """The sessions view's filter: every word in the name, or in the identity of one without a name."""
+        tui = self.tui()
+        s = lambda i, name, identity="me": {"id": i, "name": name, "identity": identity, "project": "/src/widget",
+                                            "scope": {}, "grants": {"actions": [], "unscoped": []}}
+        st = {"sessions": [s("s1", "[apod] PM"), s("s2", "apod notifications"), s("s3", "", "work")]}
+
+        def found(query, typing=False, width=100):
+            (head, rows), = tui.tui_sections("sessions", st, width=width, query=query, typing=typing)
+            return head, [r[0][1] for r in rows if r[0]]
+        self.assertEqual(found(""), (None, ["s1", "s2", "s3"]))
+        self.assertEqual(found("", True), ("Filter: _ · 3 of 3 sessions", ["s1", "s2", "s3"]))
+        self.assertEqual(found("apod"), ("Filter: apod · 2 of 3 sessions · Esc shows all", ["s1", "s2"]))
+        self.assertEqual(found("pm APOD")[1], ["s1"])
+        self.assertEqual(found("work")[1], ["s3"])
+        self.assertEqual(found("me")[1], [])  # a named one's identity isn't its name
+        self.assertEqual(found("widget", True), ("Filter: widget_ · 0 of 3 sessions", []))
+        self.assertIn("…" + "x" * 7 + "_", found("x" * 50, True, 40)[0])
 
     def test_tui_changes_scope(self):
         """In the TUI's sessions view, a adds an entry to the selected session and e changes one."""
@@ -4068,6 +4093,66 @@ class TuiTest(unittest.TestCase):
         """REQUEST is selected, and has been for as long as Enter and Esc need."""
         ui.until(lambda: request in ui.selected())
         ui.read(0.6)
+
+    def test_filter_the_sessions(self):
+        """/ filters the sessions by name as you type: that's text, not keys for the list, but for those that
+        move in it. Enter keeps the filter, Esc shows all of them."""
+        for name in ("work", "woods"):
+            r = self.admin("register", "--identity", name, "--identity-file", str(self.tmp / "p.toml"),
+                           "--project", str(self.tmp / "proj"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+        ui = self.ui()
+        ui.type("2")
+        ui.until("work  ·")
+        self.assertIn("test  ·", ui.selected())
+        ui.type("/")
+        ui.until("Filter: _ · 3 of 3 sessions")
+        ui.type("qx1h(h)")
+        ui.until("No session has a name like that")
+        ui.click("(h)")  # not the requests view's heading: it changes nothing
+        ui.type("\x15wo")
+        ui.until("Filter: wo_ · 2 of 3 sessions")
+        ui.until(lambda: "work  ·" in ui.selected())
+        ui.type(self.DOWN)
+        ui.until(lambda: "woods  ·" in ui.selected())
+        ui.type("r\rxxx")  # the rest of a paste isn't keys for the list
+        ui.until("Filter: wor · 1 of 3 sessions · Esc shows all")
+        self.assertIn("work  ·", ui.selected())
+        ui.type("/")
+        ui.until("Filter: wor_")
+        ui.type("\t")  # another view, and back: it's still there
+        ui.until("Nothing approved")
+        ui.type("2")
+        ui.until("Filter: wor · 1 of 3")
+        ui.type("\x1b")
+        ui.until("test  ·")
+        self.assertNotIn("Filter: ", str(ui))
+        ui.type("/zz\x1b")  # Esc while typing, too
+        ui.until("test  ·")
+        ui.until(lambda: "Filter: " not in str(ui))
+        ui.type("/wo")
+        ui.until("Filter: wo_")
+        ui.type("\x15wo\r")  # at once, and the filter as it was: Enter still counts
+        ui.until("Filter: wo · 2 of 3 sessions · Esc shows all")
+        ui.type("/")
+        ui.until("Filter: wo_")
+        ui.type("\x15\x7f\x1b")  # and so does Esc
+        ui.until(lambda: "Filter: " not in str(ui))
+        ui.type("/")
+        ui.until("Filter: _")
+        ui.type("te\tq")  # the rest of a paste with a tab isn't keys for the other view
+        ui.until("Nothing approved")
+        ui.read(1.2)
+        self.assertIsNone(ui.p.poll())
+        ui.type("q")
+        self.assertEqual(ui.p.wait(5), 0)
+
+    def test_text_that_cannot_be_drawn(self):
+        """A request's text is the pod's: a NUL or half a character in it doesn't end the UI."""
+        ui = self.ui()
+        self.ask("gh pr merge 7 a\0b\ud800c\x1b[2J")
+        ui.until("gh pr merge 7 a b c [2J")
+        self.assertIsNone(ui.p.poll())
 
     def test_enter_and_esc_answer(self):
         """Enter presses the highlighted button, which Left and Right move; Esc denies."""

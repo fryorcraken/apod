@@ -182,11 +182,19 @@ def tui_title(st, marked, width):
     return " apod broker " + "".join(f"· {p} " for p in parts)
 
 
-def tui_sections(view, st, marked=(), history=False, sel=None, width=NARROW):
+def session_matches(s, query):
+    """Whether a session's name (its identity if it has none, as its requests show) has every word of QUERY,
+    in any letter case."""
+    name = (s.get("name") or s["identity"]).casefold()
+    return all(word in name for word in query.casefold().split())
+
+
+def tui_sections(view, st, marked=(), history=False, sel=None, width=NARROW, query="", typing=False):
     """A view's sections, each scrolled on its own under a heading that stays: [(heading, rows)];
     a row is (key, text, style, item), key None if it can't be selected. A waiting request in
     MARKED (ids) shows a *. HISTORY and SEL: see tui_decided. In a narrow terminal (WIDTH) a request's
-    row leaves out what its details say too, for its text to show."""
+    row leaves out what its details say too, for its text to show. QUERY: only the sessions it matches
+    (session_matches), under a heading that says so, with a cursor while you're TYPING it."""
     rows = []
     if st is None:
         return [(None, rows)]
@@ -216,7 +224,8 @@ def tui_sections(view, st, marked=(), history=False, sel=None, width=NARROW):
         return ([(f"Needs you ({len(needs)})", blocked)] if needs else []) + \
             [(f"Waiting for approval ({len(pend)})", rows), (head, recent)]
     elif view == "sessions":
-        for s in st["sessions"]:
+        sessions = [s for s in st["sessions"] if session_matches(s, query)]
+        for s in sessions:
             login = ", ".join((s.get("accounts") or {}).values())
             rows.append((("s", s["id"]), (f"{s['name']}  ·  " if s.get("name") else "") + f"{s['identity']}" + (f"  ·  {s['role']}" if s.get("role") else "") + (f" as {login}" if login else "")
                          + f"  ·  {s['project']}  ·  {s['id']}", "head", s))
@@ -235,6 +244,13 @@ def tui_sections(view, st, marked=(), history=False, sel=None, width=NARROW):
             rows.append((None, "", "dim", None))
         if not st["sessions"]:
             rows.append((None, "No sessions (pods that use the broker show up here).", "dim", None))
+        elif not sessions:
+            rows.append((None, "No session has a name like that.", "dim", None))
+        if query or typing:
+            room = max(8, width - 45)  # a long one shows its end, where you type
+            text = query if len(query) <= room else "…" + query[1 - room:]
+            return [(f"Filter: {text}{'_' if typing else ''} · {len(sessions)} of {len(st['sessions'])} sessions"
+                     + ("" if typing else " · Esc shows all"), rows)]
     else:
         for p, saved in st["grants"].items():
             for what in ("scope", "allow"):
@@ -398,13 +414,16 @@ def tui_buttons(view, item, mouse=True, marked=()):
             b += ([("e", "Change")] if item["kind"] != "granted" else []) + [("x", "Remove")]
     elif view == "grants" and item:
         b = [("x", "Remove")]
+    if view == "sessions":
+        b.append(("/", "Filter"))
     return b + [("m", "Select text" if mouse else "Mouse on"), ("\t", "Next view"), ("q", "Quit")]
 
 
 PROMPT_BUTTONS = [("\n", "Save"), ("\x1b", "Cancel")]  # the footer's while you write a scope entry
 TOO_SMALL = "it doesn't fit: make this terminal larger to see all of it before you allow it"
 EDIT_BUTTONS = [("\n", "Approve"), ("\x1b", "Go back")]  # and while you write a window's time
-FOOTER_FIRST = "\n\x1bawspdqexc *y\tm"  # which footer buttons stay when not all fit, the first first
+FILTER_BUTTONS = [("\n", "Done"), ("\x1b", "Show all")]  # and while you write the sessions' filter
+FOOTER_FIRST = "\n\x1bawspdqexc/ *y\tm"  # which footer buttons stay when not all fit, the first first
 
 
 def button_text(key, label, chosen, width):
@@ -727,11 +746,14 @@ def run(scr, style, status, wrong=""):
         poll["tui_status"] = True
     shown = None  # the status last written to the terminal
     prompt = None  # the scope entry being written (scope_prompt): keys go to it
+    query, typing = "", False  # the sessions view's filter (session_matches); typing: keys go to it
     press = curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED
     wheel_up = getattr(curses, "BUTTON4_PRESSED", 0)
     wheel_down = getattr(curses, "BUTTON5_PRESSED", 0)
 
     def put(y, x, text, attr=0):
+        # The text is partly the pod's: curses fails on a NUL or half a character, and others move the cursor.
+        text = "".join(c if c.isprintable() else " " for c in text)
         h, w = scr.getmaxyx()
         if 0 <= y < h and x < w:
             try:
@@ -771,7 +793,7 @@ def run(scr, style, status, wrong=""):
                 write_terminal(seq)
                 shown = seq
         h, w = scr.getmaxyx()
-        sections = tui_sections(view, st, marked, history, cur.row, w)
+        sections = tui_sections(view, st, marked, history, cur.row, w, query, typing)
         keys = [r[0] for _, rows in sections for r in rows if r[0] is not None]
         cur.settle(keys)
         item = next((r[3] for _, rows in sections for r in rows if r[0] is not None and r[0] == cur.row), None)
@@ -807,7 +829,8 @@ def run(scr, style, status, wrong=""):
             put(2, 1, f"Enter: {dict(decisions)[cur.choice]} · Esc: {dict(decisions)['d']} · ←/→ choose", curses.A_DIM)
         chosen = cur.choice if decisions else None
         buttons = [(key, button_text(key, label, key == chosen, w - 3)) for key, label in
-                   (PROMPT_BUTTONS if prompt else EDIT_BUTTONS if edit else tui_buttons(view, item, mouse, marked_evs))]
+                   (PROMPT_BUTTONS if prompt else EDIT_BUTTONS if edit else FILTER_BUTTONS if typing else
+                    tui_buttons(view, item, mouse, marked_evs))]
         privileged = view == "requests" and item and item["decision"] == "pending" and item.get("elevate")
         detail, cursor = tui_detail(item, st, w) if view == "requests" and item else [], None
         if prompt:
@@ -826,7 +849,7 @@ def run(scr, style, status, wrong=""):
             put(3 + i, 1, text, attr)
             if key is not None:
                 hits.append((3 + i, 0, w, ("row", key)))
-            elif "(h)" in text:
+            elif view == "requests" and "(h)" in text:
                 hits.append((3 + i, 0, w, ("key", "h")))
         if detail:
             y = h - below - 1 - len(detail)
@@ -868,7 +891,7 @@ def run(scr, style, status, wrong=""):
                 if what is None or ((prompt or edit) and what[0] != "key"):
                     continue
                 if what[0] == "view":
-                    view, tops = what[1], {}
+                    view, tops, typing = what[1], {}, False
                     cur.move(None)
                     continue
                 if what[0] == "row":
@@ -910,6 +933,28 @@ def run(scr, style, status, wrong=""):
                     if prompt["error"].startswith("unknown admin call"):
                         prompt["error"] = "the running broker is from an older apod: run apod broker restart"
             continue
+        if typing:
+            if enter or esc:
+                curses.flushinp()  # the rest of a paste: not keys for the list
+                query, typing = query if enter else "", False
+                continue
+            # Everything typed or pasted meanwhile at once, as above. What moves in the list, or to
+            # another view, still does.
+            scr.timeout(0)
+            typed = False
+            while k not in (-1, 9, 10, 13, 27, curses.KEY_ENTER, curses.KEY_MOUSE, curses.KEY_RESIZE, curses.KEY_BTAB,
+                            curses.KEY_DOWN, curses.KEY_UP, curses.KEY_NPAGE, curses.KEY_PPAGE, curses.KEY_HOME,
+                            curses.KEY_END):
+                query, typed = edit_text(query, len(query), read_char(k, scr.getch))[0], True
+                k = scr.getch()
+            if typed and k != -1:
+                curses.ungetch(k)  # for the list as the filter leaves it
+                continue
+            if k in (-1, 27):
+                continue
+            if k in (9, curses.KEY_BTAB):
+                curses.flushinp()  # the rest of a paste: not keys for the other view
+                typing = False
         ch = chr(k) if 0 < k < 256 else ""
         try:
             if edit:
@@ -932,6 +977,8 @@ def run(scr, style, status, wrong=""):
                     msg, msg_t = "not decided: that was only just selected. Look, then press it again", now()
                     continue
                 ch = cur.choice if enter else "d"
+            elif esc and view == "sessions" and query:
+                query = ""
             elif esc:
                 msg, msg_t = "Esc denies the selected request while it waits; q quits", now()
             if ch == "q":
@@ -1000,6 +1047,8 @@ def run(scr, style, status, wrong=""):
                 decided = {e["id"] for e in done}
                 marked -= decided
                 cur.decided(decided)
+            elif view == "sessions" and ch == "/":
+                typing = True
             elif view == "sessions" and item and ch == "x" and item.get("window"):
                 client("/windows/revoke", {"id": item["id"]})
                 msg, msg_t = f"revoked ssh:{item['target']}: its connections are closed", now()
