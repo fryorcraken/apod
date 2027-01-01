@@ -388,20 +388,35 @@ A push of another ref (`push other-ref`) is in no level: it waits for you unless
 delegate of the repository its pushes can be canonical (which is why the default branch is
 `maintain`'s, not `write`'s).
 
-A dedicated
-identity for pods should work but hasn't been tested:
+**A separate key for pods.** With one, a pod's patches and comments show under their own name, and
+Radicle CI can tell them from yours. One key can serve all your identities:
 
 ```toml
 [rad]
-home = "~/.radicle-pods"    # created with RAD_HOME=~/.radicle-pods rad auth
+home = "~/.radicle-pods"    # its own Radicle home, set up below
 # key = "..."               # the signing key (default: home/keys/radicle)
 # confirm = true            # confirm each use of the key on the host (needs openssh-askpass)
 # nid, storage              # the node id and storage folder, if rad can't tell
 ```
 
-That identity has its own storage, so the repositories must be there too (`rad clone` or `rad
-seed` with that `RAD_HOME`), and its own node, running, to publish its pushes. It isn't a
-delegate, so its branches and patches show as another peer's.
+That home has its own storage and needs its own node, running: your node gets the pods' work from
+it. Both nodes can stay on this computer, with yours listening on the loopback address only:
+
+1. In `~/.radicle/config.json`, set `"listen": ["127.0.0.1:8776"]` under `node`, and restart your
+   node (`rad node stop`, `rad node start`).
+2. Create the pods' key, with a passphrase: `RAD_HOME=~/.radicle-pods rad auth --alias apod-agents`.
+3. In `~/.radicle-pods/config.json`, set `"connect": ["NODE_ID@127.0.0.1:8776"]` under `node`, with
+   your node's ID (`rad node status --only nid`), and `"preferredSeeds": []` so that it talks to
+   your node only. Start it: `RAD_HOME=~/.radicle-pods rad node start`.
+4. Add each repository to its storage: `RAD_HOME=~/.radicle-pods rad seed rad:RID`.
+5. On your own node, follow the pods' one: `rad follow PODS_NODE_ID --alias apod-agents`. Without
+   it, your node ignores their patches and comments, and each push waits several seconds for a node
+   to take it.
+
+If Radicle CI should run the pods' patches, trust the pods' node ID there too. For CI results, the
+pods' node follows the CI's: `RAD_HOME=~/.radicle-pods rad follow CI_NODE_ID`. The key isn't a
+delegate's, so its branches and patches show as another peer's, and at `maintain` its push to the
+default branch stays its own: it doesn't move the repository's.
 
 <a id="turning-radicle-off"></a>**Turning it off.** Leave `autodetect` and `enabled` out. To turn
 it off for one identity when the global `config.toml` turns it on, in that identity's
