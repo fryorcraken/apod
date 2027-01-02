@@ -823,6 +823,8 @@ def run(scr, style, status, wrong=""):
             put(2, 1, "that request is no longer waiting: Esc goes back", styles["bad"])
         elif msg and now() - msg_t < 6:
             put(2, 1, msg, styles["grant"])
+        elif not mouse:  # for as long as it is: clicks do nothing, on the buttons either
+            put(2, 1, "mouse off (select text): m turns it back on", styles["grant"])
         elif wrong:
             put(2, 1, wrong, styles["bad"])
         elif decisions:
@@ -961,9 +963,7 @@ def run(scr, style, status, wrong=""):
                 if enter or k == 27:
                     curses.flushinp()  # the rest of a paste: not keys for the list
                     (i, text), edit = edit, None
-                    if enter and editing and not whole:
-                        msg, msg_t = TOO_SMALL, now()
-                    elif enter and editing:
+                    if enter and editing:  # it showed whole when w opened this, and it can't change
                         ev = client("/decide", {"id": i, "how": "window", "time": text})
                         msg, msg_t = f"allowed for {text}: {ev['request']}", now()
                         cur.decided({i})
@@ -1003,7 +1003,7 @@ def run(scr, style, status, wrong=""):
                 # terminals, with the mouse on).
                 mouse = not mouse
                 curses.mousemask(curses.ALL_MOUSE_EVENTS if mouse else 0)
-                msg, msg_t = ("mouse on" if mouse else "mouse off: select text with the mouse; m to turn it back on"), now()
+                msg, msg_t = "mouse on" if mouse else "", now()
             elif view == "requests" and ch == "h":
                 history = not history
             elif view == "requests" and item and ch == "c" and (item.get("upstream") or {}).get("fix"):
