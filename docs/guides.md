@@ -657,7 +657,7 @@ One that has ssh can ask for any listed target; the request says when it's not i
 
 **You approve** in `apod broker`: `a` for this command only, `w` for a window (type another time over
 the one shown, then Enter), `d` or Esc to deny. Enter denies too, until you move the highlight to
-another button. You can allow it only while the terminal is large enough to show all of it. There's
+another button. You can allow it, or press `w`, only while the terminal is large enough to show all of it. There's
 no session or identity choice, and these requests can't be marked and decided with others. Or from a shell: `apod broker allow ID` for the command,
 `apod broker allow ID --for 20m` for a window. The agent's reason is shown as its own words: trust the
 command, not the reason.

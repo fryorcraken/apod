@@ -3881,6 +3881,15 @@ class UI:
         os.close(slave)
         self.screen, self.raw, self.decode = Screen(cols, rows), "", codecs.getincrementaldecoder("utf-8")().decode
 
+    def resize(self, cols, rows):
+        import fcntl
+        import signal
+        import termios
+        self.read()
+        self.screen = Screen(cols, rows)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        self.p.send_signal(signal.SIGWINCH)  # it has no controlling terminal to get it from
+
     def read(self, seconds=0.0):
         """Take in what it draws, for SECONDS, and to the end of it: a redraw arrives in pieces."""
         import select
@@ -4304,6 +4313,22 @@ class TuiTest(unittest.TestCase):
         self.settled(ui, "gh pr merge 1")
         self.assertIsNone(plain(0.5))
 
+    def test_the_time_prompt_in_a_terminal_that_shrinks(self):
+        """A request that showed whole when you pressed w can be allowed for a time, though its details
+        don't fit anymore: a new split takes the room while you type."""
+        ui = self.ui(48, 30)
+        one = self.ask("run on nas", elevate=dict(self.RUN, command="echo " + "to show " * 12))
+        self.settled(ui, "run on nas")
+        ui.type("w")
+        ui.until("any command for: 20s_")
+        ui.resize(48, 16)
+        ui.until("Enter Approve")
+        self.assertLess(sum("to show" in line for line in ui.screen.lines()), 3, str(ui))  # its command is cut
+        ui.type("\x7f\x7f\x7f45s")
+        ui.until("45s_")
+        ui.click("Enter Approve")
+        self.assertRegex(one(), r"approved \(window\)")
+
     def test_a_short_history(self):
         """What the scope allowed is counted, not listed; while a request waits, the last three decisions
         show. h, or a click on the heading, shows all of them."""
@@ -4391,6 +4416,13 @@ class TuiTest(unittest.TestCase):
         ui.type("w")
         ui.until("any command for: 20s_ (at most 1m)")
         ui.click("Esc Go back")
+        ui.until("[d Deny]")
+        ui.type("m")
+        ui.until("mouse off (select text): m turns it back on")
+        time.sleep(6.5)  # a message would be gone
+        self.assertIsNotNone(ui.line("m turns it back on"), str(ui))
+        ui.type("m")
+        ui.until("mouse on")
         long = self.ask("run on nas again", elevate=dict(self.RUN, command="echo " + "to show " * 90))
         ui.until("run on nas again")
         ui.type(self.DOWN)
